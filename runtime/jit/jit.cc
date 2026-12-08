@@ -59,6 +59,10 @@
 #include "thread-inl.h"
 #include "thread_list.h"
 
+#ifdef ART_USE_SIMULATOR
+#include "code_simulator.h"
+#endif
+
 using android::base::unique_fd;
 
 namespace art HIDDEN {
@@ -121,10 +125,29 @@ std::unique_ptr<Jit> Jit::Create(JitCodeCache* code_cache, JitOptions* options) 
 
   // We want to know whether the compiler is compiling baseline, as this
   // affects how we GC ProfilingInfos.
+  bool use_baseline = false;
+  bool use_fast = false;
   for (const std::string& option : Runtime::Current()->GetCompilerOptions()) {
     if (option == "--baseline") {
-      options->SetUseBaselineCompiler();
-      break;
+      use_baseline = true;
+    } else if (option == "--fast") {
+      use_fast = true;
+    }
+  }
+
+  if (use_baseline && use_fast) {
+    LOG(WARNING) << "Both --baseline and --fast JIT compiler options were passed. "
+                 << "Defaulting to baseline compilation.";
+  }
+
+  if (use_baseline) {
+    options->SetUseBaselineCompiler();
+  } else if (use_fast) {
+    if (kRuntimeISA == InstructionSet::kArm64 && !Runtime::Current()->IsJavaDebuggableAtInit()) {
+      options->SetUseFastCompilerOnly();
+    } else {
+      LOG(WARNING) << "Fast JIT compiler requested but not supported on this configuration "
+                   << "(requires arm64 and non-debuggable runtime).";
     }
   }
 
@@ -526,12 +549,23 @@ bool Jit::MaybeDoOnStackReplacement(Thread* thread,
     thread->PopShadowFrame();
     ManagedStack fragment;
     ScopedManagedStackFragment smsf(thread, &fragment);
+#ifdef ART_USE_SIMULATOR
+    DCHECK(Runtime::IsSimulatorMode());
+    CodeSimulator* simulator = Thread::Current()->GetSimExecutor();
+    simulator->DoOsr(osr_data->memory,
+                     osr_data->frame_size,
+                     osr_data->native_pc,
+                     result,
+                     method->GetShorty(),
+                     thread);
+#else
     (*art_quick_osr_stub)(osr_data->memory,
                           osr_data->frame_size,
                           osr_data->native_pc,
                           result,
                           method->GetShorty(),
                           thread);
+#endif
 
     if (UNLIKELY(thread->GetException() == Thread::GetDeoptimizationException())) {
       thread->DeoptimizeWithDeoptimizationException(result);
@@ -562,14 +596,15 @@ void Jit::NotifyZygoteCompilationDone() {
   size_t offset = 0;
   for (gc::space::ImageSpace* space : Runtime::Current()->GetHeap()->GetBootImageSpaces()) {
     const ImageHeader& header = space->GetImageHeader();
+    const GlobalImageHeader& global_header = space->GetGlobalImageHeader();
     const ImageSection& section = header.GetMethodsSection();
     // Because mremap works at page boundaries, we can only handle methods
     // within a page range. For methods that falls above or below the range,
     // the child processes will copy their contents to their private mapping
     // in `child_mapping_methods`. See `MapBootImageMethods`.
-    uint8_t* page_start = AlignUp(header.GetImageBegin() + section.Offset(), gPageSize);
+    uint8_t* page_start = AlignUp(global_header.GetImageBegin() + section.Offset(), gPageSize);
     uint8_t* page_end =
-        AlignDown(header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
+        AlignDown(global_header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
     if (page_end > page_start) {
       uint64_t capacity = page_end - page_start;
       memcpy(zygote_mapping_methods_.Begin() + offset, page_start, capacity);
@@ -622,14 +657,15 @@ void Jit::NotifyZygoteCompilationDone() {
   offset = 0;
   for (gc::space::ImageSpace* space : Runtime::Current()->GetHeap()->GetBootImageSpaces()) {
     const ImageHeader& header = space->GetImageHeader();
+    const GlobalImageHeader& global_header = space->GetGlobalImageHeader();
     const ImageSection& section = header.GetMethodsSection();
     // Because mremap works at page boundaries, we can only handle methods
     // within a page range. For methods that falls above or below the range,
     // the child processes will copy their contents to their private mapping
     // in `child_mapping_methods`. See `MapBootImageMethods`.
-    uint8_t* page_start = AlignUp(header.GetImageBegin() + section.Offset(), gPageSize);
+    uint8_t* page_start = AlignUp(global_header.GetImageBegin() + section.Offset(), gPageSize);
     uint8_t* page_end =
-        AlignDown(header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
+        AlignDown(global_header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
     if (page_end > page_start) {
       uint64_t capacity = page_end - page_start;
       if (memcmp(child_mapping_methods.Begin() + offset, page_start, capacity) != 0) {
@@ -650,14 +686,15 @@ void Jit::NotifyZygoteCompilationDone() {
   offset = 0;
   for (gc::space::ImageSpace* space : Runtime::Current()->GetHeap()->GetBootImageSpaces()) {
     const ImageHeader& header = space->GetImageHeader();
+    const GlobalImageHeader& global_header = space->GetGlobalImageHeader();
     const ImageSection& section = header.GetMethodsSection();
     // Because mremap works at page boundaries, we can only handle methods
     // within a page range. For methods that falls above or below the range,
     // the child processes will copy their contents to their private mapping
     // in `child_mapping_methods`. See `MapBootImageMethods`.
-    uint8_t* page_start = AlignUp(header.GetImageBegin() + section.Offset(), gPageSize);
+    uint8_t* page_start = AlignUp(global_header.GetImageBegin() + section.Offset(), gPageSize);
     uint8_t* page_end =
-        AlignDown(header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
+        AlignDown(global_header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
     if (page_end > page_start) {
       uint64_t capacity = page_end - page_start;
       if (mremap(child_mapping_methods.Begin() + offset,
@@ -801,8 +838,10 @@ class JitDoneCompilingProfileTask final : public SelfDeletingTask {
     // Madvise DONTNEED dex files now that we're done compiling methods.
     for (const DexFile* dex_file : dex_files_) {
       if (IsAddressKnownBackedByFileOrShared(dex_file->Begin())) {
-        int result = madvise(const_cast<uint8_t*>(AlignDown(dex_file->Begin(), gPageSize)),
-                             RoundUp(dex_file->Size(), gPageSize),
+        uint8_t* start = const_cast<uint8_t*>(AlignDown(dex_file->Begin(), gPageSize));
+        const uint8_t* end = AlignUp(dex_file->Begin() + dex_file->Size(), gPageSize);
+        int result = madvise(start,
+                             end - start,
                              MADV_DONTNEED);
         if (result == -1) {
           PLOG(WARNING) << "Madvise failed";
@@ -959,7 +998,7 @@ class JitProfileTask final : public Task {
     Handle<mirror::ClassLoader> loader = hs.NewHandle<mirror::ClassLoader>(
         soa.Decode<mirror::ClassLoader>(class_loader_));
 
-    std::string profile = GetProfileFile(dex_files_[0]->GetLocation());
+    std::string profile = GetProfileFile(dex_files_[0]->GetLocation().ToString());
     std::string boot_profile = GetBootProfileFile(profile);
 
     Jit* jit = Runtime::Current()->GetJit();
@@ -1055,10 +1094,11 @@ void Jit::MapBootImageMethods() {
   size_t offset = 0;
   for (gc::space::ImageSpace* space : Runtime::Current()->GetHeap()->GetBootImageSpaces()) {
     const ImageHeader& header = space->GetImageHeader();
+    const GlobalImageHeader& global_header = space->GetGlobalImageHeader();
     const ImageSection& section = header.GetMethodsSection();
-    uint8_t* page_start = AlignUp(header.GetImageBegin() + section.Offset(), gPageSize);
+    uint8_t* page_start = AlignUp(global_header.GetImageBegin() + section.Offset(), gPageSize);
     uint8_t* page_end =
-        AlignDown(header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
+        AlignDown(global_header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
     if (page_end <= page_start) {
       // Section doesn't contain one aligned entire page.
       continue;
@@ -1170,11 +1210,12 @@ void Jit::CreateThreadPool() {
     uint64_t total_capacity = 0;
     for (gc::space::ImageSpace* space : Runtime::Current()->GetHeap()->GetBootImageSpaces()) {
       const ImageHeader& header = space->GetImageHeader();
+      const GlobalImageHeader& global_header = space->GetGlobalImageHeader();
       const ImageSection& section = header.GetMethodsSection();
       // Mappings need to be at the page level.
-      uint8_t* page_start = AlignUp(header.GetImageBegin() + section.Offset(), gPageSize);
+      uint8_t* page_start = AlignUp(global_header.GetImageBegin() + section.Offset(), gPageSize);
       uint8_t* page_end =
-          AlignDown(header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
+          AlignDown(global_header.GetImageBegin() + section.Offset() + section.Size(), gPageSize);
       if (page_end > page_start) {
         total_capacity += (page_end - page_start);
       }
@@ -1495,8 +1536,22 @@ void Jit::EnqueueOptimizedCompilation(ArtMethod* method, Thread* self) {
 void Jit::EnqueueBaselineCompilation(ArtMethod* method, Thread* self) {
   // We arrive here after a fast compiled code has reached its
   // hotness threshold.
-  method->ResetCounter(Runtime::Current()->GetJITOptions()->GetWarmupThreshold());
+  uint32_t threshold = Runtime::Current()->GetJITOptions()->GetWarmupThreshold();
+  if (threshold == 0) {
+    // If we are using JIT at first use, the threshold is 0. However, to avoid
+    // busy-looping in the JIT check generated by the fast compiler while we are
+    // compiling baseline, or if we are already compiled, reset the counter to
+    // a non-zero value.
+    threshold = 0xffff;
+  }
+  method->ResetCounter(threshold);
   method->SetPreviouslyWarm();
+
+  // If the fast compiler is explicitly enabled, we want to lock the compilation
+  // to the fast tier and avoid upgrading to baseline.
+  if (options_->UseFastCompilerOnly()) {
+    return;
+  }
 
   // Check if we already have non-fast code. We might still be executing fast code even
   // when we have optimized code.
@@ -1598,6 +1653,9 @@ void Jit::PostForkChildAction(bool is_system_server, bool is_zygote) {
   // Clear the potential boot tasks inherited from the zygote.
   {
     MutexLock mu(Thread::Current(), boot_completed_lock_);
+    for (Task* task : tasks_after_boot_) {
+      delete task;
+    }
     tasks_after_boot_.clear();
   }
 
@@ -1803,7 +1861,10 @@ void Jit::MaybeEnqueueCompilation(ArtMethod* method, Thread* self) {
     }
   }
 
-  if (UseFastCompiler()) {
+  // We only check for startup completion if the fast compiler was enabled automatically
+  // (e.g., for primary APKs). If it was explicitly requested via --fast (developer/test mode),
+  // we want to JIT compile immediately without waiting for startup to complete.
+  if (UseFastCompiler() && !options_->UseFastCompilerOnly()) {
     if (!Runtime::Current()->GetStartupCompleted()) {
       // If startup hasn't completed yet, avoid JIT compiling to not be in the
       // way of startup.
@@ -1829,6 +1890,7 @@ bool Jit::CompileMethod(ArtMethod* method,
                         CompilationKind compilation_kind,
                         bool prejit,
                         bool dynamic_instrumentation) {
+  DCHECK(UseJitCompilation());
   if (compilation_kind == CompilationKind::kBaseline) {
     // Mark the method as warm for the profile saver.
     if (method->IsMemorySharedMethod()) {
@@ -2013,18 +2075,23 @@ void JitThreadPool::Remove(JitCompileTask* task) {
   }
 }
 
-void Jit::VisitRoots(RootVisitor* visitor) {
-  if (thread_pool_ != nullptr) {
-    thread_pool_->VisitRoots(visitor);
-  }
-}
-
-void JitThreadPool::VisitRoots(RootVisitor* visitor) {
-  if (Runtime::Current()->GetHeap()->IsPerformingUffdCompaction()) {
+void Jit::VisitRoots(RootVisitor* visitor, VisitRootFlags flags) {
+  Runtime* runtime = Runtime::Current();
+  if (runtime->GetHeap()->IsPerformingUffdCompaction()) {
     // In case of userfaultfd compaction, ArtMethods are updated concurrently
     // via linear-alloc.
     return;
   }
+  if (thread_pool_ != nullptr) {
+    thread_pool_->VisitRoots(visitor);
+  }
+  JitCodeCache* cache = GetCodeCache();
+  if (cache != nullptr) {
+    cache->VisitBcpRoots(visitor, flags);
+  }
+}
+
+void JitThreadPool::VisitRoots(RootVisitor* visitor) {
   // Fetch all ArtMethod first, to avoid holding `task_queue_lock_` for too
   // long.
   std::vector<ArtMethod*> methods;

@@ -412,6 +412,12 @@ class MonotonicValueRange : public ValueRange {
 
     if (increment_ > 0) {
       // Monotonically increasing.
+      if (!initial_->IsIntConstant()) {
+        // If the initial value is not known it could be a very large positive number, leading to
+        // overflow.
+        return this;
+      }
+
       ValueBound lower = ValueBound::NarrowLowerBound(bound_, range->GetLower());
       if (!lower.IsConstant() || lower.GetConstant() == std::numeric_limits<int32_t>::min()) {
         // Lower bound isn't useful. Leave it to deoptimization.
@@ -435,23 +441,20 @@ class MonotonicValueRange : public ValueRange {
         upper = max_array_len + upper_bound.GetConstant();
       }
 
-      // If we can prove for the last number in sequence of initial_,
-      // initial_ + increment_, initial_ + 2 x increment_, ...
-      // that's <= upper, (last_num_in_sequence + increment_) doesn't trigger overflow,
-      // then this MonoticValueRange is narrowed to a normal value range.
+      // The sequence is initial, initial + increment, ...
+      // If we can prove the last number in sequence is less than or equal to `upper` and that
+      // overflow is not triggered anywhere in the sequence then it can be narrowed to a normal
+      // value range.
 
-      // Be conservative first, assume last number in the sequence hits upper.
-      int32_t last_num_in_sequence = upper;
-      if (initial_->IsIntConstant()) {
-        int32_t initial_constant = initial_->AsIntConstant()->GetValue();
-        if (upper <= initial_constant) {
-          last_num_in_sequence = upper;
-        } else {
-          // Cast to int64_t for the substraction part to avoid int32_t overflow.
-          last_num_in_sequence = initial_constant +
-              ((int64_t)upper - (int64_t)initial_constant) / increment_ * increment_;
-        }
+      int32_t initial_constant = initial_->AsIntConstant()->GetValue();
+      if (initial_constant > upper) {
+        // The initial constant is already bigger than upper. This might cause an overflow.
+        return this;
       }
+
+      // Cast to int64_t for the subtraction part to avoid int32_t overflow.
+      const int32_t last_num_in_sequence =
+          initial_constant + ((int64_t)upper - (int64_t)initial_constant) / increment_ * increment_;
       if (last_num_in_sequence <= (std::numeric_limits<int32_t>::max() - increment_)) {
         // No overflow. The sequence will be stopped by the upper bound test as expected.
         return new (GetAllocator()) ValueRange(GetAllocator(), lower, range->GetUpper());
@@ -460,8 +463,16 @@ class MonotonicValueRange : public ValueRange {
       // There might be overflow. Give up narrowing.
       return this;
     } else {
+      // TODO(solanes): Double check if we could remove more bounds checks after the correctness
+      // fixes in b/534590370.
       DCHECK_NE(increment_, 0);
       // Monotonically decreasing.
+      if (!initial_->IsIntConstant()) {
+        // If the initial value is not known it could be a very large negative number, leading to
+        // underflow.
+        return this;
+      }
+
       ValueBound upper = ValueBound::NarrowUpperBound(bound_, range->GetUpper());
       if ((!upper.IsConstant() || upper.GetConstant() == std::numeric_limits<int32_t>::max()) &&
           !upper.IsRelatedToArrayLength()) {
@@ -473,6 +484,14 @@ class MonotonicValueRange : public ValueRange {
       // for common cases.
       if (range->GetLower().IsConstant()) {
         int32_t constant = range->GetLower().GetConstant();
+
+        int32_t initial_constant = initial_->AsIntConstant()->GetValue();
+        if (initial_constant < constant) {
+          // The initial constant is already smaller than the lower bound. This might cause an
+          // underflow because the sequence will not be stopped by the lower bound test.
+          return this;
+        }
+
         if (constant >= (std::numeric_limits<int32_t>::min() - increment_)) {
           return new (GetAllocator()) ValueRange(GetAllocator(), range->GetLower(), upper);
         }
@@ -492,7 +511,7 @@ class MonotonicValueRange : public ValueRange {
   DISALLOW_COPY_AND_ASSIGN(MonotonicValueRange);
 };
 
-class BCEVisitor final : public HGraphVisitor {
+class BCEVisitor final : public CRTPGraphVisitor<BCEVisitor> {
  public:
   // The least number of bounds checks that should be eliminated by triggering
   // the deoptimization technique.
@@ -512,7 +531,7 @@ class BCEVisitor final : public HGraphVisitor {
   BCEVisitor(HGraph* graph,
              const SideEffectsAnalysis& side_effects,
              HInductionVarAnalysis* induction_analysis)
-      : HGraphVisitor(graph),
+      : CRTPGraphVisitor(graph),
         allocator_(graph->GetArenaStack()),
         maps_(graph->GetBlocks().size(),
               ScopedArenaSafeMap<int, ValueRange*>(
@@ -532,7 +551,8 @@ class BCEVisitor final : public HGraphVisitor {
         induction_range_(induction_analysis),
         next_(nullptr) {}
 
-  void VisitBasicBlock(HBasicBlock* block) override {
+  // Replace the `CRTPGraphVisitor::VisitBasicBlock()` with custom implementation.
+  void VisitBasicBlock(HBasicBlock* block) {
     DCHECK(!IsAddedBlock(block));
     first_index_bounds_check_map_.clear();
     // Visit phis and instructions using a safe iterator. The iteration protects
@@ -583,6 +603,23 @@ class BCEVisitor final : public HGraphVisitor {
   }
 
  private:
+  // Keep `ForwardVisit()` functions from base class visible except for those we replace below.
+  using CRTPGraphVisitor::ForwardVisit;
+
+  // Forward `Div`, `Shr` and `UShr` to `FindAndHandlePartialArrayLength()`.
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HDiv*)) {
+    DCHECK(visit == &CRTPGraphVisitor::VisitDiv);
+    return &BCEVisitor::FindAndHandlePartialArrayLength;
+  }
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShr*)) {
+    DCHECK(visit == &CRTPGraphVisitor::VisitShr);
+    return &BCEVisitor::FindAndHandlePartialArrayLength;
+  }
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HUShr*)) {
+    DCHECK(visit == &CRTPGraphVisitor::VisitUShr);
+    return &BCEVisitor::FindAndHandlePartialArrayLength;
+  }
+
   // Return the map of proven value ranges at the beginning of a basic block.
   ScopedArenaSafeMap<int, ValueRange*>* GetValueRangeMap(HBasicBlock* basic_block) {
     if (IsAddedBlock(basic_block)) {
@@ -597,8 +634,9 @@ class BCEVisitor final : public HGraphVisitor {
     while (basic_block != nullptr) {
       ScopedArenaSafeMap<int, ValueRange*>* map = GetValueRangeMap(basic_block);
       if (map != nullptr) {
-        if (map->find(instruction->GetId()) != map->end()) {
-          return map->Get(instruction->GetId());
+        auto it = map->find(instruction->GetId());
+        if (it != map->end()) {
+          return it->second;
         }
       } else {
         DCHECK(IsAddedBlock(basic_block));
@@ -836,7 +874,7 @@ class BCEVisitor final : public HGraphVisitor {
     }
   }
 
-  void VisitBoundsCheck(HBoundsCheck* bounds_check) override {
+  void VisitBoundsCheck(HBoundsCheck* bounds_check) {
     HBasicBlock* block = bounds_check->GetBlock();
     HInstruction* index = bounds_check->InputAt(0);
     HInstruction* array_length = bounds_check->InputAt(1);
@@ -963,7 +1001,7 @@ class BCEVisitor final : public HGraphVisitor {
     return true;
   }
 
-  void VisitPhi(HPhi* phi) override {
+  void VisitPhi(HPhi* phi) {
     if (phi->IsLoopHeaderPhi()
         && (phi->GetType() == DataType::Type::kInt32)
         && HasSameInputAtBackEdges(phi)) {
@@ -1010,7 +1048,7 @@ class BCEVisitor final : public HGraphVisitor {
     }
   }
 
-  void VisitIf(HIf* instruction) override {
+  void VisitIf(HIf* instruction) {
     if (instruction->InputAt(0)->IsCondition()) {
       HCondition* cond = instruction->InputAt(0)->AsCondition();
       HandleIf(instruction, cond->GetLeft(), cond->GetRight(), cond->GetCondition());
@@ -1114,7 +1152,7 @@ class BCEVisitor final : public HGraphVisitor {
     return true;
   }
 
-  void VisitAdd(HAdd* add) override {
+  void VisitAdd(HAdd* add) {
     HInstruction* right = add->GetRight();
     if (right->IsIntConstant()) {
       ValueRange* left_range = LookupValueRange(add->GetLeft(), add->GetBlock());
@@ -1128,7 +1166,7 @@ class BCEVisitor final : public HGraphVisitor {
     }
   }
 
-  void VisitSub(HSub* sub) override {
+  void VisitSub(HSub* sub) {
     if (TryToAssignRangeIfOptimizedRemWithConstantDivisor(sub)) {
       return;
     }
@@ -1234,19 +1272,7 @@ class BCEVisitor final : public HGraphVisitor {
     }
   }
 
-  void VisitDiv(HDiv* div) override {
-    FindAndHandlePartialArrayLength(div);
-  }
-
-  void VisitShr(HShr* shr) override {
-    FindAndHandlePartialArrayLength(shr);
-  }
-
-  void VisitUShr(HUShr* ushr) override {
-    FindAndHandlePartialArrayLength(ushr);
-  }
-
-  void VisitAnd(HAnd* instruction) override {
+  void VisitAnd(HAnd* instruction) {
     if (instruction->GetRight()->IsIntConstant()) {
       int32_t constant = instruction->GetRight()->AsIntConstant()->GetValue();
       if (constant > 0) {
@@ -1261,7 +1287,7 @@ class BCEVisitor final : public HGraphVisitor {
     }
   }
 
-  void VisitRem(HRem* instruction) override {
+  void VisitRem(HRem* instruction) {
     HInstruction* left = instruction->GetLeft();
     HInstruction* right = instruction->GetRight();
 
@@ -1321,7 +1347,7 @@ class BCEVisitor final : public HGraphVisitor {
     }
   }
 
-  void VisitNewArray(HNewArray* new_array) override {
+  void VisitNewArray(HNewArray* new_array) {
     HInstruction* len = new_array->GetLength();
     if (!len->IsIntConstant()) {
       HInstruction *left;
@@ -1359,7 +1385,7 @@ class BCEVisitor final : public HGraphVisitor {
     * has occurred (see AddCompareWithDeoptimization()), since in those cases it would be
     * unsafe to hoist array references across their deoptimization instruction inside a loop.
     */
-  void VisitArrayGet(HArrayGet* array_get) override {
+  void VisitArrayGet(HArrayGet* array_get) {
     if (!has_dom_based_dynamic_bce_ && array_get->IsInLoop()) {
       HLoopInformation* loop = array_get->GetBlock()->GetLoopInformation();
       if (loop->IsDefinedOutOfTheLoop(array_get->InputAt(0)) &&
@@ -2064,6 +2090,8 @@ class BCEVisitor final : public HGraphVisitor {
 
   // Safe iteration.
   HInstruction* next_;
+
+  template <typename T> friend class CRTPGraphVisitor;
 
   DISALLOW_COPY_AND_ASSIGN(BCEVisitor);
 };

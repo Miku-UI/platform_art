@@ -73,9 +73,9 @@ class ClassLoaderContextTest : public CommonRuntimeTest {
 
   void VerifyClassLoaderPCL(ClassLoaderContext* context,
                             size_t index,
-                            const std::string& classpath) {
+                            const DexLocation& classpath) {
     VerifyClassLoaderInfo(
-        context, index, ClassLoaderContext::kPathClassLoader, classpath);
+        context, index, ClassLoaderContext::kPathClassLoader, classpath.ToString());
   }
 
   void VerifyClassLoaderDLC(ClassLoaderContext* context,
@@ -95,10 +95,12 @@ class ClassLoaderContextTest : public CommonRuntimeTest {
   void VerifyClassLoaderSharedLibraryPCL(ClassLoaderContext* context,
                                          size_t loader_index,
                                          size_t shared_library_index,
-                                         const std::string& classpath) {
-    VerifyClassLoaderInfoSL(
-        context, loader_index, shared_library_index, ClassLoaderContext::kPathClassLoader,
-        classpath);
+                                         const DexLocation& classpath) {
+    VerifyClassLoaderInfoSL(context,
+                            loader_index,
+                            shared_library_index,
+                            ClassLoaderContext::kPathClassLoader,
+                            classpath.ToString());
   }
 
   void VerifyClassLoaderSharedLibraryPCLAfter(ClassLoaderContext* context,
@@ -203,7 +205,7 @@ class ClassLoaderContextTest : public CommonRuntimeTest {
         uint32_t opened_checksum = info.checksums[k];
 
         const DexFile* expected_dex_file = primary_dex_files[k];
-        std::string expected_location = expected_dex_file->GetLocation();
+        std::string expected_location(expected_dex_file->GetLocation().c_str());
 
         if (!IsAbsoluteLocation(opened_location)) {
           // If the opened location is relative (it was open from a relative path without a
@@ -223,11 +225,11 @@ class ClassLoaderContextTest : public CommonRuntimeTest {
       ASSERT_EQ(all_dex_files->size(), info.opened_dex_files.size());
 
       for (size_t k = 0; k < all_dex_files->size(); k++) {
-        const std::string& opened_location = info.opened_dex_files[k]->GetLocation();
+        std::string opened_location(info.opened_dex_files[k]->GetLocation().c_str());
         uint32_t opened_checksum = info.opened_dex_files[k]->GetLocationChecksum();
 
         std::unique_ptr<const DexFile>& expected_dex_file = (*all_dex_files)[k];
-        std::string expected_location = expected_dex_file->GetLocation();
+        std::string expected_location(expected_dex_file->GetLocation().c_str());
 
         if (!IsAbsoluteLocation(opened_location)) {
           // If the opened location is relative (it was open from a relative path without a
@@ -372,6 +374,39 @@ class ClassLoaderContextTest : public CommonRuntimeTest {
                        only_read_checksums);
   }
 
+  void CreateMalformedDexFile(const std::string& path) {
+    // This dex file has a valid header and checksum, but no map list or other structural data.
+    // With verify=false, it would be accepted. With verify=true, it should be rejected.
+    const uint8_t kMalformedDex[] = {
+        'd', 'e', 'x', '\n', '0', '3', '5', '\0',  // magic
+        0xF5, 0x01, 0x50, 0x91,                    // checksum
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // signature (20 bytes)
+        0x70, 0, 0, 0,                             // file_size (112)
+        0x70, 0, 0, 0,                             // header_size (112)
+        0x78, 0x56, 0x34, 0x12,                    // endian_tag
+        0, 0, 0, 0,                                // link_size
+        0, 0, 0, 0,                                // link_off
+        0, 0, 0, 0,                                // map_off
+        0, 0, 0, 0,                                // string_ids_size
+        0, 0, 0, 0,                                // string_ids_off
+        0, 0, 0, 0,                                // type_ids_size
+        0, 0, 0, 0,                                // type_ids_off
+        0, 0, 0, 0,                                // proto_ids_size
+        0, 0, 0, 0,                                // proto_ids_off
+        0, 0, 0, 0,                                // field_ids_size
+        0, 0, 0, 0,                                // field_ids_off
+        0, 0, 0, 0,                                // method_ids_size
+        0, 0, 0, 0,                                // method_ids_off
+        0, 0, 0, 0,                                // class_defs_size
+        0, 0, 0, 0,                                // class_defs_off
+        0, 0, 0, 0,                                // data_size
+        0, 0, 0, 0                                 // data_off
+    };
+
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(kMalformedDex), sizeof(kMalformedDex));
+  }
+
   // Creates a relative path from cwd to 'in'. Returns false if it cannot be done.
   // TODO We should somehow support this in all situations. b/72042237.
   bool CreateRelativeString(const std::string& in, const char* cwd, std::string* out) {
@@ -461,7 +496,7 @@ TEST_F(ClassLoaderContextTest, ParseValidEmptyContext) {
   std::unique_ptr<ClassLoaderContext> context = ClassLoaderContext::Create("");
   // An empty context should create a single empty PathClassLoader.
   VerifyContextSize(context.get(), 1);
-  VerifyClassLoaderPCL(context.get(), 0, "");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation(""));
 }
 
 TEST_F(ClassLoaderContextTest, ParseInvalidSharedLibraryContext) {
@@ -473,7 +508,7 @@ TEST_F(ClassLoaderContextTest, ParseInvalidSharedLibraryContext) {
 TEST_F(ClassLoaderContextTest, ParseValidContextPCL) {
   std::unique_ptr<ClassLoaderContext> context = ClassLoaderContext::Create("PCL[a.dex]");
   VerifyContextSize(context.get(), 1);
-  VerifyClassLoaderPCL(context.get(), 0, "a.dex");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation("a.dex"));
 }
 
 TEST_F(ClassLoaderContextTest, ParseValidContextDLC) {
@@ -505,9 +540,9 @@ TEST_F(ClassLoaderContextTest, ParseValidContextChain) {
   std::unique_ptr<ClassLoaderContext> context =
       ClassLoaderContext::Create("PCL[a.dex:b.dex];DLC[c.dex:d.dex];PCL[e.dex]");
   VerifyContextSize(context.get(), 3);
-  VerifyClassLoaderPCL(context.get(), 0, "a.dex:b.dex");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation("a.dex:b.dex"));
   VerifyClassLoaderDLC(context.get(), 1, "c.dex:d.dex");
-  VerifyClassLoaderPCL(context.get(), 2, "e.dex");
+  VerifyClassLoaderPCL(context.get(), 2, DexLocation("e.dex"));
 }
 
 TEST_F(ClassLoaderContextTest, ParseSharedLibraries) {
@@ -515,8 +550,8 @@ TEST_F(ClassLoaderContextTest, ParseSharedLibraries) {
       "PCL[a.dex:b.dex]{PCL[s1.dex]#PCL[s2.dex:s3.dex]#~PCL[s5.dex]#~PCL[s6.dex:s7.dex]};"
       "DLC[c.dex:d.dex]{DLC[s4.dex]}");
   VerifyContextSize(context.get(), 2);
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, "s1.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 1, "s2.dex:s3.dex");
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, DexLocation("s1.dex"));
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 1, DexLocation("s2.dex:s3.dex"));
   VerifyClassLoaderSharedLibraryPCLAfter(context.get(), 0, 0, "s5.dex");
   VerifyClassLoaderSharedLibraryPCLAfter(context.get(), 0, 1, "s6.dex:s7.dex");
   VerifyClassLoaderDLC(context.get(), 1, "c.dex:d.dex");
@@ -527,14 +562,14 @@ TEST_F(ClassLoaderContextTest, ParseEnclosingSharedLibraries) {
   std::unique_ptr<ClassLoaderContext> context = ClassLoaderContext::Create(
       "PCL[a.dex:b.dex]{PCL[s1.dex]{PCL[s2.dex:s3.dex];PCL[s4.dex]}}");
   VerifyContextSize(context.get(), 1);
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, "s1.dex");
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, DexLocation("s1.dex"));
 }
 
 TEST_F(ClassLoaderContextTest, ParseComplexSharedLibraries1) {
   std::unique_ptr<ClassLoaderContext> context = ClassLoaderContext::Create(
       "PCL[]{PCL[s4.dex]{PCL[s5.dex]{PCL[s6.dex]}#PCL[s6.dex]}}");
   VerifyContextSize(context.get(), 1);
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, "s4.dex");
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, DexLocation("s4.dex"));
 }
 
 TEST_F(ClassLoaderContextTest, ParseComplexSharedLibraries2) {
@@ -542,11 +577,11 @@ TEST_F(ClassLoaderContextTest, ParseComplexSharedLibraries2) {
       "PCL[]{PCL[s1.dex]{PCL[s2.dex]}#PCL[s2.dex]#"
       "PCL[s3.dex]#PCL[s4.dex]{PCL[s5.dex]{PCL[s6.dex]}#PCL[s6.dex]}#PCL[s5.dex]{PCL[s6.dex]}}");
   VerifyContextSize(context.get(), 1);
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, "s1.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 1, "s2.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 2, "s3.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 3, "s4.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 4, "s5.dex");
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, DexLocation("s1.dex"));
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 1, DexLocation("s2.dex"));
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 2, DexLocation("s3.dex"));
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 3, DexLocation("s4.dex"));
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 4, DexLocation("s5.dex"));
 }
 
 TEST_F(ClassLoaderContextTest, ParseValidEmptyContextDLC) {
@@ -620,6 +655,26 @@ TEST_F(ClassLoaderContextTest, OpenValidDexFilesClasspathDir) {
 
 TEST_F(ClassLoaderContextTest, ReadChecksumsValidDexFilesClasspathDir) {
   TestOpenValidDexFilesRelative(/*use_classpath_dir=*/ true, /*only_read_checksums=*/ true);
+}
+
+TEST_F(ClassLoaderContextTest, OpenMalformedDexFileFails) {
+  std::string malformed_dex_path = scratch_path_ + "/malformed.dex";
+  CreateMalformedDexFile(malformed_dex_path);
+
+  std::unique_ptr<ClassLoaderContext> context =
+      ClassLoaderContext::Create("PCL[" + malformed_dex_path + "]");
+
+  // Reading checksums should succeed because the header and checksum are valid.
+  ASSERT_TRUE(context->OpenDexFiles(
+      /*classpath_dir=*/ "",
+      /*context_fds=*/ std::vector<int>(),
+      /*only_read_checksums=*/ true));
+
+  // OpenDexFiles should fail because structural verification is now enabled.
+  ASSERT_FALSE(context->OpenDexFiles(
+      /*classpath_dir=*/ "",
+      /*context_fds=*/ std::vector<int>(),
+      /*only_read_checksums=*/ false));
 }
 
 TEST_F(ClassLoaderContextTest, OpenInvalidDexFilesMix) {
@@ -863,7 +918,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibraries) {
 
   // Verify the shared libraries.
   ArtField* field = WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders;
-  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(class_loader_1.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(), class_loader_1.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
 
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries(
@@ -878,7 +934,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibraries) {
                             class_loader_2,
                             WellKnownClasses::dalvik_system_DelegateLastClassLoader.Get(),
                             class_loader_2_dex_files);
-  raw_shared_libraries = field->GetObject(class_loader_2.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_2.Get());
   ASSERT_TRUE(raw_shared_libraries == nullptr);
 
   // Verify the second shared library.
@@ -889,7 +946,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibraries) {
                             class_loader_3,
                             WellKnownClasses::dalvik_system_PathClassLoader.Get(),
                             class_loader_3_dex_files);
-  raw_shared_libraries = field->GetObject(class_loader_3.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_3.Get());
   ASSERT_TRUE(raw_shared_libraries == nullptr);
 
   // All class loaders should have the BootClassLoader as a parent.
@@ -947,7 +1005,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesInParentToo) 
 
   // Verify its shared library.
   ArtField* field = WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders;
-  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(class_loader_1.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(), class_loader_1.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
 
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries(
@@ -961,7 +1020,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesInParentToo) 
                             class_loader_2,
                             WellKnownClasses::dalvik_system_PathClassLoader.Get(),
                             class_loader_2_dex_files);
-  raw_shared_libraries = field->GetObject(class_loader_2.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_2.Get());
   ASSERT_TRUE(raw_shared_libraries == nullptr);
 
   // Verify the parent.
@@ -974,7 +1034,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesInParentToo) 
                             class_loader_3_dex_files);
 
   // Verify its shared library.
-  raw_shared_libraries = field->GetObject(class_loader_3.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_3.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
 
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries_2(
@@ -988,7 +1049,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesInParentToo) 
                             class_loader_4,
                             WellKnownClasses::dalvik_system_PathClassLoader.Get(),
                             class_loader_4_dex_files);
-  raw_shared_libraries = field->GetObject(class_loader_4.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_4.Get());
   ASSERT_TRUE(raw_shared_libraries == nullptr);
 
   // Class loaders should have the BootClassLoader as a parent.
@@ -1046,7 +1108,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesDependencies)
 
   // Verify its shared library.
   ArtField* field = WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders;
-  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(class_loader_1.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(), class_loader_1.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
 
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries(
@@ -1062,7 +1125,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesDependencies)
                             class_loader_2_dex_files);
 
   // Verify the shared library dependency of the shared library.
-  raw_shared_libraries = field->GetObject(class_loader_2.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_2.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
 
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries_2(
@@ -1076,7 +1140,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesDependencies)
                             class_loader_3,
                             WellKnownClasses::dalvik_system_PathClassLoader.Get(),
                             class_loader_3_dex_files);
-  raw_shared_libraries = field->GetObject(class_loader_3.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_3.Get());
   ASSERT_TRUE(raw_shared_libraries == nullptr);
 
   // Verify the parent.
@@ -1087,7 +1152,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSharedLibrariesDependencies)
                             class_loader_4,
                             WellKnownClasses::dalvik_system_PathClassLoader.Get(),
                             class_loader_4_dex_files);
-  raw_shared_libraries = field->GetObject(class_loader_4.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_4.Get());
   ASSERT_TRUE(raw_shared_libraries == nullptr);
 
   // Class loaders should have the BootClassLoader as a parent.
@@ -1109,10 +1175,10 @@ TEST_F(ClassLoaderContextTest, RemoveSourceLocations) {
 
   // Nothing should be removed.
   ASSERT_FALSE(context->RemoveLocationsFromClassPaths(compilation_sources));
-  VerifyClassLoaderPCL(context.get(), 0, "a.dex");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation("a.dex"));
   // Classes should be removed.
   ASSERT_TRUE(context->RemoveLocationsFromClassPaths(classpath_dex));
-  VerifyClassLoaderPCL(context.get(), 0, "");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation(""));
 }
 
 TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSameSharedLibraries) {
@@ -1160,7 +1226,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSameSharedLibraries) {
 
   // Verify its shared library.
   ArtField* field = WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders;
-  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(class_loader_1.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(), class_loader_1.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
 
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries(
@@ -1185,7 +1252,8 @@ TEST_F(ClassLoaderContextTest, CreateClassLoaderWithSameSharedLibraries) {
                             class_loader_3_dex_files);
 
   // Verify its shared library is the same as the child.
-  raw_shared_libraries = field->GetObject(class_loader_3.Get());
+  raw_shared_libraries = field->GetObject(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                          class_loader_3.Get());
   ASSERT_TRUE(raw_shared_libraries != nullptr);
   Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries_2(
       hs.NewHandle(raw_shared_libraries->AsObjectArray<mirror::ClassLoader>()));
@@ -1547,7 +1615,7 @@ TEST_F(ClassLoaderContextTest, VerifyClassLoaderContextMatch) {
   PretendContextOpenedDexFilesForChecksums(context.get());
 
   VerifyContextSize(context.get(), 2);
-  VerifyClassLoaderPCL(context.get(), 0, "a.dex:b.dex");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation("a.dex:b.dex"));
   VerifyClassLoaderDLC(context.get(), 1, "c.dex");
 
   ASSERT_EQ(context->VerifyClassLoaderContextMatch(context_spec),
@@ -1590,7 +1658,7 @@ TEST_F(ClassLoaderContextTest, VerifyClassLoaderContextWithIMCMatch) {
   PretendContextOpenedDexFiles(context.get());
 
   VerifyContextSize(context.get(), 3);
-  VerifyClassLoaderPCL(context.get(), 0, "a.dex:b.dex");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation("a.dex:b.dex"));
   VerifyClassLoaderDLC(context.get(), 1, "c.dex");
   VerifyClassLoaderIMC(context.get(), 2, "<unknown>");
 
@@ -1608,10 +1676,10 @@ TEST_F(ClassLoaderContextTest, VerifyClassLoaderContextMatchWithSL) {
   PretendContextOpenedDexFiles(context.get());
 
   VerifyContextSize(context.get(), 2);
-  VerifyClassLoaderPCL(context.get(), 0, "a.dex:b.dex");
+  VerifyClassLoaderPCL(context.get(), 0, DexLocation("a.dex:b.dex"));
   VerifyClassLoaderDLC(context.get(), 1, "c.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, "d.dex");
-  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 1, "f.dex:g.dex");
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 0, DexLocation("d.dex"));
+  VerifyClassLoaderSharedLibraryPCL(context.get(), 0, 1, DexLocation("f.dex:g.dex"));
 
   ASSERT_EQ(context->VerifyClassLoaderContextMatch(context_spec),
             ClassLoaderContext::VerificationResult::kVerifies);
@@ -1682,14 +1750,14 @@ TEST_F(ClassLoaderContextTest, VerifyClassLoaderContextMatchAfterResolvingSymlin
   std::filesystem::create_directory_symlink(scratch_path_, scratch_path_ + "/bar");
 
   std::string context_spec =
-      android::base::StringPrintf("PCL[%s/foo.jar*123:%s/foo.jar!classes2.dex*456]",
+      android::base::StringPrintf("PCL[%s/foo.jar*123:%s/foo.jar!1*456]",
                                   scratch_path_.c_str(),
                                   scratch_path_.c_str());
   std::unique_ptr<ClassLoaderContext> context = ParseContextWithChecksums(context_spec);
   PretendContextOpenedDexFilesForChecksums(context.get());
 
   std::string context_spec_with_symlinks =
-      android::base::StringPrintf("PCL[%s/bar/foo.jar*123:%s/bar/foo.jar!classes2.dex*456]",
+      android::base::StringPrintf("PCL[%s/bar/foo.jar*123:%s/bar/foo.jar!1*456]",
                                   scratch_path_.c_str(),
                                   scratch_path_.c_str());
   ASSERT_EQ(context->VerifyClassLoaderContextMatch(context_spec_with_symlinks),

@@ -29,10 +29,13 @@
 #include "base/logging.h"  // For VLOG.
 #include "base/mutex.h"
 #include "base/quasi_atomic.h"
+#include "base/sdk_version.h"
 #include "base/stl_util.h"
 #include "base/systrace.h"
 #include "base/time_utils.h"
 #include "class_linker.h"
+#include "com_android_art_flags.h"
+#include "common_throws.h"
 #include "dex/dex_file-inl.h"
 #include "dex/dex_file_types.h"
 #include "dex/dex_instruction-inl.h"
@@ -1202,6 +1205,17 @@ ObjPtr<mirror::Object> Monitor::MonitorEnter(Thread* self,
   // NO_THREAD_SAFETY_ANALYSIS for <monitor>->monitor_lock_, etc.
   DCHECK(self != nullptr);
   DCHECK(obj != nullptr);
+  if (obj->IsValueObject()) {
+    Runtime::Current()->GetMetrics()->SynchronizationOnValueClass()->AddOne();
+  }
+  if (com::android::art::flags::value_classes() && obj->IsValueObject()) {
+    uint32_t sdk_version = Runtime::Current()->GetSdkVersion();
+    // TODO(b/488315413): this is just to move the flag into trunk staging.
+    if (IsSdkVersionUnset(sdk_version) || IsSdkVersionSetAndAtLeast(sdk_version, SdkVersion::kC)) {
+      ThrowIdentityException(obj->GetClass());
+      return nullptr;
+    }
+  }
   self->AssertThreadSuspensionIsAllowable();
   obj = FakeLock(obj);
   uint32_t thread_id = self->GetMonitorThreadId();
@@ -1362,6 +1376,17 @@ bool Monitor::MonitorExit(Thread* self, ObjPtr<mirror::Object> obj) NO_THREAD_SA
   // NO_THREAD_SAFETY_ANALYSIS for <monitor>->monitor_lock_, etc.
   DCHECK(self != nullptr);
   DCHECK(obj != nullptr);
+  if (obj->IsValueObject()) {
+    Runtime::Current()->GetMetrics()->SynchronizationOnValueClass()->AddOne();
+  }
+  if (com::android::art::flags::value_classes() && obj->IsValueObject()) {
+    uint32_t sdk_version = Runtime::Current()->GetSdkVersion();
+    // TODO(b/488315413): this is just to move the flag into trunk staging.
+    if (IsSdkVersionUnset(sdk_version) || IsSdkVersionSetAndAtLeast(sdk_version, SdkVersion::kC)) {
+      ThrowIdentityException(obj->GetClass());
+      return false;
+    }
+  }
   self->AssertThreadSuspensionIsAllowable();
   obj = FakeUnlock(obj);
   StackHandleScope<1> hs(self);

@@ -19,6 +19,7 @@
 #include "aarch64/assembler-aarch64.h"
 #include "aarch64/registers-aarch64.h"
 #include "arch/arm64/asm_support_arm64.h"
+#include "arch/arm64/faulting_slow_path_arm64.h"
 #include "arch/arm64/instruction_set_features_arm64.h"
 #include "arch/arm64/jni_frame_arm64.h"
 #include "art_method-inl.h"
@@ -169,16 +170,6 @@ Location InvokeRuntimeCallingConvention::GetReturnLocation(DataType::Type return
   return ARM64ReturnLocation(return_type);
 }
 
-static RegisterSet OneRegInReferenceOutSaveEverythingCallerSaves() {
-  InvokeRuntimeCallingConvention calling_convention;
-  RegisterSet caller_saves = RegisterSet::Empty();
-  caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(0).GetCode());
-  DCHECK_EQ(calling_convention.GetRegisterAt(0).GetCode(),
-            RegisterFrom(calling_convention.GetReturnLocation(DataType::Type::kReference),
-                         DataType::Type::kReference).GetCode());
-  return caller_saves;
-}
-
 // NOLINT on __ macro to suppress wrong warning/fix (misc-macro-parentheses) from clang-tidy.
 #define __ down_cast<CodeGeneratorARM64*>(codegen)->GetVIXLAssembler()->  // NOLINT
 #define QUICK_ENTRY_POINT(x) QUICK_ENTRYPOINT_OFFSET(kArm64PointerSize, x).Int32Value()
@@ -205,15 +196,126 @@ void SlowPathCodeARM64::SaveLiveRegisters(CodeGenerator* codegen, LocationSummar
     stack_offset += fp_reg_size;
   }
 
-  InstructionCodeGeneratorARM64* visitor =
-      down_cast<CodeGeneratorARM64*>(codegen)->GetInstructionCodeGeneratorArm64();
-  visitor->SaveLiveRegistersHelper(locations, codegen->GetFirstRegisterSlotInSlowPath());
+  CodeGeneratorARM64* codegen_arm64 = down_cast<CodeGeneratorARM64*>(codegen);
+  codegen_arm64->SaveLiveRegistersHelper(locations, codegen->GetFirstRegisterSlotInSlowPath());
 }
 
 void SlowPathCodeARM64::RestoreLiveRegisters(CodeGenerator* codegen, LocationSummary* locations) {
-  InstructionCodeGeneratorARM64* visitor =
-      down_cast<CodeGeneratorARM64*>(codegen)->GetInstructionCodeGeneratorArm64();
-  visitor->RestoreLiveRegistersHelper(locations, codegen->GetFirstRegisterSlotInSlowPath());
+  CodeGeneratorARM64* codegen_arm64 = down_cast<CodeGeneratorARM64*>(codegen);
+  codegen_arm64->RestoreLiveRegistersHelper(locations, codegen->GetFirstRegisterSlotInSlowPath());
+}
+
+class SharedInvokeInterfaceSlowPathARM64 : public SlowPathCodeARM64 {
+ public:
+  // Since this is a deduplicated slow path, any invoke of the deduplicated ones is fine to pass to
+  // the constructor.
+  explicit SharedInvokeInterfaceSlowPathARM64(HInvokeInterface* invoke)
+      : SlowPathCodeARM64(invoke) {}
+
+  void EmitNativeCode(CodeGenerator* codegen) override {
+    CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
+    __ Bind(GetEntryLabel());
+    arm64_codegen->GenerateInvokeInterfaceCall(instruction_->AsInvokeInterface(),
+                                               /*branch_with_link=*/ false);
+  }
+
+  static void CheckTempConstraints(HInvokeInterface* invoke) {
+    if (!kIsDebugBuild) {
+      return;
+    }
+
+    // The first temp is the method register.
+    Register method_reg = XRegisterFrom(invoke->GetLocations()->GetTemp(0));
+    DCHECK(LocationFrom(method_reg)
+               .Equals(InvokeDexCallingConventionVisitorARM64().GetMethodLocation()))
+        << LocationFrom(method_reg) << " vs "
+        << InvokeDexCallingConventionVisitorARM64().GetMethodLocation();
+  }
+
+  const char* GetDescription() const override { return "SharedInvokeInterfaceSlowPathARM64"; }
+
+ private:
+  DISALLOW_COPY_AND_ASSIGN(SharedInvokeInterfaceSlowPathARM64);
+};
+
+class SharedInvokeBssStaticOrDirectSlowPathARM64 : public SlowPathCodeARM64 {
+ public:
+  explicit SharedInvokeBssStaticOrDirectSlowPathARM64(HInvokeStaticOrDirect* invoke)
+      : SlowPathCodeARM64(invoke) {}
+
+  void EmitNativeCode(CodeGenerator* codegen) override {
+    CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
+    __ Bind(GetEntryLabel());
+
+    HInvokeStaticOrDirect* invoke = instruction_->AsInvokeStaticOrDirect();
+    Location method_loc = InvokeDexCallingConventionVisitorARM64().GetMethodLocation();
+    arm64_codegen->LoadMethod(invoke->GetMethodLoadKind(), method_loc, invoke);
+
+    UseScratchRegisterScope temps(arm64_codegen->GetVIXLAssembler());
+    temps.Exclude(x16);
+    MemberOffset offset = ArtMethod::EntryPointFromQuickCompiledCodeOffset(kArm64PointerSize);
+    __ Ldr(x16, MemOperand(XRegisterFrom(method_loc), offset.Int32Value()));
+    __ Br(x16);
+  }
+
+  static void CheckTempConstraints(HInvokeStaticOrDirect* invoke) {
+    if (!kIsDebugBuild) {
+      return;
+    }
+    Register method_reg = XRegisterFrom(invoke->GetLocations()->GetTemp(0));
+    DCHECK(LocationFrom(method_reg)
+               .Equals(InvokeDexCallingConventionVisitorARM64().GetMethodLocation()))
+        << LocationFrom(method_reg) << " vs "
+        << InvokeDexCallingConventionVisitorARM64().GetMethodLocation();
+  }
+
+  const char* GetDescription() const override {
+    return "SharedInvokeBssStaticOrDirectSlowPathARM64";
+  }
+
+ private:
+  DISALLOW_COPY_AND_ASSIGN(SharedInvokeBssStaticOrDirectSlowPathARM64);
+};
+
+// This function is used to emit a faulting instruction (UDF) for a slow path
+// instead of a call to a quick entrypoint. `data` contains encoded arguments
+// (see Arm64FaultingSlowPathArguments).
+static void EmitFaultingInstructionForSlowPath(CodeGeneratorARM64* codegen,
+                                               SlowPathCodeARM64* slow_path,
+                                               uint16_t data) {
+  ExactAssemblyScope eas(codegen->GetVIXLAssembler(),
+                         kInstructionSize,
+                         CodeBufferCheckScope::kExactSize);
+  DCHECK(Arm64FaultingSlowPathArguments::IsValid(data)) << data;
+  __ udf(data);
+  codegen->RecordPcInfo(slow_path->GetInstruction());
+}
+
+static void SetupSlowPathRegisterArgument(Arm64FaultingSlowPathArguments& slow_path_args,
+                                          LocationSummary* locations,
+                                          size_t index) {
+  DCHECK(locations->InAt(index).IsCoreRegister());
+  slow_path_args.SetArg(
+      index, Arm64FaultingSlowPathArguments::Arg::Register(locations->InAt(index).reg()));
+}
+
+static void SetupSlowPathArgument(CodeGeneratorARM64* codegen,
+                                  UseScratchRegisterScope& temps,
+                                  Arm64FaultingSlowPathArguments& slow_path_args,
+                                  LocationSummary* locations,
+                                  size_t index) {
+  if (locations->InAt(index).IsConstant()) {
+    int64_t value = Int64FromLocation(locations->InAt(index));
+    if (!Arm64FaultingSlowPathArguments::Arg::IsEncodableConstant(value)) {
+      Register arg = temps.AcquireX();
+      codegen->MoveConstant(arg, locations->InAt(index).GetConstant());
+      slow_path_args.SetArg(index, Arm64FaultingSlowPathArguments::Arg::Register(arg.GetCode()));
+    } else {
+      slow_path_args.SetArg(index, Arm64FaultingSlowPathArguments::Arg::Constant(value));
+    }
+  } else {
+    SetupSlowPathRegisterArgument(slow_path_args, locations, index);
+  }
 }
 
 class BoundsCheckSlowPathARM64 : public SlowPathCodeARM64 {
@@ -225,6 +327,28 @@ class BoundsCheckSlowPathARM64 : public SlowPathCodeARM64 {
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
 
     __ Bind(GetEntryLabel());
+
+    if (codegen->GetCompilerOptions().GetFaultingSlowPaths()) {
+      // In faulting mode, we don't need to save any registers in the slow path, as all registers
+      // will be saved by the corresponding runtime entrypoint.
+      DCHECK_IMPLIES(instruction_->CanThrowIntoCatchBlock(),
+                     codegen->GetSlowPathSpills(locations).GetNumberOfRegisters() == 0u);
+      // Pack arguments (index and array length) and slow path type into the 16-bit immediate
+      // operand of a faulting instruction (UDF) to call a corresponding quick entrypoint from
+      // the signal handler.
+      UseScratchRegisterScope temps(arm64_codegen->GetVIXLAssembler());
+      Arm64FaultingSlowPathArguments slow_path_args;
+      SetupSlowPathArgument(arm64_codegen, temps, slow_path_args, locations, 0);
+      SetupSlowPathArgument(arm64_codegen, temps, slow_path_args, locations, 1);
+
+      slow_path_args.SetSlowPath(instruction_->AsBoundsCheck()->IsStringCharAt() ?
+          FaultingSlowPath::kStringBoundsCheck :
+          FaultingSlowPath::kArrayBoundsCheck);
+
+      EmitFaultingInstructionForSlowPath(arm64_codegen, this, slow_path_args.Data());
+      return;
+    }
+
     if (instruction_->CanThrowIntoCatchBlock()) {
       // Live registers will be restored in the catch block if caught.
       SaveLiveRegisters(codegen, instruction_->GetLocations());
@@ -283,18 +407,18 @@ class LoadMethodTypeSlowPathARM64 : public SlowPathCodeARM64 {
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
 
     __ Bind(GetEntryLabel());
-    SaveLiveRegisters(codegen, locations);
 
-    InvokeRuntimeCallingConvention calling_convention;
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    UseScratchRegisterScope temps(arm64_codegen->GetVIXLAssembler());
+    temps.Exclude(ip1);
     const dex::ProtoIndex proto_index = instruction_->AsLoadMethodType()->GetProtoIndex();
-    __ Mov(calling_convention.GetRegisterAt(0).W(), proto_index.index_);
+    __ Mov(ip1.W(), proto_index.index_);
 
     arm64_codegen->InvokeRuntime(kQuickResolveMethodType, instruction_, this);
     CheckEntrypointTypes<kQuickResolveMethodType, void*, uint32_t>();
 
     DataType::Type type = instruction_->GetType();
-    arm64_codegen->MoveLocation(out, calling_convention.GetReturnLocation(type), type);
-    RestoreLiveRegisters(codegen, locations);
+    arm64_codegen->MoveLocation(out, LocationFrom(ip1), type);
 
     __ B(GetExitLabel());
   }
@@ -322,16 +446,17 @@ class LoadClassSlowPathARM64 : public SlowPathCodeARM64 {
 
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
     __ Bind(GetEntryLabel());
-    SaveLiveRegisters(codegen, locations);
 
-    InvokeRuntimeCallingConvention calling_convention;
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    UseScratchRegisterScope temps(arm64_codegen->GetVIXLAssembler());
+    temps.Exclude(ip1);
     if (must_resolve_type) {
       DCHECK(IsSameDexFile(cls_->GetDexFile(), arm64_codegen->GetGraph()->GetDexFile()) ||
              arm64_codegen->GetCompilerOptions().WithinOatFile(&cls_->GetDexFile()) ||
              ContainsElement(Runtime::Current()->GetClassLinker()->GetBootClassPath(),
                              &cls_->GetDexFile()));
       dex::TypeIndex type_index = cls_->GetTypeIndex();
-      __ Mov(calling_convention.GetRegisterAt(0).W(), type_index.index_);
+      __ Mov(ip1.W(), type_index.index_);
       if (cls_->NeedsAccessCheck()) {
         CheckEntrypointTypes<kQuickResolveTypeAndVerifyAccess, void*, uint32_t>();
         arm64_codegen->InvokeRuntime(kQuickResolveTypeAndVerifyAccess, instruction_, this);
@@ -343,9 +468,7 @@ class LoadClassSlowPathARM64 : public SlowPathCodeARM64 {
     } else {
       DCHECK(must_do_clinit);
       Location source = instruction_->IsLoadClass() ? out : locations->InAt(0);
-      arm64_codegen->MoveLocation(LocationFrom(calling_convention.GetRegisterAt(0)),
-                                  source,
-                                  cls_->GetType());
+      arm64_codegen->MoveLocation(LocationFrom(ip1), source, cls_->GetType());
     }
     if (must_do_clinit) {
       arm64_codegen->InvokeRuntime(kQuickInitializeStaticStorage, instruction_, this);
@@ -357,9 +480,8 @@ class LoadClassSlowPathARM64 : public SlowPathCodeARM64 {
       DCHECK(out.IsCoreRegister());
       DCHECK(!locations->GetLiveRegisters()->ContainsCoreRegister(out.reg()));
       DataType::Type type = instruction_->GetType();
-      arm64_codegen->MoveLocation(out, calling_convention.GetReturnLocation(type), type);
+      arm64_codegen->MoveLocation(out, LocationFrom(ip1), type);
     }
-    RestoreLiveRegisters(codegen, locations);
     __ B(GetExitLabel());
   }
 
@@ -383,17 +505,16 @@ class LoadStringSlowPathARM64 : public SlowPathCodeARM64 {
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
 
     __ Bind(GetEntryLabel());
-    SaveLiveRegisters(codegen, locations);
 
-    InvokeRuntimeCallingConvention calling_convention;
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    UseScratchRegisterScope temps(arm64_codegen->GetVIXLAssembler());
+    temps.Exclude(ip1);
     const dex::StringIndex string_index = instruction_->AsLoadString()->GetStringIndex();
-    __ Mov(calling_convention.GetRegisterAt(0).W(), string_index.index_);
+    __ Mov(ip1.W(), string_index.index_);
     arm64_codegen->InvokeRuntime(kQuickResolveString, instruction_, this);
     CheckEntrypointTypes<kQuickResolveString, void*, uint32_t>();
     DataType::Type type = instruction_->GetType();
-    arm64_codegen->MoveLocation(locations->Out(), calling_convention.GetReturnLocation(type), type);
-
-    RestoreLiveRegisters(codegen, locations);
+    arm64_codegen->MoveLocation(locations->Out(), LocationFrom(ip1), type);
 
     __ B(GetExitLabel());
   }
@@ -468,6 +589,11 @@ class SuspendCheckSlowPathARM64 : public SlowPathCodeARM64 {
   DISALLOW_COPY_AND_ASSIGN(SuspendCheckSlowPathARM64);
 };
 
+static bool CanUseFaultingSlowPathForCheckCast(CodeGenerator* codegen, HCheckCast* check_cast) {
+  return codegen->GetCompilerOptions().GetFaultingSlowPaths() &&
+         codegen->IsTypeCheckSlowPathFatal(check_cast);
+}
+
 class TypeCheckSlowPathARM64 : public SlowPathCodeARM64 {
  public:
   TypeCheckSlowPathARM64(HInstruction* instruction, bool is_fatal)
@@ -481,6 +607,24 @@ class TypeCheckSlowPathARM64 : public SlowPathCodeARM64 {
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
 
     __ Bind(GetEntryLabel());
+
+    if (is_fatal_ && codegen->GetCompilerOptions().GetFaultingSlowPaths()) {
+      DCHECK(CanUseFaultingSlowPathForCheckCast(codegen, instruction_->AsCheckCast()));
+      // In faulting mode, we don't need to save any registers in the slow path, as all registers
+      // will be saved by the corresponding runtime entrypoint.
+      DCHECK_IMPLIES(instruction_->CanThrowIntoCatchBlock(),
+                     codegen->GetSlowPathSpills(locations).GetNumberOfRegisters() == 0u);
+      // Pack arguments (object and destination type) and slow path type into the 16-bit immediate
+      // operand of a faulting instruction (UDF) to call a corresponding quick entrypoint from
+      // the signal handler.
+      Arm64FaultingSlowPathArguments slow_path_args;
+      SetupSlowPathRegisterArgument(slow_path_args, locations, 0);
+      SetupSlowPathRegisterArgument(slow_path_args, locations, 1);
+      slow_path_args.SetSlowPath(FaultingSlowPath::kTypeCheck);
+
+      EmitFaultingInstructionForSlowPath(arm64_codegen, this, slow_path_args.Data());
+      return;
+    }
 
     if (!is_fatal_ || instruction_->CanThrowIntoCatchBlock()) {
       SaveLiveRegisters(codegen, locations);
@@ -532,11 +676,29 @@ class DeoptimizationSlowPathARM64 : public SlowPathCodeARM64 {
   void EmitNativeCode(CodeGenerator* codegen) override {
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
     __ Bind(GetEntryLabel());
-    LocationSummary* locations = instruction_->GetLocations();
-    SaveLiveRegisters(codegen, locations);
-    InvokeRuntimeCallingConvention calling_convention;
-    __ Mov(calling_convention.GetRegisterAt(0),
-           static_cast<uint32_t>(instruction_->AsDeoptimize()->GetDeoptimizationKind()));
+
+    if (codegen->GetCompilerOptions().GetFaultingSlowPaths()) {
+      // In faulting mode, we don't need to save any registers in the slow path, as all registers
+      // will be saved by the corresponding runtime entrypoint.
+      DCHECK_EQ(codegen->GetSlowPathSpills(instruction_->GetLocations()).GetNumberOfRegisters(),
+                0u);
+      // Pack the deoptimization kind and slow path type into the 16-bit immediate operand of
+      // a faulting instruction (UDF) to call a corresponding quick entrypoint from the signal
+      // handler.
+      Arm64FaultingSlowPathArguments slow_path_args;
+      slow_path_args.SetArg(0,
+                            Arm64FaultingSlowPathArguments::Arg::Constant(static_cast<int64_t>(
+                                instruction_->AsDeoptimize()->GetDeoptimizationKind())));
+      slow_path_args.SetSlowPath(FaultingSlowPath::kDeoptimize);
+
+      EmitFaultingInstructionForSlowPath(arm64_codegen, this, slow_path_args.Data());
+      return;
+    }
+
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    UseScratchRegisterScope temps(arm64_codegen->GetVIXLAssembler());
+    temps.Exclude(ip1);
+    __ Mov(ip1.W(), static_cast<uint32_t>(instruction_->AsDeoptimize()->GetDeoptimizationKind()));
     arm64_codegen->InvokeRuntime(kQuickDeoptimize, instruction_, this);
     CheckEntrypointTypes<kQuickDeoptimize, void, DeoptimizationKind>();
   }
@@ -960,19 +1122,20 @@ class CompileOptimizedSlowPathARM64 : public SlowPathCodeARM64 {
 
 class ConstantTableARM64 : public SlowPathCodeARM64 {
  public:
-  explicit ConstantTableARM64(HLoadConstantTableEntry* load)
-      : SlowPathCodeARM64(load) {}
+  ConstantTableARM64(HInstruction* instruction,
+                     DataType::Type data_type,
+                     ArrayRef<const uint8_t> data)
+      : SlowPathCodeARM64(instruction), data_type_(data_type), data_(data) {}
 
   void EmitNativeCode(CodeGenerator* codegen) override {
     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
-    HLoadConstantTableEntry* load = down_cast<HLoadConstantTableEntry*>(instruction_);
-    size_t entry_size = DataType::Size(load->GetType());
+    size_t entry_size = DataType::Size(data_type_);
     DCHECK(IsPowerOfTwo(entry_size));
 
     // We may need a 4B padding before the table for 8B entries.
     // The actual size is known only after we construct the `EmissionCheckScope`.
     size_t max_padding = (entry_size & 8u) >> 1;
-    size_t table_size = RoundUp(entry_size * load->GetEntries().size(), /* code alignment */ 4u);
+    size_t table_size = RoundUp(data_.size(), /* code alignment */ 4u);
     EmissionCheckScope guard(arm64_codegen->GetVIXLAssembler(), max_padding + table_size);
 
     // Align data, bind the data start and emit the data.
@@ -984,8 +1147,8 @@ class ConstantTableARM64 : public SlowPathCodeARM64 {
     DCHECK_LT(static_cast<size_t>(GetEntryLabel()->GetLocation() - GetAdrLabel()->GetLocation()),
               1 * MB);
     buffer->EmitZeroedBytes(table_size);
-    CodeGenerator::CopyConstantTableData(
-        load, buffer->GetOffsetAddress<uint8_t*>(GetEntryLabel()->GetLocation()));
+    uint8_t* dest = buffer->GetOffsetAddress<uint8_t*>(GetEntryLabel()->GetLocation());
+    memcpy(dest, data_.data(), data_.size());
   }
 
   vixl::aarch64::Label* GetAdrLabel() { return &adr_label_; }
@@ -995,6 +1158,8 @@ class ConstantTableARM64 : public SlowPathCodeARM64 {
   }
 
  private:
+  const DataType::Type data_type_;
+  const ArrayRef<const uint8_t> data_;
   vixl::aarch64::Label adr_label_;
 };
 
@@ -1110,9 +1275,7 @@ CodeGeneratorARM64::CodeGeneratorARM64(HGraph* graph,
       block_labels_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
       jump_tables_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
       location_builder_neon_(graph, this),
-      instruction_visitor_neon_(graph, this),
       location_builder_sve_(graph, this),
-      instruction_visitor_sve_(graph, this),
       move_resolver_(graph->GetAllocator(), this),
       assembler_(graph->GetAllocator(),
                  compiler_options.GetInstructionSetFeatures()->AsArm64InstructionSetFeatures()),
@@ -1132,6 +1295,8 @@ CodeGeneratorARM64::CodeGeneratorARM64(HGraph* graph,
       boot_image_other_patches_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
       call_entrypoint_patches_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
       baker_read_barrier_patches_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
+      check_cast_stub_patches_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
+      clinit_check_stub_patches_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
       jit_patches_(&assembler_, graph->GetAllocator()),
       jit_baker_read_barrier_slow_paths_(std::less<uint32_t>(),
                                          graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)) {
@@ -1142,10 +1307,8 @@ CodeGeneratorARM64::CodeGeneratorARM64(HGraph* graph,
   bool use_sve = ShouldUseSVE();
   if (use_sve) {
     location_builder_ = &location_builder_sve_;
-    instruction_visitor_ = &instruction_visitor_sve_;
   } else {
     location_builder_ = &location_builder_neon_;
-    instruction_visitor_ = &instruction_visitor_neon_;
   }
 }
 
@@ -1291,7 +1454,7 @@ Location ParallelMoveResolverARM64::AllocateScratchLocationFor(Location::Kind ki
   } else {
     DCHECK_EQ(kind, Location::kFpuRegister);
     scratch = codegen_->GetGraph()->HasSIMD()
-        ? codegen_->GetInstructionCodeGeneratorArm64()->AllocateSIMDScratchLocation(&vixl_temps_)
+        ? codegen_->AllocateSIMDScratchLocation(&vixl_temps_)
         : LocationFrom(vixl_temps_.AcquireD());
   }
   AddScratchLocation(scratch);
@@ -1304,7 +1467,7 @@ void ParallelMoveResolverARM64::FreeScratchLocation(Location loc) {
   } else {
     DCHECK(loc.IsFpuRegister());
     if (codegen_->GetGraph()->HasSIMD()) {
-      codegen_->GetInstructionCodeGeneratorArm64()->FreeSIMDScratchLocation(loc, &vixl_temps_);
+      codegen_->FreeSIMDScratchLocation(loc, &vixl_temps_);
     } else {
       vixl_temps_.Release(DRegisterFrom(loc));
     }
@@ -1924,7 +2087,7 @@ void CodeGeneratorARM64::MoveLocation(Location destination,
       DCHECK(dst.Is64Bits() == source.IsDoubleStackSlot());
       __ Ldr(dst, StackOperandFrom(source));
     } else if (source.IsSIMDStackSlot()) {
-      GetInstructionCodeGeneratorArm64()->LoadSIMDRegFromStack(destination, source);
+      LoadSIMDRegFromStack(destination, source);
     } else if (source.IsConstant()) {
       DCHECK(CoherentConstantAndType(source, dst_type));
       MoveConstant(dst, source.GetConstant());
@@ -1948,14 +2111,14 @@ void CodeGeneratorARM64::MoveLocation(Location destination,
       } else {
         DCHECK(destination.IsFpuRegister());
         if (GetGraph()->HasSIMD()) {
-          GetInstructionCodeGeneratorArm64()->MoveSIMDRegToSIMDReg(destination, source);
+          MoveSIMDRegToSIMDReg(destination, source);
         } else {
           __ Fmov(VRegister(dst), FPRegisterFrom(source, dst_type));
         }
       }
     }
   } else if (destination.IsSIMDStackSlot()) {
-    GetInstructionCodeGeneratorArm64()->MoveToSIMDStackSlot(destination, source);
+    MoveToSIMDStackSlot(destination, source);
   } else {  // The destination is not a register. It must be a stack slot.
     DCHECK(destination.IsStackSlot() || destination.IsDoubleStackSlot());
     if (source.IsCoreRegister() || source.IsFpuRegister()) {
@@ -2293,6 +2456,7 @@ void CodeGeneratorARM64::InvokeRuntimeWithoutRecordingPcInfo(int32_t entry_point
 }
 
 void InstructionCodeGeneratorARM64::GenerateClassInitializationCheck(SlowPathCodeARM64* slow_path,
+                                                                     HInstruction* instruction,
                                                                      Register class_reg) {
   UseScratchRegisterScope temps(GetVIXLAssembler());
   Register temp = temps.AcquireW();
@@ -2304,8 +2468,15 @@ void InstructionCodeGeneratorARM64::GenerateClassInitializationCheck(SlowPathCod
   // show that this pattern is slower (tested on little cores).
   __ Ldrb(temp, HeapOperand(class_reg, kClassStatusByteOffset));
   __ Cmp(temp, kShiftedVisiblyInitializedValue);
-  __ B(lo, slow_path->GetEntryLabel());
-  __ Bind(slow_path->GetExitLabel());
+
+  if (slow_path != nullptr) {
+    __ B(lo, slow_path->GetEntryLabel());
+  } else {
+    vixl::aarch64::Label resume;
+    __ Adr(lr, &resume);
+    codegen_->EmitClinitCheckStubBranch(instruction, class_reg.GetCode());
+    __ Bind(&resume);
+  }
 }
 
 void InstructionCodeGeneratorARM64::GenerateBitstringTypeCheckCompare(
@@ -2725,15 +2896,7 @@ void LocationsBuilderARM64::VisitAdd(HAdd* instruction) {
   HandleBinaryOp(instruction);
 }
 
-void InstructionCodeGeneratorARM64::VisitAdd(HAdd* instruction) {
-  HandleBinaryOp(instruction);
-}
-
 void LocationsBuilderARM64::VisitAnd(HAnd* instruction) {
-  HandleBinaryOp(instruction);
-}
-
-void InstructionCodeGeneratorARM64::VisitAnd(HAnd* instruction) {
   HandleBinaryOp(instruction);
 }
 
@@ -2983,8 +3146,7 @@ void InstructionCodeGeneratorARM64::VisitArrayGet(HArrayGet* instruction) {
   Location index = locations->InAt(1);
   Location out = locations->Out();
   uint32_t offset = CodeGenerator::GetArrayDataOffset(instruction);
-  const bool maybe_compressed_char_at = mirror::kUseStringCompression &&
-                                        instruction->IsStringCharAt();
+  const bool maybe_compressed_char_at = instruction->IsStringCharAt();
   MacroAssembler* masm = GetVIXLAssembler();
   UseScratchRegisterScope temps(masm);
 
@@ -3123,7 +3285,7 @@ void InstructionCodeGeneratorARM64::VisitArrayLength(HArrayLength* instruction) 
     codegen_->MaybeRecordImplicitNullCheck(instruction);
   }
   // Mask out compression flag from String's array length.
-  if (mirror::kUseStringCompression && instruction->IsStringLength()) {
+  if (instruction->IsStringLength()) {
     __ Lsr(out.W(), out.W(), 1u);
   }
 }
@@ -3346,8 +3508,18 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
 void LocationsBuilderARM64::VisitBoundsCheck(HBoundsCheck* instruction) {
   RegisterSet caller_saves = RegisterSet::Empty();
   InvokeRuntimeCallingConvention calling_convention;
-  caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(0).GetCode());
-  caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(1).GetCode());
+  if (!codegen_->GetCompilerOptions().GetFaultingSlowPaths()) {
+    // In the slow path, we only need to save registers that will be overwritten there.
+    // Currently, that's only the registers used to pass the two arguments (index and length)
+    // to the runtime entry point. Since it saves all registers, we don't need to save
+    // any other non-callee-saved registers.
+    //
+    // For faulting slow paths, we don't call the runtime entry point explicitly, so we
+    // don't use any registers. The corresponding runtime entry point saves all registers,
+    // so there's nothing to save in the slow path.
+    caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(0).GetCode());
+    caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(1).GetCode());
+  }
   LocationSummary* locations = codegen_->CreateThrowingSlowPathLocations(instruction, caller_saves);
 
   // If both index and length are constant, we can check the bounds statically and
@@ -3389,6 +3561,15 @@ void InstructionCodeGeneratorARM64::VisitBoundsCheck(HBoundsCheck* instruction) 
       }
       return;
     }
+    if (index == 0) {
+      // Since `length` is >= 0, and `index` is `0`, we can optimize `cmp(0, length) + B(hs)`
+      // to `cbz(length)`.
+      BoundsCheckSlowPathARM64* slow_path =
+          new (codegen_->GetScopedAllocator()) BoundsCheckSlowPathARM64(instruction);
+      codegen_->AddSlowPath(slow_path);
+      __ Cbz(InputRegisterAt(instruction, 1), slow_path->GetEntryLabel());
+      return;
+    }
     // Only the index is constant: change the order of the operands and commute the condition
     // so we can use an immediate constant for the index (only the second input to a cmp
     // instruction can be an immediate).
@@ -3412,15 +3593,22 @@ void LocationsBuilderARM64::VisitClinitCheck(HClinitCheck* check) {
     locations->SetOut(Location::SameAsFirstInput());
   }
   // Rely on the type initialization to save everything we need.
-  locations->SetCustomSlowPathCallerSaves(OneRegInReferenceOutSaveEverythingCallerSaves());
+  locations->SetCustomSlowPathCallerSaves(RegisterSet::Empty());  // No caller-save registers.
 }
 
 void InstructionCodeGeneratorARM64::VisitClinitCheck(HClinitCheck* check) {
   // We assume the class is not null.
-  SlowPathCodeARM64* slow_path =
-      new (codegen_->GetScopedAllocator()) LoadClassSlowPathARM64(check->GetLoadClass(), check);
-  codegen_->AddSlowPath(slow_path);
-  GenerateClassInitializationCheck(slow_path, InputRegisterAt(check, 0));
+  SlowPathCodeARM64* slow_path = nullptr;
+  if (!codegen_->GetCompilerOptions().IsAotCompiler()) {
+    // JIT can't use the clinit thunks, so we always need a slow path in that case.
+    slow_path =
+        new (codegen_->GetScopedAllocator()) LoadClassSlowPathARM64(check->GetLoadClass(), check);
+    codegen_->AddSlowPath(slow_path);
+  }
+  GenerateClassInitializationCheck(slow_path, check, InputRegisterAt(check, 0));
+  if (slow_path != nullptr) {
+    __ Bind(slow_path->GetExitLabel());
+  }
 }
 
 static bool IsFloatingPointZeroConstant(HInstruction* inst) {
@@ -3582,8 +3770,7 @@ void InstructionCodeGeneratorARM64::HandleCondition(HCondition* instruction) {
   M(Above)                                                                               \
   M(AboveOrEqual)
 #define DEFINE_CONDITION_VISITORS(Name)                                                  \
-void LocationsBuilderARM64::Visit##Name(H##Name* comp) { HandleCondition(comp); }         \
-void InstructionCodeGeneratorARM64::Visit##Name(H##Name* comp) { HandleCondition(comp); }
+void LocationsBuilderARM64::Visit##Name(H##Name* comp) { HandleCondition(comp); }
 FOR_EACH_CONDITION_INSTRUCTION(DEFINE_CONDITION_VISITORS)
 #undef DEFINE_CONDITION_VISITORS
 #undef FOR_EACH_CONDITION_INSTRUCTION
@@ -4197,10 +4384,7 @@ void InstructionCodeGeneratorARM64::VisitIf(HIf* if_instr) {
 void LocationsBuilderARM64::VisitDeoptimize(HDeoptimize* deoptimize) {
   LocationSummary* locations =
       LocationSummary::Create(allocator_, deoptimize, LocationSummary::kCallOnSlowPath);
-  InvokeRuntimeCallingConvention calling_convention;
-  RegisterSet caller_saves = RegisterSet::Empty();
-  caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(0).GetCode());
-  locations->SetCustomSlowPathCallerSaves(caller_saves);
+  locations->SetCustomSlowPathCallerSaves(RegisterSet::Empty());  // No caller-save registers.
   if (IsBooleanValueOrMaterializedCondition(deoptimize->InputAt(0))) {
     locations->SetInAt(0, Location::RequiresCoreRegister());
   }
@@ -4408,7 +4592,7 @@ void LocationsBuilderARM64::VisitInstanceOf(HInstanceOf* instruction) {
   // Note that TypeCheckSlowPathARM64 uses this register too.
   locations->SetOut(Location::RequiresCoreRegister(), Location::kOutputOverlap);
   // Add temps if necessary for read barriers.
-  locations->AddRegisterTemps(
+  locations->AddCoreRegisterTemps(
       NumberOfInstanceOfTemps(codegen_->EmitReadBarrier(), type_check_kind));
 }
 
@@ -4686,15 +4870,49 @@ void LocationsBuilderARM64::VisitCheckCast(HCheckCast* instruction) {
   TypeCheckKind type_check_kind = instruction->GetTypeCheckKind();
   LocationSummary::CallKind call_kind = codegen_->GetCheckCastCallKind(instruction);
   LocationSummary* locations = LocationSummary::Create(allocator_, instruction, call_kind);
-  locations->SetInAt(0, Location::RequiresCoreRegister());
-  if (type_check_kind == TypeCheckKind::kBitstringCheck) {
-    locations->SetInAt(1, Location::ConstantLocation(instruction->InputAt(1)));
-    locations->SetInAt(2, Location::ConstantLocation(instruction->InputAt(2)));
-    locations->SetInAt(3, Location::ConstantLocation(instruction->InputAt(3)));
-  } else {
-    locations->SetInAt(1, Location::RequiresCoreRegister());
+  if (locations->OnlyCallsOnSlowPath()) {
+    RegisterSet caller_saves = RegisterSet::Empty();
+    // For fatal faulting slow paths we don't need to save caller-saved registers because the
+    // corresponding runtime entry point saves them.
+    if (!CanUseFaultingSlowPathForCheckCast(codegen_, instruction)) {
+      InvokeRuntimeCallingConvention calling_convention;
+      caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(0).GetCode());
+      caller_saves.AddCoreRegister(calling_convention.GetRegisterAt(1).GetCode());
+      if (kIsDebugBuild) {
+        CheckCastStubCallingConvention stub_calling_convention;
+        DCHECK_EQ(calling_convention.GetRegisterAt(0).GetCode(),
+                  stub_calling_convention.GetObjectRegister().GetCode());
+        DCHECK_EQ(calling_convention.GetRegisterAt(1).GetCode(),
+                  stub_calling_convention.GetTempRegister().GetCode());
+      }
+    }
+    locations->SetCustomSlowPathCallerSaves(caller_saves);
   }
-  locations->AddRegisterTemps(NumberOfCheckCastTemps(codegen_->EmitReadBarrier(), type_check_kind));
+  // For AOT compilation, use a fixed register contract for interface checks to call the shared
+  // stub.
+  // TODO(solanes): Worth it to do it for JIT too? We could only share intra-method and not
+  // inter-method.
+  if (codegen_->GetCompilerOptions().IsAotCompiler() &&
+      (type_check_kind == TypeCheckKind::kInterfaceCheck ||
+       type_check_kind == TypeCheckKind::kAbstractClassCheck ||
+       type_check_kind == TypeCheckKind::kClassHierarchyCheck ||
+       type_check_kind == TypeCheckKind::kArrayObjectCheck)) {
+    CheckCastStubCallingConvention calling_convention;
+    locations->SetInAt(0, LocationFrom(calling_convention.GetObjectRegister()));
+    locations->SetInAt(1, Location::RequiresCoreRegister());
+    locations->AddTemp(LocationFrom(calling_convention.GetTempRegister()));
+  } else {
+    locations->SetInAt(0, Location::RequiresCoreRegister());
+    if (type_check_kind == TypeCheckKind::kBitstringCheck) {
+      locations->SetInAt(1, Location::ConstantLocation(instruction->InputAt(1)));
+      locations->SetInAt(2, Location::ConstantLocation(instruction->InputAt(2)));
+      locations->SetInAt(3, Location::ConstantLocation(instruction->InputAt(3)));
+    } else {
+      locations->SetInAt(1, Location::RequiresCoreRegister());
+    }
+    locations->AddCoreRegisterTemps(
+        NumberOfCheckCastTemps(codegen_->EmitReadBarrier(), type_check_kind));
+  }
 }
 
 void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
@@ -4705,7 +4923,7 @@ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
   Register cls = (type_check_kind == TypeCheckKind::kBitstringCheck)
       ? Register()
       : InputRegisterAt(instruction, 1);
-  const size_t num_temps = NumberOfCheckCastTemps(codegen_->EmitReadBarrier(), type_check_kind);
+  const size_t num_temps = locations->GetTempCount();
   DCHECK_GE(num_temps, 1u);
   DCHECK_LE(num_temps, 3u);
   Location temp_loc = locations->GetTemp(0);
@@ -4721,16 +4939,21 @@ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
   const uint32_t object_array_data_offset =
       mirror::Array::DataOffset(kHeapReferenceSize).Uint32Value();
 
-  bool is_type_check_slow_path_fatal = codegen_->IsTypeCheckSlowPathFatal(instruction);
-  SlowPathCodeARM64* type_check_slow_path =
-      new (codegen_->GetScopedAllocator()) TypeCheckSlowPathARM64(
-          instruction, is_type_check_slow_path_fatal);
-  codegen_->AddSlowPath(type_check_slow_path);
-
+  const bool shared_check_cast_stub = codegen_->GetCompilerOptions().IsAotCompiler() &&
+                                      (type_check_kind == TypeCheckKind::kInterfaceCheck ||
+                                       type_check_kind == TypeCheckKind::kAbstractClassCheck ||
+                                       type_check_kind == TypeCheckKind::kClassHierarchyCheck ||
+                                       type_check_kind == TypeCheckKind::kArrayObjectCheck);
   vixl::aarch64::Label done;
-  // Avoid null check if we know obj is not null.
-  if (instruction->MustDoNullCheck()) {
-    __ Cbz(obj, &done);
+  SlowPathCodeARM64* type_check_slow_path = nullptr;
+  if (!shared_check_cast_stub) {
+    bool is_type_check_slow_path_fatal = codegen_->IsTypeCheckSlowPathFatal(instruction);
+    type_check_slow_path = new (codegen_->GetScopedAllocator())
+        TypeCheckSlowPathARM64(instruction, is_type_check_slow_path_fatal);
+    codegen_->AddSlowPath(type_check_slow_path);
+    if (instruction->MustDoNullCheck()) {
+      __ Cbz(obj, &done);
+    }
   }
 
   switch (type_check_kind) {
@@ -4752,92 +4975,104 @@ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
     }
 
     case TypeCheckKind::kAbstractClassCheck: {
-      // /* HeapReference<Class> */ temp = obj->klass_
-      GenerateReferenceLoadTwoRegisters(instruction,
-                                        temp_loc,
-                                        obj_loc,
-                                        class_offset,
-                                        maybe_temp2_loc,
-                                        kWithoutReadBarrier);
+      if (shared_check_cast_stub) {
+        codegen_->EmitCheckCastStubBranch(instruction, cls.GetCode());
+      } else {
+        // /* HeapReference<Class> */ temp = obj->klass_
+        GenerateReferenceLoadTwoRegisters(instruction,
+                                          temp_loc,
+                                          obj_loc,
+                                          class_offset,
+                                          maybe_temp2_loc,
+                                          kWithoutReadBarrier);
 
-      // If the class is abstract, we eagerly fetch the super class of the
-      // object to avoid doing a comparison we know will fail.
-      vixl::aarch64::Label loop;
-      __ Bind(&loop);
-      // /* HeapReference<Class> */ temp = temp->super_class_
-      GenerateReferenceLoadOneRegister(instruction,
-                                       temp_loc,
-                                       super_offset,
-                                       maybe_temp2_loc,
-                                       kWithoutReadBarrier);
+        // If the class is abstract, we eagerly fetch the super class of the
+        // object to avoid doing a comparison we know will fail.
+        vixl::aarch64::Label loop;
+        __ Bind(&loop);
+        // /* HeapReference<Class> */ temp = temp->super_class_
+        GenerateReferenceLoadOneRegister(instruction,
+                                         temp_loc,
+                                         super_offset,
+                                         maybe_temp2_loc,
+                                         kWithoutReadBarrier);
 
-      // If the class reference currently in `temp` is null, jump to the slow path to throw the
-      // exception.
-      __ Cbz(temp, type_check_slow_path->GetEntryLabel());
-      // Otherwise, compare classes.
-      __ Cmp(temp, cls);
-      __ B(ne, &loop);
+        // If the class reference currently in `temp` is null, jump to the slow path to throw the
+        // exception.
+        __ Cbz(temp, type_check_slow_path->GetEntryLabel());
+        // Otherwise, compare classes.
+        __ Cmp(temp, cls);
+        __ B(ne, &loop);
+      }
       break;
     }
 
     case TypeCheckKind::kClassHierarchyCheck: {
-      // /* HeapReference<Class> */ temp = obj->klass_
-      GenerateReferenceLoadTwoRegisters(instruction,
-                                        temp_loc,
-                                        obj_loc,
-                                        class_offset,
-                                        maybe_temp2_loc,
-                                        kWithoutReadBarrier);
+      if (shared_check_cast_stub) {
+        codegen_->EmitCheckCastStubBranch(instruction, cls.GetCode());
+      } else {
+        // /* HeapReference<Class> */ temp = obj->klass_
+        GenerateReferenceLoadTwoRegisters(instruction,
+                                          temp_loc,
+                                          obj_loc,
+                                          class_offset,
+                                          maybe_temp2_loc,
+                                          kWithoutReadBarrier);
 
-      // Walk over the class hierarchy to find a match.
-      vixl::aarch64::Label loop;
-      __ Bind(&loop);
-      __ Cmp(temp, cls);
-      __ B(eq, &done);
+        // Walk over the class hierarchy to find a match.
+        vixl::aarch64::Label loop;
+        __ Bind(&loop);
+        __ Cmp(temp, cls);
+        __ B(eq, &done);
 
-      // /* HeapReference<Class> */ temp = temp->super_class_
-      GenerateReferenceLoadOneRegister(instruction,
-                                       temp_loc,
-                                       super_offset,
-                                       maybe_temp2_loc,
-                                       kWithoutReadBarrier);
+        // /* HeapReference<Class> */ temp = temp->super_class_
+        GenerateReferenceLoadOneRegister(instruction,
+                                         temp_loc,
+                                         super_offset,
+                                         maybe_temp2_loc,
+                                         kWithoutReadBarrier);
 
-      // If the class reference currently in `temp` is not null, jump
-      // back at the beginning of the loop.
-      __ Cbnz(temp, &loop);
-      // Otherwise, jump to the slow path to throw the exception.
-      __ B(type_check_slow_path->GetEntryLabel());
+        // If the class reference currently in `temp` is not null, jump
+        // back at the beginning of the loop.
+        __ Cbnz(temp, &loop);
+        // Otherwise, jump to the slow path to throw the exception.
+        __ B(type_check_slow_path->GetEntryLabel());
+      }
       break;
     }
 
     case TypeCheckKind::kArrayObjectCheck: {
-      // /* HeapReference<Class> */ temp = obj->klass_
-      GenerateReferenceLoadTwoRegisters(instruction,
-                                        temp_loc,
-                                        obj_loc,
-                                        class_offset,
-                                        maybe_temp2_loc,
-                                        kWithoutReadBarrier);
+      if (shared_check_cast_stub) {
+        codegen_->EmitCheckCastStubBranch(instruction, cls.GetCode());
+      } else {
+        // /* HeapReference<Class> */ temp = obj->klass_
+        GenerateReferenceLoadTwoRegisters(instruction,
+                                          temp_loc,
+                                          obj_loc,
+                                          class_offset,
+                                          maybe_temp2_loc,
+                                          kWithoutReadBarrier);
 
-      // Do an exact check.
-      __ Cmp(temp, cls);
-      __ B(eq, &done);
+        // Do an exact check.
+        __ Cmp(temp, cls);
+        __ B(eq, &done);
 
-      // Otherwise, we need to check that the object's class is a non-primitive array.
-      // /* HeapReference<Class> */ temp = temp->component_type_
-      GenerateReferenceLoadOneRegister(instruction,
-                                       temp_loc,
-                                       component_offset,
-                                       maybe_temp2_loc,
-                                       kWithoutReadBarrier);
+        // Otherwise, we need to check that the object's class is a non-primitive array.
+        // /* HeapReference<Class> */ temp = temp->component_type_
+        GenerateReferenceLoadOneRegister(instruction,
+                                         temp_loc,
+                                         component_offset,
+                                         maybe_temp2_loc,
+                                         kWithoutReadBarrier);
 
-      // If the component type is null, jump to the slow path to throw the exception.
-      __ Cbz(temp, type_check_slow_path->GetEntryLabel());
-      // Otherwise, the object is indeed an array. Further check that this component type is not a
-      // primitive type.
-      __ Ldrh(temp, HeapOperand(temp, primitive_offset));
-      static_assert(Primitive::kPrimNot == 0, "Expected 0 for kPrimNot");
-      __ Cbnz(temp, type_check_slow_path->GetEntryLabel());
+        // If the component type is null, jump to the slow path to throw the exception.
+        __ Cbz(temp, type_check_slow_path->GetEntryLabel());
+        // Otherwise, the object is indeed an array. Further check that this component type is not a
+        // primitive type.
+        __ Ldrh(temp, HeapOperand(temp, primitive_offset));
+        static_assert(Primitive::kPrimNot == 0, "Expected 0 for kPrimNot");
+        __ Cbnz(temp, type_check_slow_path->GetEntryLabel());
+      }
       break;
     }
 
@@ -4854,34 +5089,31 @@ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
       __ B(type_check_slow_path->GetEntryLabel());
       break;
     case TypeCheckKind::kInterfaceCheck: {
-      // /* HeapReference<Class> */ temp = obj->klass_
-      GenerateReferenceLoadTwoRegisters(instruction,
-                                        temp_loc,
-                                        obj_loc,
-                                        class_offset,
-                                        maybe_temp2_loc,
-                                        kWithoutReadBarrier);
+      if (codegen_->GetCompilerOptions().IsAotCompiler()) {
+        codegen_->EmitCheckCastStubBranch(instruction, cls.GetCode());
+      } else {
+        // /* HeapReference<Class> */ temp = obj->klass_
+        GenerateReferenceLoadTwoRegisters(
+            instruction, temp_loc, obj_loc, class_offset, maybe_temp2_loc, kWithoutReadBarrier);
 
-      // /* HeapReference<Class> */ temp = temp->iftable_
-      GenerateReferenceLoadOneRegister(instruction,
-                                       temp_loc,
-                                       iftable_offset,
-                                       maybe_temp2_loc,
-                                       kWithoutReadBarrier);
-      // Load the size of the `IfTable`. The `Class::iftable_` is never null.
-      __ Ldr(WRegisterFrom(maybe_temp2_loc), HeapOperand(temp.W(), array_length_offset));
-      // Loop through the iftable and check if any class matches.
-      vixl::aarch64::Label start_loop;
-      __ Bind(&start_loop);
-      __ Cbz(WRegisterFrom(maybe_temp2_loc), type_check_slow_path->GetEntryLabel());
-      __ Ldr(WRegisterFrom(maybe_temp3_loc), HeapOperand(temp.W(), object_array_data_offset));
-      GetAssembler()->MaybeUnpoisonHeapReference(WRegisterFrom(maybe_temp3_loc));
-      // Go to next interface.
-      __ Add(temp, temp, 2 * kHeapReferenceSize);
-      __ Sub(WRegisterFrom(maybe_temp2_loc), WRegisterFrom(maybe_temp2_loc), 2);
-      // Compare the classes and continue the loop if they do not match.
-      __ Cmp(cls, WRegisterFrom(maybe_temp3_loc));
-      __ B(ne, &start_loop);
+        // /* HeapReference<Class> */ temp = temp->iftable_
+        GenerateReferenceLoadOneRegister(
+            instruction, temp_loc, iftable_offset, maybe_temp2_loc, kWithoutReadBarrier);
+        // Load the size of the `IfTable`. The `Class::iftable_` is never null.
+        __ Ldr(WRegisterFrom(maybe_temp2_loc), HeapOperand(temp.W(), array_length_offset));
+        // Loop through the iftable and check if any class matches.
+        vixl::aarch64::Label start_loop;
+        __ Bind(&start_loop);
+        __ Cbz(WRegisterFrom(maybe_temp2_loc), type_check_slow_path->GetEntryLabel());
+        __ Ldr(WRegisterFrom(maybe_temp3_loc), HeapOperand(temp.W(), object_array_data_offset));
+        GetAssembler()->MaybeUnpoisonHeapReference(WRegisterFrom(maybe_temp3_loc));
+        // Go to next interface.
+        __ Add(temp, temp, 2 * kHeapReferenceSize);
+        __ Sub(WRegisterFrom(maybe_temp2_loc), WRegisterFrom(maybe_temp2_loc), 2);
+        // Compare the classes and continue the loop if they do not match.
+        __ Cmp(cls, WRegisterFrom(maybe_temp3_loc));
+        __ B(ne, &start_loop);
+      }
       break;
     }
 
@@ -4901,7 +5133,9 @@ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
   }
   __ Bind(&done);
 
-  __ Bind(type_check_slow_path->GetExitLabel());
+  if (type_check_slow_path != nullptr) {
+    __ Bind(type_check_slow_path->GetExitLabel());
+  }
 }
 
 void LocationsBuilderARM64::VisitIntConstant(HIntConstant* constant) {
@@ -4975,13 +5209,53 @@ void CodeGeneratorARM64::MaybeGenerateInlineCacheCheck(HInstruction* instruction
   }
 }
 
+void CodeGeneratorARM64::GenerateInvokeInterfaceCall(HInvokeInterface* invoke,
+                                                     bool branch_with_link) {
+  const MethodLoadKind kind = invoke->GetHiddenArgumentLoadKind();
+  const bool is_runtime_call = kind == MethodLoadKind::kRuntimeCall;
+  LocationSummary* locations = invoke->GetLocations();
+  if (kind == MethodLoadKind::kRecursive) {
+    DCHECK(locations->InAt(invoke->GetNumberOfArguments() - 1)
+               .Equals(Location::CoreRegister(x15.GetCode())));
+  } else if (!is_runtime_call) {
+    LoadMethod(kind, Location::CoreRegister(x15.GetCode()), invoke);
+  }
+  Register method_reg = XRegisterFrom(invoke->GetLocations()->GetTemp(0));
+  __ Ldr(method_reg,
+         MemOperand(method_reg, mirror::Class::ImtPtrOffset(kArm64PointerSize).Uint32Value()));
+  uint32_t method_offset =
+      static_cast<uint32_t>(ImTable::OffsetOfElement(invoke->GetImtIndex(), kArm64PointerSize));
+  // method_reg = method_reg->GetImtEntryAt(method_offset);
+  __ Ldr(method_reg, MemOperand(method_reg, method_offset));
+  if (is_runtime_call) {
+    // We pass the method from the IMT in case of a conflict. This will ensure
+    // we go into the runtime to resolve the actual method.
+    __ Mov(x15, method_reg);
+  }
+  Register jump_reg = branch_with_link ? lr : x16;
+  UseScratchRegisterScope temps(GetVIXLAssembler());
+  temps.Exclude(jump_reg);
+  // jump_reg = method_reg->GetEntryPoint();
+  Offset entry_point = ArtMethod::EntryPointFromQuickCompiledCodeOffset(kArm64PointerSize);
+  __ Ldr(jump_reg, MemOperand(method_reg, entry_point.Int32Value()));
+
+  if (branch_with_link) {
+    // Ensure the pc position is recorded immediately after the `blr` instruction.
+    ExactAssemblyScope eas(GetVIXLAssembler(), kInstructionSize, CodeBufferCheckScope::kExactSize);
+    // lr();
+    __ blr(jump_reg);
+    RecordPcInfo(invoke);
+  } else {
+    __ Br(jump_reg);
+  }
+}
+
 void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invoke) {
   // TODO: b/18116999, our IMTs can miss an IncompatibleClassChangeError.
   LocationSummary* locations = invoke->GetLocations();
   Register temp = XRegisterFrom(locations->GetTemp(0));
   Location receiver = locations->InAt(0);
   Offset class_offset = mirror::Object::ClassOffset();
-  Offset entry_point = ArtMethod::EntryPointFromQuickCompiledCodeOffset(kArm64PointerSize);
 
   // Ensure that between load and MaybeRecordImplicitNullCheck there are no pools emitted.
   if (receiver.IsStackSlot()) {
@@ -5014,41 +5288,21 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
   // The register x15 is used as the hidden argument for `art_quick_imt_conflict_trampoline`,
   // so make sure VIXL is not using it as a scratch register.
   DCHECK(!UseScratchRegisterScope(GetVIXLAssembler()).IsAvailable(x15));
-  if (invoke->GetHiddenArgumentLoadKind() == MethodLoadKind::kRecursive) {
-    DCHECK(locations->InAt(invoke->GetNumberOfArguments() - 1).Equals(
-        Location::CoreRegister(x15.GetCode())));
-  } else if (invoke->GetHiddenArgumentLoadKind() == MethodLoadKind::kRuntimeCall) {
-    // If the load kind is through a runtime call, we will pass the method we fetch
-    // from the IMT, which will either be a no-op if we don't hit the conflict stub,
-    // or will make us always go through the trampoline when there is a conflict.
+  if (invoke->NeedsSharedSlowPath()) {
+    SharedInvokeInterfaceSlowPathARM64* slow_path =
+        codegen_->GetInvokeInterfaceSlowPath<SharedInvokeInterfaceSlowPathARM64>(invoke);
+    SharedInvokeInterfaceSlowPathARM64::CheckTempConstraints(invoke);
+    {
+      // Ensure the pc position is recorded immediately after the `bl` instruction.
+      ExactAssemblyScope eas(
+          GetVIXLAssembler(), kInstructionSize, CodeBufferCheckScope::kExactSize);
+      __ bl(slow_path->GetEntryLabel());
+      codegen_->RecordPcInfo(invoke);
+    }
   } else {
-    codegen_->LoadMethod(
-        invoke->GetHiddenArgumentLoadKind(), Location::CoreRegister(x15.GetCode()), invoke);
+    codegen_->GenerateInvokeInterfaceCall(invoke, /*branch_with_link=*/ true);
   }
-
-  __ Ldr(temp, MemOperand(temp, mirror::Class::ImtPtrOffset(kArm64PointerSize).Uint32Value()));
-  uint32_t method_offset = static_cast<uint32_t>(ImTable::OffsetOfElement(
-      invoke->GetImtIndex(), kArm64PointerSize));
-  // temp = temp->GetImtEntryAt(method_offset);
-  __ Ldr(temp, MemOperand(temp, method_offset));
-  if (invoke->GetHiddenArgumentLoadKind() == MethodLoadKind::kRuntimeCall) {
-    // We pass the method from the IMT in case of a conflict. This will ensure
-    // we go into the runtime to resolve the actual method.
-    __ Mov(x15, temp);
-  }
-  // lr = temp->GetEntryPoint();
-  __ Ldr(lr, MemOperand(temp, entry_point.Int32Value()));
-
-  {
-    // Ensure the pc position is recorded immediately after the `blr` instruction.
-    ExactAssemblyScope eas(GetVIXLAssembler(), kInstructionSize, CodeBufferCheckScope::kExactSize);
-
-    // lr();
-    __ blr(lr);
-    DCHECK(!codegen_->IsLeafMethod());
-    codegen_->RecordPcInfo(invoke);
-  }
-
+  DCHECK(!codegen_->IsLeafMethod());
   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
 }
 
@@ -5117,7 +5371,7 @@ void CodeGeneratorARM64::LoadMethod(MethodLoadKind load_kind, Location temp, HIn
       break;
     }
     case MethodLoadKind::kAppImageRelRo: {
-      DCHECK(GetCompilerOptions().IsAppImage());
+      DCHECK(GetCompilerOptions().IsRequiredAppImage());
       // Add ADRP with its PC-relative method patch.
       vixl::aarch64::Label* adrp_label =
           NewAppImageMethodPatch(invoke->GetResolvedMethodReference());
@@ -5506,6 +5760,31 @@ void CodeGeneratorARM64::EmitBakerReadBarrierCbnz(uint32_t custom_data) {
   }
 }
 
+void CodeGeneratorARM64::EmitCheckCastStubBranch(HCheckCast* instruction, uint32_t class_reg) {
+  DCHECK(!GetCompilerOptions().IsJitCompiler());
+  // Ensure the pc position is recorded immediately after the `bl` instruction.
+  ExactAssemblyScope guard(GetVIXLAssembler(), kInstructionSize, CodeBufferCheckScope::kExactSize);
+  TypeCheckKind kind = instruction->GetTypeCheckKind();
+  uint32_t encoded_data =
+      CheckCastTypeCheckKindField::Encode(kind) | CheckCastRegisterField::Encode(class_reg);
+  check_cast_stub_patches_.emplace_back(encoded_data);
+  vixl::aarch64::Label* branch_label = &check_cast_stub_patches_.back().label;
+  __ bind(branch_label);
+  __ bl(static_cast<int64_t>(0));  // Placeholder, patched at link-time.
+  RecordPcInfo(instruction);
+}
+
+void CodeGeneratorARM64::EmitClinitCheckStubBranch(HInstruction* instruction, uint32_t class_reg) {
+  DCHECK(!GetCompilerOptions().IsJitCompiler());
+  // Ensure the pc position is recorded immediately after the `b` instruction.
+  ExactAssemblyScope guard(GetVIXLAssembler(), kInstructionSize, CodeBufferCheckScope::kExactSize);
+  clinit_check_stub_patches_.emplace_back(class_reg);
+  vixl::aarch64::Label* branch_label = &clinit_check_stub_patches_.back().label;
+  __ bind(branch_label);
+  __ b(static_cast<int64_t>(0), lo);  // Placeholder, patched at link-time.
+  RecordPcInfo(instruction);
+}
+
 vixl::aarch64::Label* CodeGeneratorARM64::NewPcRelativePatch(
     const DexFile* dex_file,
     uint32_t offset_or_index,
@@ -5662,7 +5941,9 @@ void CodeGeneratorARM64::EmitLinkerPatches(ArenaVector<linker::LinkerPatch>* lin
       boot_image_jni_entrypoint_patches_.size() +
       boot_image_other_patches_.size() +
       call_entrypoint_patches_.size() +
-      baker_read_barrier_patches_.size();
+      baker_read_barrier_patches_.size() +
+      check_cast_stub_patches_.size() +
+      clinit_check_stub_patches_.size();
   linker_patches->reserve(size);
   if (GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension()) {
     EmitPcRelativeLinkerPatches<linker::LinkerPatch::RelativeMethodPatch>(
@@ -5676,9 +5957,9 @@ void CodeGeneratorARM64::EmitLinkerPatches(ArenaVector<linker::LinkerPatch>* lin
     DCHECK(boot_image_type_patches_.empty());
     DCHECK(boot_image_string_patches_.empty());
   }
-  DCHECK_IMPLIES(!GetCompilerOptions().IsAppImage(), app_image_method_patches_.empty());
-  DCHECK_IMPLIES(!GetCompilerOptions().IsAppImage(), app_image_type_patches_.empty());
-  DCHECK_IMPLIES(!GetCompilerOptions().IsAppImage(), app_image_string_patches_.empty());
+  DCHECK_IMPLIES(!GetCompilerOptions().IsRequiredAppImage(), app_image_method_patches_.empty());
+  DCHECK_IMPLIES(!GetCompilerOptions().IsRequiredAppImage(), app_image_type_patches_.empty());
+  DCHECK_IMPLIES(!GetCompilerOptions().IsRequiredAppImage(), app_image_string_patches_.empty());
   if (GetCompilerOptions().IsBootImage()) {
     EmitPcRelativeLinkerPatches<NoDexFileAdapter<linker::LinkerPatch::IntrinsicReferencePatch>>(
         boot_image_other_patches_, linker_patches);
@@ -5715,13 +5996,23 @@ void CodeGeneratorARM64::EmitLinkerPatches(ArenaVector<linker::LinkerPatch>* lin
     linker_patches->push_back(linker::LinkerPatch::BakerReadBarrierBranchPatch(
         info.label.GetLocation(), info.custom_data));
   }
+  for (const CheckCastStubPatchInfo& info : check_cast_stub_patches_) {
+    linker_patches->push_back(
+        linker::LinkerPatch::CheckCastStubPatch(info.label.GetLocation(), info.custom_data));
+  }
+  for (const ClinitCheckStubPatchInfo& info : clinit_check_stub_patches_) {
+    linker_patches->push_back(
+        linker::LinkerPatch::ClinitCheckStubPatch(info.label.GetLocation(), info.class_reg));
+  }
   DCHECK_EQ(size, linker_patches->size());
 }
 
 bool CodeGeneratorARM64::NeedsThunkCode(const linker::LinkerPatch& patch) const {
   return patch.GetType() == linker::LinkerPatch::Type::kCallEntrypoint ||
          patch.GetType() == linker::LinkerPatch::Type::kBakerReadBarrierBranch ||
-         patch.GetType() == linker::LinkerPatch::Type::kCallRelative;
+         patch.GetType() == linker::LinkerPatch::Type::kCallRelative ||
+         patch.GetType() == linker::LinkerPatch::Type::kCheckCastStub ||
+         patch.GetType() == linker::LinkerPatch::Type::kClinitCheckStub;
 }
 
 void CodeGeneratorARM64::EmitThunkCode(const linker::LinkerPatch& patch,
@@ -5743,6 +6034,9 @@ void CodeGeneratorARM64::EmitThunkCode(const linker::LinkerPatch& patch,
       break;
     }
     case linker::LinkerPatch::Type::kCallEntrypoint: {
+      // Some entrypoints use ip1 for argument and return value. Make sure it's not clobbered.
+      UseScratchRegisterScope temps(assembler.GetVIXLAssembler());
+      temps.Exclude(ip1);
       Offset offset(patch.EntrypointOffset());
       assembler.JumpTo(ManagedRegister(arm64::TR), offset, ManagedRegister(arm64::IP0));
       if (debug_name != nullptr && GetCompilerOptions().GenerateAnyDebugInfo()) {
@@ -5753,6 +6047,14 @@ void CodeGeneratorARM64::EmitThunkCode(const linker::LinkerPatch& patch,
     case linker::LinkerPatch::Type::kBakerReadBarrierBranch: {
       DCHECK_EQ(patch.GetBakerCustomValue2(), 0u);
       CompileBakerReadBarrierThunk(assembler, patch.GetBakerCustomValue1(), debug_name);
+      break;
+    }
+    case linker::LinkerPatch::Type::kCheckCastStub: {
+      CompileCheckCastStub(assembler, patch.GetCheckCastStubClassRegister(), debug_name);
+      break;
+    }
+    case linker::LinkerPatch::Type::kClinitCheckStub: {
+      CompileClinitCheckStub(assembler, patch.GetClinitCheckStubClassRegister(), debug_name);
       break;
     }
     default:
@@ -5777,9 +6079,26 @@ void InstructionCodeGeneratorARM64::VisitInvokeStaticOrDirect(HInvokeStaticOrDir
     return;
   }
 
-  LocationSummary* locations = invoke->GetLocations();
-  codegen_->GenerateStaticOrDirectCall(
-      invoke, locations->HasTemps() ? locations->GetTemp(0) : Location::NoLocation());
+  if (invoke->NeedsSharedSlowPath()) {
+    DCHECK(invoke->GetCodePtrLocation() == CodePtrLocation::kCallArtMethod)
+        << invoke->GetCodePtrLocation();
+    DCHECK(invoke->GetMethodLoadKind() == MethodLoadKind::kBssEntry ||
+           invoke->GetMethodLoadKind() == MethodLoadKind::kBootImageRelRo ||
+           invoke->GetMethodLoadKind() == MethodLoadKind::kAppImageRelRo ||
+           invoke->GetMethodLoadKind() == MethodLoadKind::kBootImageLinkTimePcRelative)
+        << invoke->GetMethodLoadKind();
+    SharedInvokeBssStaticOrDirectSlowPathARM64* slow_path =
+        codegen_->GetInvokeStaticSlowPath<SharedInvokeBssStaticOrDirectSlowPathARM64>(invoke);
+    SharedInvokeBssStaticOrDirectSlowPathARM64::CheckTempConstraints(invoke);
+    // Ensure the pc position is recorded immediately after the `bl` instruction.
+    ExactAssemblyScope eas(GetVIXLAssembler(), kInstructionSize, CodeBufferCheckScope::kExactSize);
+    __ bl(slow_path->GetEntryLabel());
+    codegen_->RecordPcInfo(invoke);
+  } else {
+    LocationSummary* locations = invoke->GetLocations();
+    codegen_->GenerateStaticOrDirectCall(
+        invoke, locations->HasTemps() ? locations->GetTemp(0) : Location::NoLocation());
+  }
 
   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
 }
@@ -5825,12 +6144,10 @@ HLoadClass::LoadKind CodeGeneratorARM64::GetSupportedLoadClassKind(
 void LocationsBuilderARM64::VisitLoadClass(HLoadClass* cls) {
   HLoadClass::LoadKind load_kind = cls->GetLoadKind();
   if (load_kind == HLoadClass::LoadKind::kRuntimeCall) {
-    InvokeRuntimeCallingConvention calling_convention;
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    // We shall move the result to a non-scratch core register after the runtime call.
     CodeGenerator::CreateLoadClassRuntimeCallLocationSummary(
-        cls,
-        LocationFrom(calling_convention.GetRegisterAt(0)),
-        LocationFrom(vixl::aarch64::x0));
-    DCHECK(calling_convention.GetRegisterAt(0).Is(vixl::aarch64::x0));
+        cls, Location::NoLocation(), Location::RequiresCoreRegister());
     return;
   }
   DCHECK_EQ(cls->NeedsAccessCheck(),
@@ -5857,7 +6174,7 @@ void LocationsBuilderARM64::VisitLoadClass(HLoadClass* cls) {
       // For non-Baker read barrier we have a temp-clobbering call.
     } else {
       // Rely on the type resolution or initialization and marking to save everything we need.
-      locations->SetCustomSlowPathCallerSaves(OneRegInReferenceOutSaveEverythingCallerSaves());
+      locations->SetCustomSlowPathCallerSaves(RegisterSet::Empty());  // No caller-save registers.
     }
   }
 }
@@ -5867,7 +6184,8 @@ void LocationsBuilderARM64::VisitLoadClass(HLoadClass* cls) {
 void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SAFETY_ANALYSIS {
   HLoadClass::LoadKind load_kind = cls->GetLoadKind();
   if (load_kind == HLoadClass::LoadKind::kRuntimeCall) {
-    codegen_->GenerateLoadClassRuntimeCall(cls);
+    codegen_->GenerateLoadClassRuntimeCall(cls, LocationFrom(ip1));
+    __ Mov(OutputRegister(cls), ip1.W());
     codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
     return;
   }
@@ -5917,7 +6235,7 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
       break;
     }
     case HLoadClass::LoadKind::kAppImageRelRo: {
-      DCHECK(codegen_->GetCompilerOptions().IsAppImage());
+      DCHECK(codegen_->GetCompilerOptions().IsRequiredAppImage());
       DCHECK_EQ(read_barrier_option, kWithoutReadBarrier);
       // Add ADRP with its PC-relative type patch.
       const DexFile& dex_file = cls->GetDexFile();
@@ -5977,16 +6295,25 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
 
   bool do_clinit = cls->MustGenerateClinitCheck();
   if (generate_null_check || do_clinit) {
+    // JIT can't use the clinit thunks, so we always need a slow path in that case.
+    const bool need_slow_path =
+        generate_null_check || !codegen_->GetCompilerOptions().IsAotCompiler();
     DCHECK(cls->CanCallRuntime());
     SlowPathCodeARM64* slow_path =
-        new (codegen_->GetScopedAllocator()) LoadClassSlowPathARM64(cls, cls);
-    codegen_->AddSlowPath(slow_path);
+        need_slow_path ?
+            new (codegen_->GetScopedAllocator()) LoadClassSlowPathARM64(cls, cls) :
+            nullptr;
+    if (slow_path != nullptr) {
+      codegen_->AddSlowPath(slow_path);
+    }
+
     if (generate_null_check) {
       __ Cbz(out, slow_path->GetEntryLabel());
     }
-    if (cls->MustGenerateClinitCheck()) {
-      GenerateClassInitializationCheck(slow_path, out);
-    } else {
+    if (do_clinit) {
+      GenerateClassInitializationCheck(slow_path, cls, out);
+    }
+    if (slow_path != nullptr) {
       __ Bind(slow_path->GetExitLabel());
     }
     codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
@@ -5994,20 +6321,23 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
 }
 
 void LocationsBuilderARM64::VisitLoadMethodHandle(HLoadMethodHandle* load) {
-  InvokeRuntimeCallingConvention calling_convention;
-  Location location = LocationFrom(calling_convention.GetRegisterAt(0));
-  CodeGenerator::CreateLoadMethodHandleRuntimeCallLocationSummary(load, location, location);
+  // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+  // We shall move the result to a non-scratch core register after the runtime call.
+  CodeGenerator::CreateLoadMethodHandleRuntimeCallLocationSummary(
+      load, Location::NoLocation(), Location::RequiresCoreRegister());
 }
 
 void InstructionCodeGeneratorARM64::VisitLoadMethodHandle(HLoadMethodHandle* load) {
-  codegen_->GenerateLoadMethodHandleRuntimeCall(load);
+  codegen_->GenerateLoadMethodHandleRuntimeCall(load, LocationFrom(ip1));
+  __ Mov(RegisterFrom(load->GetLocations()->Out(), DataType::Type::kReference), ip1.W());
 }
 
 void LocationsBuilderARM64::VisitLoadMethodType(HLoadMethodType* load) {
   if (load->GetLoadKind() == HLoadMethodType::LoadKind::kRuntimeCall) {
-    InvokeRuntimeCallingConvention calling_convention;
-    Location location = LocationFrom(calling_convention.GetRegisterAt(0));
-    CodeGenerator::CreateLoadMethodTypeRuntimeCallLocationSummary(load, location, location);
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    // We shall move the result to a non-scratch core register after the runtime call.
+    CodeGenerator::CreateLoadMethodTypeRuntimeCallLocationSummary(
+        load, Location::NoLocation(), Location::RequiresCoreRegister());
   } else {
     LocationSummary* locations =
         LocationSummary::Create(allocator_, load, LocationSummary::kCallOnSlowPath);
@@ -6017,7 +6347,7 @@ void LocationsBuilderARM64::VisitLoadMethodType(HLoadMethodType* load) {
         // For non-Baker read barrier we have a temp-clobbering call.
       } else {
         // Rely on the pResolveMethodType to save everything.
-        locations->SetCustomSlowPathCallerSaves(OneRegInReferenceOutSaveEverythingCallerSaves());
+        locations->SetCustomSlowPathCallerSaves(RegisterSet::Empty());  // No caller-save registers.
       }
     }
   }
@@ -6065,7 +6395,8 @@ void InstructionCodeGeneratorARM64::VisitLoadMethodType(HLoadMethodType* load) {
     }
     default:
       DCHECK_EQ(load->GetLoadKind(), HLoadMethodType::LoadKind::kRuntimeCall);
-      codegen_->GenerateLoadMethodTypeRuntimeCall(load);
+      codegen_->GenerateLoadMethodTypeRuntimeCall(load, LocationFrom(ip1));
+      __ Mov(out, ip1.W());
       break;
   }
 }
@@ -6114,8 +6445,9 @@ void LocationsBuilderARM64::VisitLoadString(HLoadString* load) {
   LocationSummary::CallKind call_kind = codegen_->GetLoadStringCallKind(load);
   LocationSummary* locations = LocationSummary::Create(allocator_, load, call_kind);
   if (load->GetLoadKind() == HLoadString::LoadKind::kRuntimeCall) {
-    InvokeRuntimeCallingConvention calling_convention;
-    locations->SetOut(calling_convention.GetReturnLocation(load->GetType()));
+    // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+    // We shall move the result to a non-scratch core register after the runtime call.
+    locations->SetOut(Location::RequiresCoreRegister());
   } else {
     locations->SetOut(Location::RequiresCoreRegister());
     if (load->GetLoadKind() == HLoadString::LoadKind::kBssEntry) {
@@ -6123,7 +6455,7 @@ void LocationsBuilderARM64::VisitLoadString(HLoadString* load) {
         // For non-Baker read barrier we have a temp-clobbering call.
       } else {
         // Rely on the pResolveString and marking to save everything we need.
-        locations->SetCustomSlowPathCallerSaves(OneRegInReferenceOutSaveEverythingCallerSaves());
+        locations->SetCustomSlowPathCallerSaves(RegisterSet::Empty());  // No caller-save registers.
       }
     }
   }
@@ -6157,7 +6489,7 @@ void InstructionCodeGeneratorARM64::VisitLoadString(HLoadString* load) NO_THREAD
       return;
     }
     case HLoadString::LoadKind::kAppImageRelRo: {
-      DCHECK(codegen_->GetCompilerOptions().IsAppImage());
+      DCHECK(codegen_->GetCompilerOptions().IsRequiredAppImage());
       // Add ADRP with its PC-relative String .data.img.rel.ro entry patch.
       const DexFile& dex_file = load->GetDexFile();
       const dex::StringIndex string_index = load->GetStringIndex();
@@ -6217,11 +6549,13 @@ void InstructionCodeGeneratorARM64::VisitLoadString(HLoadString* load) NO_THREAD
       break;
   }
 
-  InvokeRuntimeCallingConvention calling_convention;
-  DCHECK_EQ(calling_convention.GetRegisterAt(0).GetCode(), out.GetCode());
-  __ Mov(calling_convention.GetRegisterAt(0).W(), load->GetStringIndex().index_);
+  // Custom calling convention: ip1 is used as argument and return register, all registers saved.
+  UseScratchRegisterScope temps(codegen_->GetVIXLAssembler());
+  temps.Exclude(ip1);
+  __ Mov(ip1.W(), load->GetStringIndex().index_);
   codegen_->InvokeRuntime(kQuickResolveString, load);
   CheckEntrypointTypes<kQuickResolveString, void*, uint32_t>();
+  __ Mov(out, ip1.W());
   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
 }
 
@@ -6423,10 +6757,6 @@ void LocationsBuilderARM64::VisitOr(HOr* instruction) {
   HandleBinaryOp(instruction);
 }
 
-void InstructionCodeGeneratorARM64::VisitOr(HOr* instruction) {
-  HandleBinaryOp(instruction);
-}
-
 void LocationsBuilderARM64::VisitParallelMove([[maybe_unused]] HParallelMove* instruction) {
   LOG(FATAL) << "Unreachable";
 }
@@ -6614,15 +6944,7 @@ void LocationsBuilderARM64::VisitMin(HMin* min) {
   HandleBinaryOp(min);
 }
 
-void InstructionCodeGeneratorARM64::VisitMin(HMin* min) {
-  HandleBinaryOp(min);
-}
-
 void LocationsBuilderARM64::VisitMax(HMax* max) {
-  HandleBinaryOp(max);
-}
-
-void InstructionCodeGeneratorARM64::VisitMax(HMax* max) {
   HandleBinaryOp(max);
 }
 
@@ -6719,15 +7041,7 @@ void LocationsBuilderARM64::VisitRol(HRol* rol) {
   HandleBinaryOp(rol);
 }
 
-void InstructionCodeGeneratorARM64::VisitRol(HRol* rol) {
-  HandleBinaryOp(rol);
-}
-
 void LocationsBuilderARM64::VisitRor(HRor* ror) {
-  HandleBinaryOp(ror);
-}
-
-void InstructionCodeGeneratorARM64::VisitRor(HRor* ror) {
   HandleBinaryOp(ror);
 }
 
@@ -6735,23 +7049,11 @@ void LocationsBuilderARM64::VisitShl(HShl* shl) {
   HandleShift(shl);
 }
 
-void InstructionCodeGeneratorARM64::VisitShl(HShl* shl) {
-  HandleShift(shl);
-}
-
 void LocationsBuilderARM64::VisitShr(HShr* shr) {
   HandleShift(shr);
 }
 
-void InstructionCodeGeneratorARM64::VisitShr(HShr* shr) {
-  HandleShift(shr);
-}
-
 void LocationsBuilderARM64::VisitSub(HSub* instruction) {
-  HandleBinaryOp(instruction);
-}
-
-void InstructionCodeGeneratorARM64::VisitSub(HSub* instruction) {
   HandleBinaryOp(instruction);
 }
 
@@ -6957,15 +7259,7 @@ void LocationsBuilderARM64::VisitUShr(HUShr* ushr) {
   HandleShift(ushr);
 }
 
-void InstructionCodeGeneratorARM64::VisitUShr(HUShr* ushr) {
-  HandleShift(ushr);
-}
-
 void LocationsBuilderARM64::VisitXor(HXor* instruction) {
-  HandleBinaryOp(instruction);
-}
-
-void InstructionCodeGeneratorARM64::VisitXor(HXor* instruction) {
   HandleBinaryOp(instruction);
 }
 
@@ -7079,7 +7373,8 @@ void InstructionCodeGeneratorARM64::VisitLoadConstantTableEntry(HLoadConstantTab
   Register index = InputRegisterAt(load, 0);
   CPURegister out = OutputCPURegister(load);
 
-  ConstantTableARM64* data = new (codegen_->GetScopedAllocator()) ConstantTableARM64(load);
+  ConstantTableARM64* data = new (codegen_->GetScopedAllocator()) ConstantTableARM64(
+      load, load->GetType(), load->GetData());
   codegen_->AddSlowPath(data);
 
   UseScratchRegisterScope temps(GetVIXLAssembler());
@@ -7809,10 +8104,196 @@ void CodeGeneratorARM64::CompileBakerReadBarrierThunk(Arm64Assembler& assembler,
   }
 }
 
+void CodeGeneratorARM64::CompileCheckCastStub(Arm64Assembler& assembler,
+                                              uint32_t encoded_data,
+                                              /*out*/ std::string* debug_name) {
+  // The object is expected in x0. The class is expected in the register encoded in
+  // encoded_data (along with the TypeCheckKind).
+  // We move the class to w1 on failure to match the runtime calling convention.
+  // Temp registers: x1 (fixed) plus two scratch (ip0, ip1)
+  // Output: Success returns to caller, failure tail calls to kQuickCheckInstanceOf.
+
+  TypeCheckKind kind = CheckCastTypeCheckKindField::Decode(encoded_data);
+  uint32_t class_reg = CheckCastRegisterField::Decode(encoded_data);
+
+  CheckCastStubCallingConvention calling_convention;
+  Register obj = calling_convention.GetObjectRegister().W();
+  Register cls = Register(class_reg, 32);
+  Register temp1 = calling_convention.GetTempRegister().W();
+
+  UseScratchRegisterScope temps(assembler.GetVIXLAssembler());
+  Register temp2 = temps.AcquireX();
+  Register temp3 = temps.AcquireX();
+
+  vixl::aarch64::Label success;
+  __ Cbz(obj.X(), &success);
+
+  const uint32_t class_offset = mirror::Object::ClassOffset().Int32Value();
+  const uint32_t iftable_offset = mirror::Class::IfTableOffset().Uint32Value();
+  const uint32_t array_length_offset = mirror::Array::LengthOffset().Uint32Value();
+  const uint32_t object_array_data_offset =
+      mirror::Array::DataOffset(kHeapReferenceSize).Uint32Value();
+  const uint32_t super_offset = mirror::Class::SuperClassOffset().Int32Value();
+  const uint32_t component_offset = mirror::Class::ComponentTypeOffset().Int32Value();
+  const uint32_t primitive_offset = mirror::Class::PrimitiveTypeOffset().Int32Value();
+
+  // temp2 = obj->klass_
+  __ Ldr(temp2.W(), HeapOperand(obj, class_offset));
+  assembler.MaybeUnpoisonHeapReference(temp2.W());
+
+  vixl::aarch64::Label fail;
+
+  if (kind == TypeCheckKind::kInterfaceCheck) {
+    // temp2 = temp2->iftable_
+    __ Ldr(temp2.W(), HeapOperand(temp2.W(), iftable_offset));
+    assembler.MaybeUnpoisonHeapReference(temp2.W());
+
+    // Load the size of the `IfTable` into temp3.W().
+    __ Ldr(temp3.W(), HeapOperand(temp2.W(), array_length_offset));
+
+    vixl::aarch64::Label start_loop;
+    __ Bind(&start_loop);
+    __ Cbz(temp3.W(), &fail);
+
+    // Load interface from iftable
+    __ Ldr(temp1, HeapOperand(temp2.W(), object_array_data_offset));
+    assembler.MaybeUnpoisonHeapReference(temp1);
+
+    __ Add(temp2.W(), temp2.W(), 2 * kHeapReferenceSize);
+    __ Sub(temp3.W(), temp3.W(), 2);
+
+    __ Cmp(cls, temp1);
+    __ B(ne, &start_loop);
+  } else if (kind == TypeCheckKind::kAbstractClassCheck) {
+    // If the class is abstract, we eagerly fetch the super class of the
+    // object to avoid doing a comparison we know will fail.
+    vixl::aarch64::Label loop;
+    __ Bind(&loop);
+    // temp2 = temp2->super_class_
+    __ Ldr(temp2.W(), HeapOperand(temp2.W(), super_offset));
+    assembler.MaybeUnpoisonHeapReference(temp2.W());
+
+    // If the class reference currently in `temp` is null, jump to the slow path to throw the
+    // exception.
+    __ Cbz(temp2.W(), &fail);
+    // Otherwise, compare classes.
+    __ Cmp(temp2.W(), cls);
+    __ B(ne, &loop);
+  } else if (kind == TypeCheckKind::kClassHierarchyCheck) {
+    // Walk over the class hierarchy to find a match.
+    vixl::aarch64::Label loop;
+    __ Bind(&loop);
+    __ Cmp(temp2.W(), cls);
+    __ B(eq, &success);
+
+    // temp2 = temp2->super_class_
+    __ Ldr(temp2.W(), HeapOperand(temp2.W(), super_offset));
+    assembler.MaybeUnpoisonHeapReference(temp2.W());
+
+    // If the class reference currently in `temp` is not null, jump
+    // back at the beginning of the loop.
+    __ Cbnz(temp2.W(), &loop);
+    // Otherwise, jump to the slow path to throw the exception.
+    __ B(&fail);
+  } else {
+    DCHECK_EQ(kind, TypeCheckKind::kArrayObjectCheck);
+
+    // Do an exact check.
+    __ Cmp(temp2.W(), cls);
+    __ B(eq, &success);
+
+    // Otherwise, we need to check that the object's class is a non-primitive array.
+    // /* HeapReference<Class> */ temp2 = temp2->component_type_
+    __ Ldr(temp2.W(), HeapOperand(temp2.W(), component_offset));
+    assembler.MaybeUnpoisonHeapReference(temp2.W());
+
+    // If the component type is null, jump to the slow path to throw the exception.
+    __ Cbz(temp2.W(), &fail);
+
+    // Otherwise, the object is indeed an array. Further check that this component type is not a
+    // primitive type.
+    __ Ldrh(temp2.W(), HeapOperand(temp2.W(), primitive_offset));
+    static_assert(Primitive::kPrimNot == 0, "Expected 0 for kPrimNot");
+    __ Cbnz(temp2.W(), &fail);
+  }
+
+  // Success: Return to caller.
+  __ Bind(&success);
+  __ Ret();
+
+  __ Bind(&fail);
+  // Failure: Tail call to kQuickCheckInstanceOf. Move class to w1 to match the expectations of the
+  // runtime entrypoint.
+  __ Mov(w1, cls);
+  ThreadOffset64 entrypoint_offset = GetThreadOffset<kArm64PointerSize>(kQuickCheckInstanceOf);
+  __ Ldr(temp2, MemOperand(tr, entrypoint_offset.Int32Value()));
+  __ Br(temp2);
+
+  if (debug_name != nullptr && GetCompilerOptions().GenerateAnyDebugInfo()) {
+    switch (kind) {
+      case TypeCheckKind::kInterfaceCheck:
+        *debug_name = "CheckCastStub_Interface_r" + std::to_string(class_reg);
+        break;
+      case TypeCheckKind::kAbstractClassCheck:
+        *debug_name = "CheckCastStub_Abstract_r" + std::to_string(class_reg);
+        break;
+      case TypeCheckKind::kClassHierarchyCheck:
+        *debug_name = "CheckCastStub_Hierarchy_r" + std::to_string(class_reg);
+        break;
+      case TypeCheckKind::kArrayObjectCheck:
+        *debug_name = "CheckCastStub_ArrayObject_r" + std::to_string(class_reg);
+        break;
+      default:
+        LOG(FATAL) << "Unexpected TypeCheckKind";
+    }
+  }
+}
+
+void CodeGeneratorARM64::CompileClinitCheckStub(Arm64Assembler& assembler,
+                                                uint32_t class_reg,
+                                                /*out*/ std::string* debug_name) {
+  // Input: cls (W register) contains the class
+  // Doesn't clobber registers as it only uses temps.
+  Register cls = Register(class_reg, 32);
+
+  UseScratchRegisterScope temps(assembler.GetVIXLAssembler());
+  DCHECK(temps.IsAvailable(ip0));
+  DCHECK(temps.IsAvailable(ip1));
+  temps.Exclude(ip0, ip1);
+
+  // Calling convention expects the class to be in ip1.
+  if (cls.GetCode() != ip1.GetCode()) {
+    __ Mov(ip1.W(), cls);
+  }
+  // Tail call to runtime
+  int32_t offset = GetThreadOffset<kArm64PointerSize>(kQuickInitializeStaticStorage).Int32Value();
+  __ Ldr(ip0, MemOperand(tr, offset));
+  __ Br(ip0);
+
+  if (debug_name != nullptr && GetCompilerOptions().GenerateAnyDebugInfo()) {
+    *debug_name = "ClinitCheckStub_r" + std::to_string(class_reg);
+  }
+}
+
 #undef __
 
 bool CodeGeneratorARM64::IsIntrinsicCallFree(HInvoke* invoke) const {
   return IsIntrinsicCallFree<IntrinsicLocationsBuilderARM64>(invoke, this);
+}
+
+std::unique_ptr<CodeGenerator> CodeGeneratorARM64::Create(HGraph* graph,
+                                                          const CompilerOptions& compiler_options,
+                                                          OptimizingCompilerStats* stats) {
+  ArenaAllocator* allocator = graph->GetAllocator();
+  DCHECK_EQ(compiler_options.GetInstructionSet(), InstructionSet::kArm64);
+  if (kArm64AllowSVE &&
+      compiler_options.GetInstructionSetFeatures()->AsArm64InstructionSetFeatures()->HasSVE()) {
+    return std::unique_ptr<CodeGenerator>(
+        new (allocator) CodeGeneratorARM64Sve(graph, compiler_options, stats));
+  } else {
+    return std::unique_ptr<CodeGenerator>(
+        new (allocator) CodeGeneratorARM64Neon(graph, compiler_options, stats));
+  }
 }
 
 }  // namespace arm64

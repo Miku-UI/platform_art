@@ -115,7 +115,7 @@
 #include "obj_ptr.h"
 #include "object_lock.h"
 #include "reflective_value_visitor.h"
-#include "runtime.h"
+#include "runtime-inl.h"
 #include "runtime_globals.h"
 #include "scoped_thread_state_change.h"
 #include "stack.h"
@@ -468,21 +468,7 @@ jvmtiError Redefiner::CanRedefineClass(art::Handle<art::mirror::Class> klass,
           "safe to structurally redefine it.";
       return ERR(UNMODIFIABLE_CLASS);
     }
-    auto has_pointer_marker =
-        [](art::ObjPtr<art::mirror::Class> k) REQUIRES_SHARED(art::Locks::mutator_lock_) {
-          // Check for fields/methods which were returned before moving to index jni id type.
-          // TODO We might want to rework how this is done. Once full redefinition is implemented we
-          // will need to check any subtypes too.
-          art::ObjPtr<art::mirror::ClassExt> ext(k->GetExtData());
-          if (!ext.IsNull()) {
-            if (ext->HasInstanceFieldPointerIdMarker() || ext->HasMethodPointerIdMarker() ||
-                ext->HasStaticFieldPointerIdMarker()) {
-              return true;
-            }
-          }
-          return false;
-        };
-    if (has_pointer_marker(klass.Get())) {
+    if (klass->HasFieldIdOrMethodId()) {
       *error_msg =
           StringPrintf("%s has active pointer jni-ids and cannot be redefined structurally",
                        klass->PrettyClass().c_str());
@@ -494,7 +480,7 @@ jvmtiError Redefiner::CanRedefineClass(art::Handle<art::mirror::Class> klass,
         // if there is any class 'K' that is a subtype (i.e. extends) klass and has pointer-jni-ids
         // we cannot structurally redefine the class 'k' since we would structurally redefine the
         // subtype.
-        if (k->IsLoaded() && klass->IsAssignableFrom(k) && has_pointer_marker(k)) {
+        if (k->IsLoaded() && klass->IsAssignableFrom(k) && k->HasFieldIdOrMethodId()) {
           *error_msg = StringPrintf(
               "%s has active pointer jni-ids from subtype %s and cannot be redefined structurally",
               klass->PrettyClass().c_str(),
@@ -522,7 +508,7 @@ art::MemMap Redefiner::MoveDataToMemMap(const std::string& original_location,
   std::string modified_location = StringPrintf("%s-transformed", original_location.c_str());
   // A dangling multi-dex location appended to bootclasspath can cause inaccuracy in oat file
   // validation. For simplicity, just convert it to a normal location.
-  size_t pos = modified_location.find(art::DexFileLoader::kMultiDexSeparator);
+  size_t pos = modified_location.find(art::DexLocation::kSeparator);
   if (pos != std::string::npos) {
     modified_location[pos] = '-';
   }
@@ -721,8 +707,9 @@ jvmtiError Redefiner::AddRedefinition(ArtJvmTiEnv* env, const ArtClassDefinition
   }
   std::string name = map.GetName();
   uint32_t checksum = reinterpret_cast<const art::DexFile::Header*>(map.Begin())->checksum_;
-  art::ArtDexFileLoader dex_file_loader(std::move(map), name);
-  std::unique_ptr<const art::DexFile> dex_file(dex_file_loader.Open(checksum,
+  art::ArtDexFileLoader dex_file_loader(std::move(map));
+  std::unique_ptr<const art::DexFile> dex_file(dex_file_loader.Open(art::DexLocation(name),
+                                                                    checksum,
                                                                     /*verify=*/true,
                                                                     /*verify_checksum=*/true,
                                                                     error_msg_));
@@ -2143,11 +2130,6 @@ art::ObjPtr<art::mirror::Class> Redefiner::ClassRedefinition::AllocateNewClassOb
         << " m->GetDeclaringClass(): " << m->GetDeclaringClass()->PrettyClass()
         << " != linked_class.Get(): " << linked_class->PrettyClass();
   }, art::kRuntimePointerSize);
-  if (art::kIsDebugBuild) {
-    linked_class->VisitFields([&](art::ArtField* f) REQUIRES_SHARED(art::Locks::mutator_lock_) {
-      DCHECK_EQ(f->GetDeclaringClass(), linked_class.Get());
-    });
-  }
   // Reset ClinitThreadId back to the thread that loaded the old class. This is needed if we are in
   // the middle of initializing a class.
   linked_class->SetClinitThreadId(old_class->GetClinitThreadId());
@@ -2503,8 +2485,9 @@ jvmtiError Redefiner::Run() {
     if (data.GetSourceClassLoader() == nullptr) {
       // AppendToBootClassPath includes dex file registration.
       const art::DexFile& dex_file = data.GetRedefinition().GetDexFile();
-      runtime_->AppendToBootClassPath(
-          dex_file.GetLocation(), dex_file.GetLocation(), {{&dex_file, data.GetNewDexCache()}});
+      runtime_->AppendToBootClassPath(dex_file.GetLocation().ToString(),
+                                      dex_file.GetLocation(),
+                                      {{&dex_file, data.GetNewDexCache()}});
     } else {
       cl->RegisterExistingDexCache(data.GetNewDexCache(), data.GetSourceClassLoader());
     }
@@ -2584,32 +2567,102 @@ void Redefiner::ClassRedefinition::UpdateMethods(art::ObjPtr<art::mirror::Class>
   }
 }
 
+static uint32_t GetNewDexFieldIndex(const art::DexFile& dex_file,
+                                    art::ArtField* field,
+                                    art::ObjPtr<art::mirror::Class> declaring_class)
+    REQUIRES_SHARED(art::Locks::mutator_lock_) {
+  const art::dex::TypeId* new_declaring_id =
+      dex_file.FindTypeId(field->GetDeclaringClassDescriptorView(declaring_class));
+  const art::dex::StringId* new_name_id = dex_file.FindStringId(field->GetName(declaring_class));
+  const art::dex::TypeId* new_type_id =
+      dex_file.FindTypeId(field->GetTypeDescriptorView(declaring_class));
+  CHECK(new_name_id != nullptr && new_type_id != nullptr && new_declaring_id != nullptr);
+  const art::dex::FieldId* new_field_id =
+      dex_file.FindFieldId(*new_declaring_id, *new_name_id, *new_type_id);
+  CHECK(new_field_id != nullptr);
+  return dex_file.GetIndexForFieldId(*new_field_id);
+}
+
 void Redefiner::ClassRedefinition::UpdateFields(art::ObjPtr<art::mirror::Class> mclass) {
-  for (art::ArtField& field : mclass->GetFields()) {
-    const art::dex::TypeId* new_declaring_id =
-        dex_file_->FindTypeId(field.GetDeclaringClassDescriptorView());
-    const art::dex::StringId* new_name_id = dex_file_->FindStringId(field.GetName());
-    const art::dex::TypeId* new_type_id = dex_file_->FindTypeId(field.GetTypeDescriptorView());
-    CHECK(new_name_id != nullptr && new_type_id != nullptr && new_declaring_id != nullptr);
-    const art::dex::FieldId* new_field_id =
-        dex_file_->FindFieldId(*new_declaring_id, *new_name_id, *new_type_id);
-    CHECK(new_field_id != nullptr);
-    uint32_t new_field_index = dex_file_->GetIndexForFieldId(*new_field_id);
-    // We only need to update the index since the other data in the ArtField cannot be updated.
-    field.SetDexFieldIndex(new_field_index);
+  art::LengthPrefixedArray<art::ArtField>* fields = mclass->GetFieldsPtr();
+  if (fields->size() == 0) {
+    return;
   }
+
+  uint32_t min_dex_field_index = std::numeric_limits<uint32_t>::max();
+  uint32_t max_dex_field_index = 0;
+  std::vector<uint32_t> new_indices(fields->size());
+  for (size_t i = 0; i < fields->size(); ++i) {
+    art::ArtField* field = &fields->At(i);
+    if (field->IsValid()) {
+      uint32_t next_index = GetNewDexFieldIndex(*dex_file_, field, mclass);
+      new_indices[i] = next_index;
+      min_dex_field_index = std::min(min_dex_field_index, next_index);
+      max_dex_field_index = std::max(max_dex_field_index, next_index);
+    }
+  }
+
+  if (min_dex_field_index == std::numeric_limits<uint32_t>::max()) {
+    // All fields were invalid.
+    return;
+  }
+
+  size_t expected_size = max_dex_field_index - min_dex_field_index + 1;
+  bool needs_reallocate = false;
+  if (expected_size != fields->size()) {
+    needs_reallocate = true;
+  } else {
+    for (size_t i = 0; i < fields->size(); ++i) {
+      art::ArtField* field = &fields->At(i);
+      if (!field->IsValid() || new_indices[i] != min_dex_field_index + i) {
+        needs_reallocate = true;
+        break;
+      }
+    }
+  }
+
+  mclass->SetFirstFieldIdx(min_dex_field_index);
+
+  if (!needs_reallocate) {
+    return;
+  }
+
+  // In case the new or old list of field indices had a "hole" (meaning two
+  // consecutive fields do not have consecutive indices), re-allocate the array
+  // and update its entries.
+
+  art::ClassLinker* linker = driver_->runtime_->GetClassLinker();
+  art::LinearAlloc* allocator = linker->GetAllocatorForClassLoader(mclass->GetClassLoader());
+  art::LengthPrefixedArray<art::ArtField>* new_fields =
+      linker->AllocArtFieldArray(art::Thread::Current(), allocator, expected_size);
+  // Mark all entries as invalid so that unpopulated entries (holes due to non-consecutive
+  // dex field indices) remain marked as invalid after copying over valid fields.
+  for (size_t i = 0; i < expected_size; ++i) {
+    new_fields->At(i).SetInvalid();
+  }
+  for (size_t i = 0; i < fields->size(); ++i) {
+    if (fields->At(i).IsValid()) {
+      new_fields->At(new_indices[i] - min_dex_field_index) = fields->At(i);
+    }
+  }
+  mclass->SetFieldsPtrUnchecked(new_fields);
 }
 
 void Redefiner::ClassRedefinition::CollectNewFieldAndMethodMappings(
     const RedefinitionDataIter& data,
     std::map<art::ArtMethod*, art::ArtMethod*>* method_map,
-    std::map<art::ArtField*, art::ArtField*>* field_map) {
+    std::map<art::ArtField*, art::RedefinedFieldInfo>* field_map) {
   for (auto [new_cls, old_cls] :
        art::ZipLeft(data.GetNewClasses()->Iterate(), data.GetOldClasses()->Iterate())) {
     for (art::ArtField& f : old_cls->GetFields()) {
-      (*field_map)[&f] = f.IsStatic()
-          ? new_cls->FindDeclaredStaticField(f.GetName(), f.GetTypeDescriptor())
-          : new_cls->FindDeclaredInstanceField(f.GetName(), f.GetTypeDescriptor());
+      if (f.IsValid()) {
+        art::ArtField* new_field =
+            f.IsStatic()
+                ? new_cls->FindDeclaredStaticField(f.GetName(old_cls), f.GetTypeDescriptor(old_cls))
+                : new_cls->FindDeclaredInstanceField(f.GetName(old_cls),
+                                                     f.GetTypeDescriptor(old_cls));
+        (*field_map)[&f] = art::RedefinedFieldInfo{old_cls, &f, new_cls, new_field};
+      }
     }
     auto new_methods = new_cls->GetMethods(art::kRuntimePointerSize);
     for (art::ArtMethod& m : old_cls->GetMethods(art::kRuntimePointerSize)) {
@@ -2629,19 +2682,21 @@ void Redefiner::ClassRedefinition::CollectNewFieldAndMethodMappings(
 }
 
 static void CopyField(art::ObjPtr<art::mirror::Object> target,
+                      art::ObjPtr<art::mirror::Class> target_class,
                       art::ArtField* new_field,
                       art::ObjPtr<art::mirror::Object> source,
+                      art::ObjPtr<art::mirror::Class> source_class,
                       art::ArtField& old_field) REQUIRES(art::Locks::mutator_lock_) {
-  art::Primitive::Type ftype = old_field.GetTypeAsPrimitiveType();
-  CHECK_EQ(ftype, new_field->GetTypeAsPrimitiveType())
-      << old_field.PrettyField() << " vs " << new_field->PrettyField();
+  art::Primitive::Type ftype = old_field.GetTypeAsPrimitiveType(source_class);
+  CHECK_EQ(ftype, new_field->GetTypeAsPrimitiveType(target_class))
+      << old_field.PrettyField(source_class) << " vs " << new_field->PrettyField(target_class);
   if (ftype == art::Primitive::kPrimNot) {
-    new_field->SetObject<false>(target, old_field.GetObject(source));
+    new_field->SetObject<false>(target_class, target, old_field.GetObject(source_class, source));
   } else {
     switch (ftype) {
-#define UPDATE_FIELD(TYPE)                                            \
-  case art::Primitive::kPrim##TYPE:                                   \
-    new_field->Set##TYPE<false>(target, old_field.Get##TYPE(source)); \
+#define UPDATE_FIELD(TYPE)                                                                        \
+  case art::Primitive::kPrim##TYPE:                                                               \
+    new_field->Set##TYPE<false>(target_class, target, old_field.Get##TYPE(source_class, source)); \
     break
       UPDATE_FIELD(Int);
       UPDATE_FIELD(Float);
@@ -2670,12 +2725,15 @@ static void CopyFields(bool is_static,
       << "Should not be overriding object class fields. Target: " << target_class->PrettyClass()
       << " Source: " << source_class->PrettyClass();
   for (art::ArtField& f : source_class->GetFields()) {
-    if (f.IsStatic() == is_static) {
+    if (f.IsValid() && f.IsStatic() == is_static) {
       art::ArtField* new_field =
-          (is_static ? target_class->FindDeclaredStaticField(f.GetName(), f.GetTypeDescriptor())
-                     : target_class->FindDeclaredInstanceField(f.GetName(), f.GetTypeDescriptor()));
-      CHECK(new_field != nullptr) << "could not find new version of " << f.PrettyField();
-      CopyField(target, new_field, source, f);
+          (is_static ? target_class->FindDeclaredStaticField(f.GetName(source_class),
+                                                             f.GetTypeDescriptor(source_class))
+                     : target_class->FindDeclaredInstanceField(f.GetName(source_class),
+                                                               f.GetTypeDescriptor(source_class)));
+      CHECK(new_field != nullptr) << "could not find new version of "
+                                  << f.PrettyField(source_class);
+      CopyField(target, target_class, new_field, source, source_class, f);
     }
   }
   if (!is_static && !target_class->GetSuperClass()->IsObjectClass()) {
@@ -2684,16 +2742,17 @@ static void CopyFields(bool is_static,
   }
 }
 
-static void ClearField(art::ObjPtr<art::mirror::Object> target, art::ArtField& field)
-    REQUIRES(art::Locks::mutator_lock_) {
-  art::Primitive::Type ftype = field.GetTypeAsPrimitiveType();
+static void ClearField(art::ObjPtr<art::mirror::Object> target,
+                       art::ObjPtr<art::mirror::Class> target_class,
+                       art::ArtField& field) REQUIRES(art::Locks::mutator_lock_) {
+  art::Primitive::Type ftype = field.GetTypeAsPrimitiveType(target_class);
   if (ftype == art::Primitive::kPrimNot) {
-    field.SetObject<false>(target, nullptr);
+    field.SetObject<false>(target_class, target, nullptr);
   } else {
     switch (ftype) {
-#define UPDATE_FIELD(TYPE)             \
-  case art::Primitive::kPrim##TYPE:    \
-    field.Set##TYPE<false>(target, 0); \
+#define UPDATE_FIELD(TYPE)                           \
+  case art::Primitive::kPrim##TYPE:                  \
+    field.Set##TYPE<false>(target_class, target, 0); \
     break
       UPDATE_FIELD(Int);
       UPDATE_FIELD(Float);
@@ -2718,8 +2777,8 @@ static void ClearFields(bool is_static,
     REQUIRES(art::Locks::mutator_lock_) {
   DCHECK(!target_class->IsObjectClass());
   for (art::ArtField& f : target_class->GetFields()) {
-    if (f.IsStatic() == is_static) {
-      ClearField(target, f);
+    if (f.IsValid() && f.IsStatic() == is_static) {
+      ClearField(target, target_class, f);
     }
   }
   if (!is_static && !target_class->GetSuperClass()->IsObjectClass()) {
@@ -2759,7 +2818,7 @@ void Redefiner::ClassRedefinition::UpdateClassStructurally(const RedefinitionDat
   art::ObjPtr<art::mirror::ObjectArray<art::mirror::Class>> old_classes(holder.GetOldClasses());
   // Collect mappings from old to new fields/methods
   std::map<art::ArtMethod*, art::ArtMethod*> method_map;
-  std::map<art::ArtField*, art::ArtField*> field_map;
+  std::map<art::ArtField*, art::RedefinedFieldInfo> field_map;
   CollectNewFieldAndMethodMappings(holder, &method_map, &field_map);
   art::ObjPtr<art::mirror::ObjectArray<art::mirror::Object>> new_instances(
       holder.GetNewInstanceObjects());
@@ -2815,80 +2874,53 @@ void Redefiner::ClassRedefinition::UpdateClassStructurally(const RedefinitionDat
     }
   }
   // Update live pointers in ART code.
-  auto could_change_resolution_of = [&](auto* field_or_method,
+  auto could_change_resolution_of = [&](art::ObjPtr<art::mirror::Class> m_class,
+                                        art::ArtMethod* method,
                                         const auto& info) REQUIRES(art::Locks::mutator_lock_) {
-    constexpr bool is_method = std::is_same_v<art::ArtMethod*, decltype(field_or_method)>;
-    static_assert(is_method || std::is_same_v<art::ArtField*, decltype(field_or_method)>,
-                  "Input is not field or method!");
+    art::ScopedAssertNoThreadSuspension sants(__FUNCTION__);
     // Only dex-cache is used for resolution
-    if (LIKELY(info.GetType() != art::ReflectionSourceType::kSourceDexCacheResolvedField &&
-               info.GetType() != art::ReflectionSourceType::kSourceDexCacheResolvedMethod)) {
+    if (LIKELY(info.GetType() != art::ReflectionSourceType::kSourceDexCacheResolvedMethod)) {
       return false;
     }
-    if constexpr (is_method) {
-      // Only direct methods are used without further indirection through a vtable/IFTable.
-      // Constructors cannot be shadowed.
-      if (LIKELY(!field_or_method->IsDirect() || field_or_method->IsConstructor())) {
-        return false;
-      }
-    } else {
-      // Only non-private fields can be shadowed in a manner that's visible.
-      if (LIKELY(field_or_method->IsPrivate())) {
-        return false;
-      }
+    // Only direct methods are used without further indirection through a vtable/IFTable.
+    // Constructors cannot be shadowed.
+    if (LIKELY(!method->IsDirect() || method->IsConstructor())) {
+      return false;
     }
     // We can only shadow things from our superclasses
     auto orig_classes_iter = old_classes->Iterate();
     auto replacement_classes_iter = new_classes->Iterate();
-    art::ObjPtr<art::mirror::Class> f_or_m_class = field_or_method->GetDeclaringClass();
-    if (LIKELY(!f_or_m_class->IsAssignableFrom(holder.GetMirrorClass()) &&
-               std::find(orig_classes_iter.begin(), orig_classes_iter.end(), f_or_m_class) ==
+    if (LIKELY(!m_class->IsAssignableFrom(holder.GetMirrorClass()) &&
+               std::find(orig_classes_iter.begin(), orig_classes_iter.end(), m_class) ==
                    orig_classes_iter.end())) {
       return false;
     }
-    if constexpr (is_method) {
-      return std::any_of(
-          replacement_classes_iter.begin(),
-          replacement_classes_iter.end(),
-          [&](art::ObjPtr<art::mirror::Class> cand) REQUIRES(art::Locks::mutator_lock_) {
-            auto methods = cand->GetMethods(art::kRuntimePointerSize);
-            return std::any_of(methods.begin(),
-                               methods.end(),
-                               [&](art::ArtMethod& m) REQUIRES(art::Locks::mutator_lock_) {
-                                 return !m.IsVirtual() &&
-                                        UNLIKELY(m.HasSameNameAndSignature(field_or_method));
-                               });
-          });
-    } else {
-      auto pred = [&](art::ArtField& f) REQUIRES(art::Locks::mutator_lock_) {
-        return f.GetNameView() == field_or_method->GetNameView() &&
-               f.GetTypeDescriptorView() == field_or_method->GetTypeDescriptorView();
-      };
-      return std::any_of(
-            replacement_classes_iter.begin(),
-            replacement_classes_iter.end(),
-            [&](art::ObjPtr<art::mirror::Class> cand) REQUIRES(art::Locks::mutator_lock_) {
-              auto fields = cand->GetFields();
-              return std::find_if(fields.begin(), fields.end(), pred) != fields.end();
-            });
-    }
+    return std::any_of(
+        replacement_classes_iter.begin(),
+        replacement_classes_iter.end(),
+        [&](art::ObjPtr<art::mirror::Class> cand) REQUIRES(art::Locks::mutator_lock_) {
+          auto methods = cand->GetMethods(art::kRuntimePointerSize);
+          return std::any_of(methods.begin(),
+                             methods.end(),
+                             [&](art::ArtMethod& m) REQUIRES(art::Locks::mutator_lock_) {
+                               return !m.IsVirtual() &&
+                                      UNLIKELY(m.HasSameNameAndSignature(method));
+                             });
+        });
   };
   // TODO Performing 2 stack-walks back to back isn't the greatest. We might want to try to combine
   // it with the one ReplaceReferences does. Doing so would be rather complicated though.
   driver_->runtime_->VisitReflectiveTargets(
-      [&](art::ArtField* f, const auto& info) REQUIRES(art::Locks::mutator_lock_) {
+      [&](art::ArtField* f, const auto& info) REQUIRES(art::Locks::mutator_lock_)
+          -> std::optional<art::RedefinedFieldInfo> {
         DCHECK(f != nullptr) << info;
         auto it = field_map.find(f);
-        if (UNLIKELY(could_change_resolution_of(f, info))) {
-          // Dex-cache Resolution might change. Just clear the resolved value.
-          VLOG(plugin) << "Clearing resolution " << info << " for (field) " << f->PrettyField();
-          return static_cast<art::ArtField*>(nullptr);
-        } else if (it != field_map.end()) {
+        if (it != field_map.end()) {
           VLOG(plugin) << "Updating " << info << " object for (field) "
-                       << it->second->PrettyField();
+                       << it->second.new_field->PrettyField(it->second.new_class);
           return it->second;
         }
-        return f;
+        return std::nullopt;
       },
       [&](art::ArtMethod* m, const auto& info) REQUIRES(art::Locks::mutator_lock_) {
         // For Constructor objects constructed via serializationCopy ArtMethod can be a nullptr.
@@ -2896,7 +2928,7 @@ void Redefiner::ClassRedefinition::UpdateClassStructurally(const RedefinitionDat
           return static_cast<art::ArtMethod*>(nullptr);
         }
 
-        if (UNLIKELY(could_change_resolution_of(m, info))) {
+        if (UNLIKELY(could_change_resolution_of(m->GetDeclaringClass(), m, info))) {
           // Dex-cache Resolution might change. Just clear the resolved value.
           VLOG(plugin) << "Clearing resolution " << info << " for (method) " << m->PrettyMethod();
           return static_cast<art::ArtMethod*>(nullptr);
@@ -2905,7 +2937,7 @@ void Redefiner::ClassRedefinition::UpdateClassStructurally(const RedefinitionDat
         auto it = method_map.find(m);
         if (it != method_map.end()) {
           VLOG(plugin) << "Updating " << info << " object for (method) "
-                      << it->second->PrettyMethod();
+                       << it->second->PrettyMethod();
           return it->second;
         }
         return m;
@@ -2950,7 +2982,8 @@ void Redefiner::ClassRedefinition::UpdateClassStructurally(const RedefinitionDat
               method->SetDeclaringClass(orig);
             },
             art::kRuntimePointerSize);
-        orig->VisitFields([&](art::ArtField* field) REQUIRES_SHARED(art::Locks::mutator_lock_) {
+        orig->VisitFields([&]([[maybe_unused]] art::ObjPtr<art::mirror::Class> declaring_class,
+                              art::ArtField* field) REQUIRES_SHARED(art::Locks::mutator_lock_) {
           field->SetDeclaringClass(orig);
         });
       });
@@ -2996,9 +3029,11 @@ void Redefiner::ClassRedefinition::UpdateClassStructurally(const RedefinitionDat
                     << method->GetDeclaringClass()->PrettyClass() << " vs " << orig->PrettyClass();
               },
               art::kRuntimePointerSize);
-          orig->VisitFields([&](art::ArtField* field) REQUIRES_SHARED(art::Locks::mutator_lock_) {
-            DCHECK_EQ(field->GetDeclaringClass(), orig)
-                << field->GetDeclaringClass()->PrettyClass() << " vs " << orig->PrettyClass();
+          orig->VisitFields([&](art::ObjPtr<art::mirror::Class> declaring_class,
+                                [[maybe_unused]] art::ArtField* field)
+              REQUIRES_SHARED(art::Locks::mutator_lock_) {
+            DCHECK_EQ(declaring_class, orig)
+                << declaring_class->PrettyClass() << " vs " << orig->PrettyClass();
           });
         });
   }
@@ -3032,7 +3067,7 @@ void Redefiner::ClassRedefinition::UpdateClassInPlace(const RedefinitionDataIter
   // Update the class fields.
   // Need to update class last since the ArtMethod gets its DexFile from the class (which is needed
   // to call GetReturnTypeDescriptor and GetParameterTypeList above).
-  mclass->SetDexCache(new_dex_cache.Ptr());
+  mclass->SetDexCache(new_dex_cache);
   mclass->SetDexClassDefIndex(dex_file_->GetIndexForClassDef(class_def));
   mclass->SetDexTypeIndex(dex_file_->GetIndexForTypeId(*dex_file_->FindTypeId(class_sig_.c_str())));
 

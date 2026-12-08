@@ -65,6 +65,7 @@
 #include "stack.h"
 #include "vdex_file.h"
 #include "verifier/method_verifier.h"
+#include "verifier/verifier_enums.h"
 #include "verifier_compiler_binding.h"
 #include "verifier_deps.h"
 
@@ -333,7 +334,7 @@ class MethodVerifierImpl : public ::art::verifier::MethodVerifier {
     // Prepare a table with permitted descriptors, evaluated at compile time.
     static constexpr uint32_t kVerifyFieldIndexFlags =
         Instruction::kVerifyRegBField | Instruction::kVerifyRegCField;
-    static constexpr uint32_t kMinFieldAccessOpcode = []() constexpr {
+    static constexpr uint32_t kMinFieldAccessOpcode = []() consteval {
       for (uint32_t opcode = 0u; opcode != 256u; ++opcode) {
         uint32_t verify_flags = Instruction::VerifyFlagsOf(enum_cast<Instruction::Code>(opcode));
         if ((verify_flags & kVerifyFieldIndexFlags) != 0u) {
@@ -343,7 +344,7 @@ class MethodVerifierImpl : public ::art::verifier::MethodVerifier {
       LOG(FATAL) << "Compile time error if we reach this.";
       return 0u;
     }();
-    static constexpr uint32_t kMaxFieldAccessOpcode = []() constexpr {
+    static constexpr uint32_t kMaxFieldAccessOpcode = []() consteval {
       for (uint32_t opcode = 256u; opcode != 0u; ) {
         --opcode;
         uint32_t verify_flags = Instruction::VerifyFlagsOf(enum_cast<Instruction::Code>(opcode));
@@ -356,7 +357,7 @@ class MethodVerifierImpl : public ::art::verifier::MethodVerifier {
     }();
     static constexpr uint32_t kArraySize = kMaxFieldAccessOpcode + 1u - kMinFieldAccessOpcode;
     using PermittedDescriptorArray = std::array<std::pair<char, char>, kArraySize>;
-    static constexpr PermittedDescriptorArray kPermittedDescriptors = []() constexpr {
+    static constexpr PermittedDescriptorArray kPermittedDescriptors = []() consteval {
       PermittedDescriptorArray result;
       for (uint32_t index = 0u; index != kArraySize; ++index) {
         Instruction::Code opcode = enum_cast<Instruction::Code>(index + kMinFieldAccessOpcode);
@@ -589,7 +590,8 @@ class MethodVerifierImpl : public ::art::verifier::MethodVerifier {
   ArtField* GetStaticField(uint32_t field_idx, bool is_put) REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Common checks for `GetInstanceField()` and `GetStaticField()`.
-  ArtField* GetISFieldCommon(ArtField* field, bool is_put) REQUIRES_SHARED(Locks::mutator_lock_);
+  ArtField* GetISFieldCommon(ObjPtr<mirror::Class> field_class, ArtField* field, bool is_put)
+      REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Perform verification of an iget/sget/iput/sput instruction.
   template <AccessType kAccType,
@@ -756,7 +758,7 @@ class MethodVerifierImpl : public ::art::verifier::MethodVerifier {
     Fail(VERIFY_ERROR_BAD_CLASS_HARD)
         << "expected field " << dex_file_->PrettyField(field_idx)
         << " to have type descriptor starting with '" << permitted1
-        << (permitted2 != permitted1 ? std::string("' or '") + permitted1 : "")
+        << (permitted2 != permitted1 ? std::string("' or '") + permitted2 : "")
         << "' but found '" << descriptor << "' in " << opcode;
   }
 
@@ -1966,7 +1968,7 @@ bool MethodVerifierImpl::VerifyInstructions() {
   uint32_t dex_pc = 0u;
   const uint32_t end_dex_pc = code_item_accessor_.InsnsSizeInCodeUnits();
   while (dex_pc != end_dex_pc) {
-    auto find_dispatch_opcode = [](Instruction::Code opcode) constexpr {
+    auto find_dispatch_opcode = [](Instruction::Code opcode) consteval {
       // NOP needs its own dipatch because it needs special code for instruction size.
       if (opcode == Instruction::NOP) {
         return opcode;
@@ -3129,6 +3131,23 @@ bool MethodVerifier<kVerifierDebug>::CodeFlowVerifyInstruction(uint32_t* start_g
         Fail(VERIFY_ERROR_BAD_CLASS_HARD) << "monitor-enter on non-object (" << reg_type << ")";
         return false;
       }
+      if (reg_type.IsReference()) {
+        std::string descriptor = std::string(reg_type.GetDescriptor());
+        ObjPtr<mirror::Class> clazz =
+            GetClassLinker()->FindClass(self_,
+                                        descriptor.c_str(),
+                                        descriptor.size(),
+                                        class_loader_);
+        if (clazz == nullptr) {
+          self_->ClearException();
+        } else if (clazz->IsValueClass()) {
+          LOG(WARNING) << dex_file_->PrettyMethod(dex_method_idx_)
+                       << ": monitor-enter on value-class ("
+                       << descriptor
+                       << "). In a future Android release this will throw an exception at runtime";
+        }
+      }
+
       work_line_->PushMonitor(this, vreg, reg_type, work_insn_idx_);
       // Check whether the previous instruction is a move-object with vAA as a source, creating
       // untracked lock aliasing.
@@ -3218,6 +3237,23 @@ bool MethodVerifier<kVerifierDebug>::CodeFlowVerifyInstruction(uint32_t* start_g
         Fail(VERIFY_ERROR_BAD_CLASS_HARD) << "monitor-exit on non-object (" << reg_type << ")";
         return false;
       }
+      if (reg_type.IsReference()) {
+        std::string descriptor = std::string(reg_type.GetDescriptor());
+        ObjPtr<mirror::Class> clazz =
+            GetClassLinker()->FindClass(self_,
+                                        descriptor.c_str(),
+                                        descriptor.size(),
+                                        class_loader_);
+        if (clazz == nullptr) {
+          self_->ClearException();
+        } else if (clazz->IsValueClass()) {
+          LOG(WARNING) << dex_file_->PrettyMethod(dex_method_idx_)
+                       << ": monitor-exit on value-class ("
+                       << descriptor
+                       << "). In a future Android release this will throw an exception at runtime";
+        }
+      }
+
       work_line_->PopMonitor(this, vreg, reg_type);
       break;
     }
@@ -4853,16 +4889,11 @@ ArtMethod* MethodVerifierImpl::VerifyInvocationArgsFromIterator(
         }
       }
       if (!IsAssignableFrom(*res_method_class, adjusted_type)) {
-        // We return a soft unresolved type check failure as long as:
-        //   1) `adjusted_type` is unresolved
-        //   2) `res_method_class` is not a non-array final class.
-        // In this case, potentially the unresolved class becomes resolved and everything is okay.
-        const bool soft_unresolved_failure =
-            adjusted_type.IsUnresolvedTypes() && !res_method_class->IsNonArrayFinalClass();
-        Fail(soft_unresolved_failure ? VERIFY_ERROR_UNRESOLVED_TYPE_CHECK
-                                     : VERIFY_ERROR_BAD_CLASS_HARD)
-            << "'this' argument '" << actual_arg_type << "' not instance of '" << *res_method_class
-            << "'";
+        Fail(adjusted_type.IsUnresolvedTypes()
+                 ? VERIFY_ERROR_UNRESOLVED_TYPE_CHECK
+                 : VERIFY_ERROR_BAD_CLASS_HARD)
+            << "'this' argument '" << actual_arg_type << "' not instance of '"
+            << *res_method_class << "'";
         // Continue on soft failures. We need to find possible hard failures to avoid problems in
         // the compiler.
         if (flags_.have_pending_hard_failure_) {
@@ -5057,8 +5088,12 @@ ArtMethod* MethodVerifierImpl::VerifyInvocationArgs(
         VerifyInvocationArgsUnresolvedMethod(inst, method_type, is_range);
         return nullptr;
       }
+
       if (!IsStrictlyAssignableFrom(reference_type, GetDeclaringClass()) ||
-          (res_method->GetMethodIndex() >= GetRegTypeClass(super)->GetVTableLength())) {
+          (res_method->IsFinalMethodWithoutVTableEntry()
+              ? (GetDeclaringClass().HasClass() &&
+                 res_method->GetDeclaringClass() == GetDeclaringClass().GetClass())
+              : res_method->GetMethodIndex() >= GetRegTypeClass(super)->GetVTableLength())) {
         Fail(VERIFY_ERROR_NO_METHOD) << "invalid invoke-super from "
                                     << dex_file_->PrettyMethod(dex_method_idx_)
                                     << " to super " << super
@@ -5382,7 +5417,7 @@ ArtField* MethodVerifierImpl::GetStaticField(uint32_t field_idx, bool is_put) {
     return nullptr;  // Can't resolve Class so no more to do here, will do checking at runtime.
   }
   ClassLinker* class_linker = GetClassLinker();
-  ArtField* field = class_linker->ResolveFieldJLS(field_idx, dex_cache_, class_loader_);
+  auto [field_class, field] = class_linker->ResolveFieldJLS(field_idx, dex_cache_, class_loader_);
   if (field == nullptr) {
     VLOG(verifier) << "Unable to resolve static field " << field_idx << " ("
               << dex_file_->GetFieldName(field_id) << ") in "
@@ -5394,11 +5429,12 @@ ArtField* MethodVerifierImpl::GetStaticField(uint32_t field_idx, bool is_put) {
         << " not found in the resolved type " << klass_type;
     return nullptr;
   } else if (!field->IsStatic()) {
-    Fail(VERIFY_ERROR_CLASS_CHANGE) << "expected field " << field->PrettyField() << " to be static";
+    Fail(VERIFY_ERROR_CLASS_CHANGE)
+        << "expected field " << field->PrettyField(field_class) << " to be static";
     return nullptr;
   }
 
-  return GetISFieldCommon(field, is_put);
+  return GetISFieldCommon(field_class, field, is_put);
 }
 
 ArtField* MethodVerifierImpl::GetInstanceField(uint32_t vregB, uint32_t field_idx, bool is_put) {
@@ -5416,10 +5452,14 @@ ArtField* MethodVerifierImpl::GetInstanceField(uint32_t vregB, uint32_t field_id
   DCHECK(klass_type.IsJavaLangObject() ||
          klass_type.IsReference() ||
          klass_type.IsUnresolvedReference());
+  StackHandleScope<1> hs(Thread::Current());
+  MutableHandle<mirror::Class> field_class;
   ArtField* field = nullptr;
   if (!klass_type.IsUnresolvedReference()) {
     ClassLinker* class_linker = GetClassLinker();
-    field = class_linker->ResolveFieldJLS(field_idx, dex_cache_, class_loader_);
+    auto pair = class_linker->ResolveFieldJLS(field_idx, dex_cache_, class_loader_);
+    field_class = hs.NewHandle(pair.first);
+    field = pair.second;
     if (field == nullptr) {
       VLOG(verifier) << "Unable to resolve instance field " << field_idx << " ("
                      << dex_file_->GetFieldName(field_id) << ") in "
@@ -5450,7 +5490,7 @@ ArtField* MethodVerifierImpl::GetInstanceField(uint32_t vregB, uint32_t field_id
         DCHECK(GetDeclaringClass().IsJavaLangObject() || GetDeclaringClass().IsReference());
         DCHECK(GetDeclaringClass().Equals(reg_types_.FromUninitialized(obj_type)));
         if (field != nullptr &&
-            field->GetDeclaringClass() == GetDeclaringClass().GetClass() &&
+            field_class.Get() == GetDeclaringClass().GetClass() &&
             !field->IsStatic()) {
           // The field is now fully verified against the `obj_type`.
           return field;
@@ -5463,7 +5503,7 @@ ArtField* MethodVerifierImpl::GetInstanceField(uint32_t vregB, uint32_t field_id
     if (!is_put &&
         obj_type.IsUninitializedThisReference() &&
         field != nullptr &&
-        field->GetDeclaringClass() == GetDeclaringClass().GetClass()) {
+        field_class.Get() == GetDeclaringClass().GetClass()) {
       return field;
     }
     Fail(VERIFY_ERROR_BAD_CLASS_HARD)
@@ -5488,22 +5528,20 @@ ArtField* MethodVerifierImpl::GetInstanceField(uint32_t vregB, uint32_t field_id
     // Cannot infer and check type, however, access will cause null pointer exception.
     // Fall through into a few last soft failure checks below.
   } else {
-    ObjPtr<mirror::Class> klass = field->GetDeclaringClass();
-    DCHECK_IMPLIES(klass_type.IsJavaLangObject(), klass->IsObjectClass());
+    DCHECK_IMPLIES(klass_type.IsJavaLangObject(), field_class->IsObjectClass());
     const RegType& field_klass =
-        LIKELY(klass_type.IsJavaLangObject() || klass_type.GetClass() == klass)
+        LIKELY(klass_type.IsJavaLangObject() || klass_type.GetClass() == field_class.Get())
             ? klass_type
-            : reg_types_.FromClass(klass);
+            : reg_types_.FromClass(field_class.Get());
     DCHECK(!obj_type.IsUninitializedTypes());
     if (!IsAssignableFrom(field_klass, obj_type)) {
       // Trying to access C1.field1 using reference of type C2, which is neither C1 or a sub-class
       // of C1. For resolution to occur the declared class of the field must be compatible with
       // obj_type, we've discovered this wasn't so, so report the field didn't exist.
       DCHECK(!field_klass.IsUnresolvedTypes());
-      Fail(obj_type.IsUnresolvedTypes()
-                 ? VERIFY_ERROR_UNRESOLVED_TYPE_CHECK
-                 : VERIFY_ERROR_BAD_CLASS_HARD)
-          << "cannot access instance field " << field->PrettyField()
+      Fail(obj_type.IsUnresolvedTypes() ? VERIFY_ERROR_UNRESOLVED_TYPE_CHECK
+                                        : VERIFY_ERROR_BAD_CLASS_HARD)
+          << "cannot access instance field " << field->PrettyField(field_class.Get())
           << " from object of type " << obj_type;
       return nullptr;
     }
@@ -5511,29 +5549,31 @@ ArtField* MethodVerifierImpl::GetInstanceField(uint32_t vregB, uint32_t field_id
 
   // Few last soft failure checks.
   if (field->IsStatic()) {
-    Fail(VERIFY_ERROR_CLASS_CHANGE) << "expected field " << field->PrettyField()
-                                    << " to not be static";
+    Fail(VERIFY_ERROR_CLASS_CHANGE)
+        << "expected field " << field->PrettyField(field_class.Get()) << " to not be static";
     return nullptr;
   }
 
-  return GetISFieldCommon(field, is_put);
+  return GetISFieldCommon(field_class.Get(), field, is_put);
 }
 
-ArtField* MethodVerifierImpl::GetISFieldCommon(ArtField* field, bool is_put) {
+ArtField* MethodVerifierImpl::GetISFieldCommon(ObjPtr<mirror::Class> field_class,
+                                               ArtField* field,
+                                               bool is_put) {
   DCHECK(field != nullptr);
-  if (!CanAccessMember(field->GetDeclaringClass(), field->GetAccessFlags())) {
+  if (!CanAccessMember(field_class, field->GetAccessFlags())) {
     Fail(VERIFY_ERROR_ACCESS_FIELD)
         << "cannot access " << (field->IsStatic() ? "static" : "instance") << " field "
-        << field->PrettyField() << " from " << GetDeclaringClass();
+        << field->PrettyField(field_class) << " from " << GetDeclaringClass();
     return nullptr;
   }
-  if (is_put && field->IsFinal() && field->GetDeclaringClass() != GetDeclaringClass().GetClass()) {
+  if (is_put && field->IsFinal() && field_class != GetDeclaringClass().GetClass()) {
     Fail(VERIFY_ERROR_ACCESS_FIELD)
-        << "cannot modify final field " << field->PrettyField()
-        << " from other class " << GetDeclaringClass();
+        << "cannot modify final field " << field->PrettyField(field_class) << " from other class "
+        << GetDeclaringClass();
     return nullptr;
   }
-  CheckForFinalAbstractClass(field->GetDeclaringClass());
+  CheckForFinalAbstractClass(field_class);
   return field;
 }
 

@@ -879,7 +879,7 @@ HConstant* HTypeConversion::TryStaticEvaluation(HInstruction* input) const {
           return graph->GetIntConstant(0);
         if (value >= kPrimIntMax)
           return graph->GetIntConstant(kPrimIntMax);
-        if (value <= kPrimLongMin)
+        if (value <= kPrimIntMin)
           return graph->GetIntConstant(kPrimIntMin);
         return graph->GetIntConstant(static_cast<int32_t>(value));
       case DataType::Type::kInt64:
@@ -1692,6 +1692,10 @@ void HBasicBlock::TakeGotoBlockSuccessorsOtherPredecessorsAndMergePhis() {
 
   // All `Phi`s in `this` are now dead. Remove them.
   while (GetFirstPhi() != nullptr) {
+    if (UNLIKELY(GetFirstPhi()->HasNonEnvironmentUses())) {
+      // There can be catch phi uses associated with dead instructions.
+      RemoveCatchPhiUsesOfDeadInstruction(GetFirstPhi());
+    }
     DCHECK(!GetFirstPhi()->HasUses());
     RemovePhi(GetFirstPhi()->AsPhi());
   }
@@ -1968,6 +1972,18 @@ void HInstruction::RemoveEnvironmentUsers() {
   env_uses_.clear();
 }
 
+HInstruction* HInstruction::HuntForOriginalReference() {
+  HInstruction* result = this;
+  // An original reference can be transformed by instructions like:
+  //   i0 NewArray
+  //   i1 HInstruction(i0)  <-- NullCheck, BoundType, IntermediateAddress.
+  //   i2 ArraySet(i1, index, value)
+  while (result->IsNullCheck() || result->IsBoundType() || result->IsIntermediateAddress()) {
+    result = result->InputAt(0);
+  }
+  return result;
+}
+
 HInstruction* ReplaceInstrOrPhiByClone(HInstruction* instr) {
   HInstruction* clone = instr->Clone(instr->GetBlock()->GetGraph()->GetAllocator());
   HBasicBlock* block = instr->GetBlock();
@@ -2076,15 +2092,90 @@ static inline IntrinsicExceptions GetExceptionsIntrinsic(Intrinsics i) {
   return kCanThrow;
 }
 
+namespace {
+// In debuggable runtimes, we don't allow intrinsic optimizations to allow developers to trace them
+// and to be able to set breakpoints. Though some intrinsics are performance sensitive and not
+// really useful for developers. We allow such invokes to be intrinsified.
+bool AlwaysAllowedIntrinsics(Intrinsics intrinsic) {
+  return intrinsic == Intrinsics::kReachabilityFence;
+}
+
+}
+
 void HInvoke::SetResolvedMethod(ArtMethod* method, bool enable_intrinsic_opt) {
-  if (method != nullptr && method->IsIntrinsic() && enable_intrinsic_opt) {
+  if (method != nullptr && method->IsIntrinsic()) {
     Intrinsics intrinsic = method->GetIntrinsic();
-    SetIntrinsic(intrinsic,
-                 NeedsEnvironmentIntrinsic(intrinsic),
-                 GetSideEffectsIntrinsic(intrinsic),
-                 GetExceptionsIntrinsic(intrinsic));
+    if (enable_intrinsic_opt || AlwaysAllowedIntrinsics(intrinsic)) {
+      SetIntrinsic(intrinsic,
+                   NeedsEnvironmentIntrinsic(intrinsic),
+                   GetSideEffectsIntrinsic(intrinsic),
+                   GetExceptionsIntrinsic(intrinsic));
+    }
   }
   resolved_method_ = method;
+}
+
+int64_t HLoadConstantTableEntry::GetEntry(size_t index) const {
+  DCHECK_LT(index, GetNumEntries());
+  switch (GetType()) {
+    case DataType::Type::kBool:
+      DCHECK_LE(data_[index], 1u);
+      FALLTHROUGH_INTENDED;
+    case DataType::Type::kUint8:
+      return data_[index];
+    case DataType::Type::kInt8:
+      return static_cast<int8_t>(data_[index]);
+    case DataType::Type::kUint16:
+      return *reinterpret_cast<const uint16_t*>(data_.data() + index * sizeof(uint16_t));
+    case DataType::Type::kInt16:
+      return *reinterpret_cast<const int16_t*>(data_.data() + index * sizeof(int16_t));
+    case DataType::Type::kInt32:
+      return *reinterpret_cast<const int32_t*>(data_.data() + index * sizeof(int32_t));
+    case DataType::Type::kFloat32:
+      return *reinterpret_cast<const uint32_t*>(data_.data() + index * sizeof(uint32_t));
+    case DataType::Type::kInt64:
+      return *reinterpret_cast<const int64_t*>(data_.data() + index * sizeof(int64_t));
+    case DataType::Type::kFloat64:
+      return *reinterpret_cast<const uint64_t*>(data_.data() + index * sizeof(uint64_t));
+    default:
+      DCHECK(false) << "Unexpected type: " << GetType();
+      UNREACHABLE();
+  }
+}
+
+ArrayRef<const uint8_t> HLoadConstantTableEntry::CompressEntries(DataType::Type type,
+                                                                 ArrayRef<const int64_t> entries,
+                                                                 ArenaAllocator* allocator) {
+  DCHECK(!entries.empty());
+  const size_t entry_size = DataType::Size(type);
+  size_t data_size = entry_size * entries.size();
+  uint8_t* raw_data = allocator->AllocArray<uint8_t>(data_size, kArenaAllocInstruction);
+  static_assert(ArenaAllocator::kArenaAlignment >= sizeof(int64_t));
+  DCHECK_ALIGNED(raw_data, sizeof(int64_t));
+  auto store_data = [&]<typename T>([[maybe_unused]] T t) {
+    T* typed_data = reinterpret_cast<T*>(raw_data);
+    for (size_t i : Range(entries.size())) {
+      typed_data[i] = static_cast<T>(entries[i]);
+    }
+  };  // NOLINT b/487466605
+  switch (entry_size) {
+    case 1:
+      store_data(static_cast<uint8_t>(0));
+      break;
+    case 2:
+      store_data(static_cast<uint16_t>(0));
+      break;
+    case 4:
+      store_data(static_cast<uint32_t>(0));
+      break;
+    case 8:
+      store_data(static_cast<uint64_t>(0));
+      break;
+    default:
+      LOG(FATAL) << "Unexpected entry size: " << entry_size;
+      UNREACHABLE();
+  }
+  return ArrayRef<const uint8_t>(raw_data, data_size);
 }
 
 bool IsGEZero(HInstruction* instruction) {

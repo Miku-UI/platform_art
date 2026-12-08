@@ -300,7 +300,6 @@ cc_defaults {
         "debug_print.cc",
         "debugger.cc",
         "dex/dex_file_annotations.cc",
-        "dex_register_location.cc",
         "exec_utils.cc",
         "fault_handler.cc",
         "gc/accounting/bitmap.cc",
@@ -336,7 +335,9 @@ cc_defaults {
         "gc/space/space.cc",
         "gc/space/zygote_space.cc",
         "gc/task_processor.cc",
+        "gc/time_based_gc_trigger.cc",
         "gc/verification.cc",
+        "gc/verify_object.cc",
         "handle.cc",
         "hidden_api.cc",
         "hprof/hprof.cc",
@@ -425,6 +426,7 @@ cc_defaults {
         "native_stack_dump.cc",
         "non_debuggable_classes.cc",
         "nterp_helpers.cc",
+        "oat/dex_register_location.cc",
         "oat/elf_file.cc",
         "oat/image.cc",
         "oat/index_bss_mapping.cc",
@@ -438,6 +440,7 @@ cc_defaults {
         "oat/oat_quick_method_header.cc",
         "oat/sdc_file.cc",
         "oat/stack_map.cc",
+        "oat/string_builder_append.cc",
         "object_lock.cc",
         "parsed_options.cc",
         "plugin.cc",
@@ -457,7 +460,6 @@ cc_defaults {
         "signal_catcher.cc",
         "stack.cc",
         "startup_completed_task.cc",
-        "string_builder_append.cc",
         "thread.cc",
         "thread_list.cc",
         "thread_pool.cc",
@@ -474,7 +476,6 @@ cc_defaults {
         "verifier/reg_type_cache.cc",
         "verifier/register_line.cc",
         "verifier/verifier_deps.cc",
-        "verify_object.cc",
         "well_known_classes.cc",
 
         "arch/context.cc",
@@ -492,6 +493,7 @@ cc_defaults {
         "entrypoints/entrypoint_utils.cc",
         "entrypoints/jni/jni_entrypoints.cc",
         "entrypoints/math_entrypoints.cc",
+        "entrypoints/quick/compare_value_objects_entrypoints.cc",
         "entrypoints/quick/quick_alloc_entrypoints.cc",
         "entrypoints/quick/quick_cast_entrypoints.cc",
         "entrypoints/quick/quick_deoptimization_entrypoints.cc",
@@ -579,7 +581,6 @@ cc_defaults {
                 // Note that the fault_handler_x86.cc is not a mistake.  This file is
                 // shared between the x86 and x86_64 architectures.
                 "interpreter/mterp/nterp.cc",
-                ":libart_mterp.x86_64ng",
                 "arch/x86_64/memcmp16_x86_64.S",
                 "arch/x86_64/native_entrypoints_x86_64.S",
                 "arch/x86_64/thread_x86_64.cc",
@@ -601,12 +602,14 @@ cc_defaults {
                     "arch/arm64/entrypoints_init_arm64.cc",
                     ":jni_entrypoints_arm64_to_x86_64",
                     ":quick_entrypoints_arm64_to_x86_64",
+                    ":libart_mterp.arm64ng_to_x86_64",
                 ],
                 default: [
                     "arch/x86_64/context_x86_64.cc",
                     "arch/x86_64/entrypoints_init_x86_64.cc",
                     "arch/x86_64/jni_entrypoints_x86_64.S",
                     "arch/x86_64/quick_entrypoints_x86_64.S",
+                    ":libart_mterp.x86_64ng",
                 ],
             }),
             avx: {
@@ -696,7 +699,7 @@ cc_defaults {
 }
 
 //
-// Compile the following entrypoint files as normal but don't link them yet. These are always
+// Compile the following .S files as normal but don't link them yet. These are always
 // compiled as Arm64 even during host builds as they will later be transformed into x86_64 format
 // ELF files. See *_arm64_to_x86_64 rules for reference.
 //
@@ -729,6 +732,12 @@ cc_object {
     srcs: ["arch/arm64/quick_entrypoints_arm64.S"],
 }
 
+cc_object {
+    name: "cc_object_libart_mterp.arm64ng",
+    defaults: ["cc_object_simulator_defaults"],
+    srcs: [":libart_mterp.arm64ng"],
+}
+
 // Expose the device only entrypoints to the host build so they can be transformed into x86_64.
 cc_device_for_host {
     name: "device_jni_entrypoints_arm64.S",
@@ -752,8 +761,19 @@ cc_device_for_host {
     }),
 }
 
+cc_device_for_host {
+    name: "device_libart_mterp.arm64ng",
+    srcs: ["cc_object_libart_mterp.arm64ng"],
+    // Disable this module if not building for the simulator. This module is only allowed to be
+    // used when building for the simulator.
+    enabled: select(soong_config_variable("art_module", "art_use_simulator"), {
+        true: true,
+        default: false,
+    }),
+}
+
 //
-// If ART_USE_SIMULATOR is defined then the compiled Arm64 entrypoint file is transformed into an
+// If ART_USE_SIMULATOR is defined then the compiled Arm64 object file is transformed into an
 // x86_64 format ELF file that still contains Arm64 code. This allows it to be linked to the x86_64
 // libart and its Arm64 code later simulated using the ART simulator.
 //
@@ -784,6 +804,13 @@ cc_genrule {
     defaults: ["arm64_to_x86_64_defaults"],
     srcs: [":device_quick_entrypoints_arm64.S"],
     out: ["quick_entrypoints_x86_64.o"],
+}
+
+cc_genrule {
+    name: "libart_mterp.arm64ng_to_x86_64",
+    defaults: ["arm64_to_x86_64_defaults"],
+    srcs: [":device_libart_mterp.arm64ng"],
+    out: ["mterp_x86_64ng.o"],
 }
 
 // A defaults to link libunwindstack statically with necessary dependencies,
@@ -943,6 +970,7 @@ gensrcs {
     cmd: "$(location generate_operator_out) art/runtime $(in) > $(out)",
     tools: ["generate_operator_out"],
     srcs: [
+        "arch/arm64/faulting_slow_path_arm64.h",
         "base/callee_save_type.h",
         "base/locks.h",
         "class_status.h",
@@ -1212,6 +1240,7 @@ art_cc_defaults {
         ":art-gtest-jars-HiddenApiSignatures",
         ":art-gtest-jars-IMTA",
         ":art-gtest-jars-IMTB",
+        ":art-gtest-jars-IMTConflict",
         ":art-gtest-jars-Instrumentation",
         ":art-gtest-jars-Interfaces",
         ":art-gtest-jars-LinkageTest",
@@ -1295,6 +1324,7 @@ art_cc_defaults {
         "gc/space/space_create_test.cc",
         "gc/system_weak_test.cc",
         "gc/task_processor_test.cc",
+        "gc/time_based_gc_trigger_test.cc",
         "gtest_test.cc",
         "handle_scope_test.cc",
         "hidden_api_test.cc",
@@ -1367,7 +1397,10 @@ art_cc_test {
     // These gtests run in debug mode
     static_libs: [
         "libart_fuzzerd-common",
+        "libflagtest",
     ],
+    // Bulk-suppressed; see b/477268523 for details
+    cflags: ["-Wno-nontrivial-memcall"],
 }
 
 // Standalone version of ART gtest `art_runtime_tests`, not bundled with the ART APEX on target.
@@ -1386,6 +1419,7 @@ art_cc_test {
     // Standalone gtests run in release mode
     static_libs: [
         "libart_fuzzer-common",
+        "libflagtest",
     ],
     // Some tests are currently failing (observed on
     // `aosp_cf_x86_64_phone-userdebug`); use a special test configuration for

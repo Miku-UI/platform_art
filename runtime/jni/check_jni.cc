@@ -376,14 +376,15 @@ class ScopedCheck {
       return false;
     }
 
-    ArtField* f = CheckFieldID(fid);
+    auto [cls, f] = CheckFieldID(fid, o->GetClass());
     if (f == nullptr) {
       return false;
     }
     ObjPtr<mirror::Class> c = o->GetClass();
-    if (c->FindInstanceField(f->GetName(), f->GetTypeDescriptor()) == nullptr) {
+    if (c->FindInstanceField(f->GetName(cls), f->GetTypeDescriptor(cls)).second == nullptr) {
       AbortF("jfieldID %s not valid for an object of class %s",
-             f->PrettyField().c_str(), o->PrettyTypeOf().c_str());
+             f->PrettyField(cls).c_str(),
+             o->PrettyTypeOf().c_str());
       return false;
     }
     return true;
@@ -456,11 +457,13 @@ class ScopedCheck {
   bool CheckStaticFieldID(ScopedObjectAccess& soa, jclass java_class, jfieldID fid)
       REQUIRES_SHARED(Locks::mutator_lock_) {
     ObjPtr<mirror::Class> c = soa.Decode<mirror::Class>(java_class);
-    ArtField* f = CheckFieldID(fid);
-    if (f == nullptr) {
+    auto [cls, f] = CheckFieldID(fid, c);
+    if (f == nullptr || cls == nullptr) {
+      AbortF("static jfieldID %p not valid for class %s", fid,
+             mirror::Class::PrettyClass(c).c_str());
       return false;
     }
-    if (!f->GetDeclaringClass()->IsAssignableFrom(c)) {
+    if (!cls->IsAssignableFrom(c)) {
       AbortF("static jfieldID %p not valid for class %s", fid,
              mirror::Class::PrettyClass(c).c_str());
       return false;
@@ -780,38 +783,50 @@ class ScopedCheck {
     if (!is_static && !CheckInstanceFieldID(soa, obj, fid)) {
       return false;
     }
-    ArtField* field = jni::DecodeArtField(fid);
+    ObjPtr<mirror::Class> klass = is_static
+        ? soa.Decode<mirror::Class>(down_cast<jclass>(obj))
+        : soa.Decode<mirror::Object>(obj)->GetClass();
+    auto [cls, field] = jni::DecodeArtField(fid, klass);
     DCHECK(field != nullptr);  // Already checked by Check.
     if (is_static != field->IsStatic()) {
       AbortF("attempt to access %s field %s: %p",
-             field->IsStatic() ? "static" : "non-static", field->PrettyField().c_str(), fid);
+             field->IsStatic() ? "static" : "non-static",
+             field->PrettyField(cls).c_str(),
+             fid);
       return false;
     }
-    if (type != field->GetTypeAsPrimitiveType()) {
+    if (type != field->GetTypeAsPrimitiveType(cls)) {
       AbortF("attempt to access field %s of type %s with the wrong type %s: %p",
-             field->PrettyField().c_str(),
-             PrettyDescriptor(field->GetTypeDescriptor()).c_str(),
-             PrettyDescriptor(type).c_str(), fid);
+             field->PrettyField(cls).c_str(),
+             PrettyDescriptor(field->GetTypeDescriptor(cls)).c_str(),
+             PrettyDescriptor(type).c_str(),
+             fid);
       return false;
     }
     if (is_static) {
       ObjPtr<mirror::Object> o = soa.Decode<mirror::Object>(obj);
       if (o == nullptr || !o->IsClass()) {
         AbortF("attempt to access static field %s with a class argument of type %s: %p",
-               field->PrettyField().c_str(), o->PrettyTypeOf().c_str(), fid);
+               field->PrettyField(cls).c_str(),
+               o->PrettyTypeOf().c_str(),
+               fid);
         return false;
       }
       ObjPtr<mirror::Class> c = o->AsClass();
-      if (!field->GetDeclaringClass()->IsAssignableFrom(c)) {
+      if (!cls->IsAssignableFrom(c)) {
         AbortF("attempt to access static field %s with an incompatible class argument of %s: %p",
-               field->PrettyField().c_str(), mirror::Class::PrettyDescriptor(c).c_str(), fid);
+               field->PrettyField(cls).c_str(),
+               mirror::Class::PrettyDescriptor(c).c_str(),
+               fid);
         return false;
       }
     } else {
       ObjPtr<mirror::Object> o = soa.Decode<mirror::Object>(obj);
-      if (o == nullptr || !field->GetDeclaringClass()->IsAssignableFrom(o->GetClass())) {
+      if (o == nullptr || !cls->IsAssignableFrom(o->GetClass())) {
         AbortF("attempt to access field %s from an object argument of type %s: %p",
-               field->PrettyField().c_str(), o->PrettyTypeOf().c_str(), fid);
+               field->PrettyField(cls).c_str(),
+               o->PrettyTypeOf().c_str(),
+               fid);
         return false;
       }
     }
@@ -975,7 +990,11 @@ class ScopedCheck {
       case 'c':  // jclass
         return CheckInstance(soa, kClass, arg.c, false);
       case 'f':  // jfieldID
-        return CheckFieldID(arg.f) != nullptr;
+        if (arg.f == nullptr) {
+          AbortF("jfieldID was NULL");
+          return false;
+        }
+        return true;
       case 'm':  // jmethodID
         return CheckMethodID(arg.m) != nullptr;
       case 'r':  // release int
@@ -1096,10 +1115,10 @@ class ScopedCheck {
       }
       case 'f': {  // jfieldID
         jfieldID fid = arg.f;
-        ArtField* f = jni::DecodeArtField(fid);
-        *msg += ArtField::PrettyField(f);
-        if (!entry) {
-          StringAppendF(msg, " (%p)", fid);
+        if (fid == nullptr) {
+          *msg += "NULL";
+        } else {
+          StringAppendF(msg, "%p", fid);
         }
         break;
       }
@@ -1321,19 +1340,25 @@ class ScopedCheck {
     return true;
   }
 
-  ArtField* CheckFieldID(jfieldID fid) REQUIRES_SHARED(Locks::mutator_lock_) {
+  std::pair<ObjPtr<mirror::Class>, ArtField*> CheckFieldID(
+      jfieldID fid, ObjPtr<mirror::Class> klass)
+      REQUIRES_SHARED(Locks::mutator_lock_) {
     if (fid == nullptr) {
       AbortF("jfieldID was NULL");
-      return nullptr;
+      return std::make_pair(nullptr, nullptr);
     }
-    ArtField* f = jni::DecodeArtField(fid);
+    auto pair = jni::DecodeArtField(fid, klass);
+    if (pair.second == nullptr) {
+      AbortF("invalid jfieldID: %p", fid);
+      return std::make_pair(nullptr, nullptr);
+    }
     // TODO: Better check here.
-    if (!Runtime::Current()->GetHeap()->IsValidObjectAddress(f->GetDeclaringClass().Ptr())) {
+    if (!Runtime::Current()->GetHeap()->IsValidObjectAddress(pair.first.Ptr())) {
       Runtime::Current()->GetHeap()->DumpSpaces(LOG_STREAM(ERROR));
       AbortF("invalid jfieldID: %p", fid);
-      return nullptr;
+      return std::make_pair(nullptr, nullptr);
     }
-    return f;
+    return pair;
   }
 
   ArtMethod* CheckMethodID(jmethodID mid) REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -2704,7 +2729,11 @@ class CheckJNI {
     JniValueType args[2] = {{.E = env}, {.L = obj}};
     if (sc.Check(soa, true, "EL", args)) {
       if (obj != nullptr) {
-        down_cast<JNIEnvExt*>(env)->RecordMonitorEnter(obj);
+        ObjPtr<mirror::Object> mirror_obj = soa.Decode<mirror::Object>(obj);
+        // It is not possible to acquire monitor on a value class instance.
+        if (!mirror_obj->IsValueObject()) {
+          down_cast<JNIEnvExt*>(env)->RecordMonitorEnter(obj);
+        }
       }
       JniValueType result;
       result.i = baseEnv(env)->MonitorEnter(env, obj);

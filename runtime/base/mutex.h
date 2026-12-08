@@ -187,7 +187,10 @@ class EXPORT LOCKABLE Mutex : public BaseMutex {
 
   // Returns true if acquires exclusive access, false otherwise. The `check` argument specifies
   // whether lock level checking should be performed.  Should be defaulted unless we are using
-  // TryLock instead of Lock for deadlock avoidance.
+  // TryLock instead of Lock for deadlock avoidance. Even in that case, we cannot ever acquire two
+  // non-monitor locks at the same level, since we would try to remember both in the same slot.
+  // That may only be essential for IsSharedHeld(), but we currently assume that data is always
+  // maintained.
   template <bool kCheck = kDebugLocking>
   bool ExclusiveTryLock(Thread* self) TRY_ACQUIRE(true);
   bool TryLock(Thread* self) TRY_ACQUIRE(true) { return ExclusiveTryLock(self); }
@@ -219,6 +222,9 @@ class EXPORT LOCKABLE Mutex : public BaseMutex {
   // other than the owner. GetTid() == GetExclusiveOwnerTid() is a reliable way to determine
   // whether we hold the lock; any other information may be invalidated before we return.
   pid_t GetExclusiveOwnerTid() const;
+
+  // Get the address holding the exclusive owner.
+  std::atomic<pid_t>* GetExclusiveOwnerTidAddr() { return &exclusive_owner_; }
 
   // Returns how many times this Mutex has been locked, it is typically better to use
   // AssertHeld/NotHeld. For a simply held mutex this method returns 1. Should only be called
@@ -267,13 +273,13 @@ class EXPORT LOCKABLE Mutex : public BaseMutex {
 #if ART_USE_FUTEXES
   // Low order bit: 0 is unheld, 1 is held.
   // High order bits: Number of waiting contenders.
-  AtomicInteger state_and_contenders_;
+  Atomic<uint32_t> state_and_contenders_;
 
-  static constexpr int32_t kHeldMask = 1;
+  static constexpr uint32_t kHeldMask = 1u;
 
   static constexpr int32_t kContenderShift = 1;
 
-  static constexpr int32_t kContenderIncrement = 1 << kContenderShift;
+  static constexpr uint32_t kContenderIncrement = 1u << kContenderShift;
 
   void increment_contenders() {
     state_and_contenders_.fetch_add(kContenderIncrement);
@@ -291,10 +297,10 @@ class EXPORT LOCKABLE Mutex : public BaseMutex {
   }
 
   // Exclusive owner.
-  Atomic<pid_t> exclusive_owner_;
+  std::atomic<pid_t> exclusive_owner_;
 #else
   pthread_mutex_t mutex_;
-  Atomic<pid_t> exclusive_owner_;  // Guarded by mutex_. Asynchronous reads are OK.
+  std::atomic<pid_t> exclusive_owner_;  // Guarded by mutex_. Asynchronous reads are OK.
 #endif
 
   unsigned int recursion_count_;
@@ -548,7 +554,7 @@ class EXPORT ConditionVariable {
 // upon destruction.
 class SCOPED_CAPABILITY MutexLock {
  public:
-  MutexLock(Thread* self, Mutex& mu) ACQUIRE(mu) : self_(self), mu_(mu) {
+  [[nodiscard]] MutexLock(Thread* self, Mutex& mu) ACQUIRE(mu) : self_(self), mu_(mu) {
     mu_.ExclusiveLock(self_);
   }
 
@@ -564,10 +570,10 @@ class SCOPED_CAPABILITY MutexLock {
 
 // Pretend to acquire a mutex for checking purposes, without actually doing so. Use with
 // extreme caution when it is known the condition that the mutex would guard against cannot arise.
-template <typename T>
+template <typename MutexType>
 class SCOPED_CAPABILITY FakeMutexLock {
  public:
-  explicit FakeMutexLock(T& mu) ACQUIRE(mu) NO_THREAD_SAFETY_ANALYSIS {}
+  [[nodiscard]] explicit FakeMutexLock(MutexType& mu) ACQUIRE(mu) NO_THREAD_SAFETY_ANALYSIS {}
 
   ~FakeMutexLock() RELEASE() NO_THREAD_SAFETY_ANALYSIS {}
 
@@ -579,7 +585,7 @@ class SCOPED_CAPABILITY FakeMutexLock {
 // construction and releases it upon destruction.
 class SCOPED_CAPABILITY ReaderMutexLock {
  public:
-  ALWAYS_INLINE ReaderMutexLock(Thread* self, ReaderWriterMutex& mu) ACQUIRE(mu);
+  [[nodiscard]] ALWAYS_INLINE ReaderMutexLock(Thread* self, ReaderWriterMutex& mu) ACQUIRE(mu);
 
   ALWAYS_INLINE ~ReaderMutexLock() RELEASE();
 
@@ -593,7 +599,8 @@ class SCOPED_CAPABILITY ReaderMutexLock {
 // extreme caution when it is known the condition that the mutex would guard against cannot arise.
 class SCOPED_CAPABILITY FakeReaderMutexLock {
  public:
-  ALWAYS_INLINE FakeReaderMutexLock(ReaderWriterMutex& mu) ACQUIRE(mu) NO_THREAD_SAFETY_ANALYSIS {}
+  [[nodiscard]] ALWAYS_INLINE FakeReaderMutexLock(ReaderWriterMutex& mu)
+      ACQUIRE(mu) NO_THREAD_SAFETY_ANALYSIS {}
 
   ALWAYS_INLINE ~FakeReaderMutexLock() RELEASE() NO_THREAD_SAFETY_ANALYSIS {}
 
@@ -605,8 +612,8 @@ class SCOPED_CAPABILITY FakeReaderMutexLock {
 // construction and releases it upon destruction.
 class SCOPED_CAPABILITY WriterMutexLock {
  public:
-  WriterMutexLock(Thread* self, ReaderWriterMutex& mu) EXCLUSIVE_LOCK_FUNCTION(mu) :
-      self_(self), mu_(mu) {
+  [[nodiscard]] WriterMutexLock(Thread* self, ReaderWriterMutex& mu) EXCLUSIVE_LOCK_FUNCTION(mu)
+      : self_(self), mu_(mu) {
     mu_.ExclusiveLock(self_);
   }
 

@@ -107,6 +107,7 @@ def parse_args(argv):
   argp.add_argument("--verify-soft-fail", action="store_true")
   argp.add_argument("--with-agent", default=[], action="append")
   argp.add_argument("--zygote", action="store_true")
+  argp.add_argument("--app-image-missing-at-runtime", action="store_true")
   argp.add_argument("--test_args", default=[], action="append")
   argp.add_argument("--stdout_file", default="")
   argp.add_argument("--stderr_file", default="")
@@ -158,9 +159,7 @@ def get_apex_bootclasspath_impl(bpath_prefix: str):
 def get_apex_bootclasspath(host: bool, simulator: bool):
   bpath_prefix = ""
 
-  if simulator:
-    bpath_prefix = os.environ["ANDROID_PRODUCT_OUT"] + "/system"
-  elif host:
+  if host or simulator:
     bpath_prefix = os.environ["ANDROID_HOST_OUT"]
 
   return get_apex_bootclasspath_impl(bpath_prefix)
@@ -172,9 +171,7 @@ def get_apex_bootclasspath_locations(host: bool, simulator: bool):
   out_path = ""
 
   # For target, no prefix is needed.
-  if simulator:
-    out_path = os.environ["ANDROID_PRODUCT_OUT"] + "/system"
-  elif host:
+  if host or simulator:
     out_path = os.environ["ANDROID_HOST_OUT"]
 
   # out_path contains the absolute path, including ANDROID_BUILD_TOP, but the
@@ -254,6 +251,7 @@ def default_run(ctx, args, **kwargs):
   WRAP_DEBUGGER_AGENT = args.debug_wrap_agent
   DEX2OAT_NDEBUG_BINARY = "dex2oat32"
   DEX2OAT_DEBUG_BINARY = "dex2oatd32"
+  PROFMAN_BINARY = "profman32"
   EXPERIMENTAL = args.experimental
   FALSE_BIN = "false"
   FLAGS = ""
@@ -387,6 +385,7 @@ def default_run(ctx, args, **kwargs):
     # dex2oat.
     DEX2OAT_DEBUG_BINARY = "dex2oatd"
     DEX2OAT_NDEBUG_BINARY = "dex2oat"
+    PROFMAN_BINARY = "profman"
   if BIONIC:
     # We need to create an ANDROID_ROOT because currently we cannot create
     # the frameworks/libcore with linux_bionic so we need to use the normal
@@ -432,6 +431,7 @@ def default_run(ctx, args, **kwargs):
     GET_DEVICE_ISA_BITNESS_FLAG = "--64"
     DEX2OAT_NDEBUG_BINARY = "dex2oat64"
     DEX2OAT_DEBUG_BINARY = "dex2oatd64"
+    PROFMAN_BINARY = "profman"
   if args.vdex_filter:
     option = args.vdex_filter
     VDEX_ARGS += f" --compiler-filter={option}"
@@ -445,6 +445,12 @@ def default_run(ctx, args, **kwargs):
     ANDROID_RUNTIME_ROOT = f"{ANDROID_PRODUCT_OUT}/apex/com.android.runtime.debug"
     # Simulation has some overhead so give an extra 50 mins.
     TIME_OUT_EXTRA += 3000
+
+  if not HOST:
+    if args.is64:
+      TIMEOUT_DUMPER = "signal_dumper64"
+    else:
+      TIMEOUT_DUMPER = "signal_dumper32"
 
 # HACK: Force the use of `signal_dumper` on host.
   if HOST or ON_VM or ON_SBC:
@@ -670,17 +676,30 @@ def default_run(ctx, args, **kwargs):
     INT_OPTS += " -Xusejit:false"
 
   if INTERPRETER or SWITCH_INTERPRETER or JIT:
-    if VERIFY == "y":
-      INT_OPTS += " -Xcompiler-option --compiler-filter=verify"
-      COMPILE_FLAGS += " --compiler-filter=verify"
-    elif VERIFY == "s":
-      INT_OPTS += " -Xcompiler-option --compiler-filter=verify"
-      COMPILE_FLAGS += " --compiler-filter=verify"
+    # Verify dex bytecode.
+    #   y = verify and treat verification failures as hard failures.
+    #   s = verify, but allow verification to soft-fail if bytecode cannot be fully verified.
+    #   n = skip verification and assume the dex bytecode is already verified.
+    if VERIFY == "s":
       DEX_VERIFY = f"{DEX_VERIFY} -Xverify:softfail"
-    else:  # VERIFY == "n"
-      INT_OPTS += " -Xcompiler-option --compiler-filter=assume-verified"
-      COMPILE_FLAGS += " --compiler-filter=assume-verified"
+    elif VERIFY == "n":
       DEX_VERIFY = f"{DEX_VERIFY} -Xverify:none"
+
+    # Don't override the compiler filter if one is already specified. Some tests require the JNI
+    # compiler which is not enabled with the default 'verify' or 'assume-verified' filters. This is
+    # still correct for verification because all compiler filters except 'assume-verified' perform
+    # verification as can be seen in CompilerFilter::IsVerificationEnabled.
+    has_compiler_filter = any(
+        opt.startswith("--compiler-filter=") for opt in args.Xcompiler_option)
+    if not has_compiler_filter:
+      # If a compiler filter is not explicitly given, use the verify/assume-verified filters.
+      if VERIFY == "y" or VERIFY == "s":
+        INT_OPTS += " -Xcompiler-option --compiler-filter=verify"
+        COMPILE_FLAGS += " --compiler-filter=verify"
+      else:  # VERIFY == "n"
+        assert VERIFY == "n"
+        INT_OPTS += " -Xcompiler-option --compiler-filter=assume-verified"
+        COMPILE_FLAGS += " --compiler-filter=assume-verified"
 
   JNI_OPTS = "-Xjnigreflimit:512 -Xcheck:jni"
 
@@ -747,6 +766,7 @@ def default_run(ctx, args, **kwargs):
   mkdir_locations = f"{DEX_LOCATION}/dalvik-cache/{ISA}"
   strip_cmdline = "true"
   sync_cmdline = "true"
+  pre_dalvikvm_cmdline = "true"
   linkroot_cmdline = "true"
   linkroot_overlay_cmdline = "true"
 
@@ -769,7 +789,7 @@ def default_run(ctx, args, **kwargs):
   # PROFILE takes precedence over RANDOM_PROFILE, since PROFILE tests require a
   # specific profile to run properly.
   if PROFILE or RANDOM_PROFILE:
-    profman_cmdline = f"{ANDROID_ART_BIN_DIR}/profman  \
+    profman_cmdline = f"{ANDROID_ART_BIN_DIR}/{PROFMAN_BINARY}  \
         --apk={DEX_LOCATION}/{TEST_NAME}.jar \
         --dex-location={DEX_LOCATION}/{TEST_NAME}.jar"
     COMPILE_FLAGS = f"{COMPILE_FLAGS} --profile-file={DEX_LOCATION}/{TEST_NAME}.prof"
@@ -783,7 +803,7 @@ def default_run(ctx, args, **kwargs):
           --generate-test-profile-seed=0"
 
     if isfile(f"{TEST_NAME}-ex.jar") and SECONDARY_COMPILATION:
-      profman_cmdline_ex = f"{ANDROID_ART_BIN_DIR}/profman  \
+      profman_cmdline_ex = f"{ANDROID_ART_BIN_DIR}/{PROFMAN_BINARY}  \
           --apk={DEX_LOCATION}/{TEST_NAME}-ex.jar \
           --dex-location={DEX_LOCATION}/{TEST_NAME}-ex.jar"
       COMPILE_FLAGS = f"{COMPILE_FLAGS} --profile-file={DEX_LOCATION}/{TEST_NAME}-ex.prof"
@@ -921,6 +941,9 @@ def default_run(ctx, args, **kwargs):
 
   if SYNC_BEFORE_RUN:
     sync_cmdline = "sync"
+
+  if args.app_image_missing_at_runtime:
+    pre_dalvikvm_cmdline = f"rm -f {DEX_LOCATION}/oat/{ISA}/*.art"
 
   DALVIKVM_ISA_FEATURES_ARGS = ""
   if INSTRUCTION_SET_FEATURES != "":
@@ -1098,6 +1121,7 @@ def default_run(ctx, args, **kwargs):
     ctx.run(f"{vdex_cmdline}")
     ctx.run(f"{strip_cmdline}")
     ctx.run(f"{sync_cmdline}")
+    ctx.run(f"{pre_dalvikvm_cmdline}")
     ctx.run(tee(f"{timeout_prefix} {dalvikvm_cmdline}"),
             expected_exit_code=args.expected_exit_code, desc="DalvikVM")
 
@@ -1175,6 +1199,7 @@ def default_run(ctx, args, **kwargs):
     ctx.run(vdex_cmdline)
     ctx.run(strip_cmdline)
     ctx.run(sync_cmdline)
+    ctx.run(pre_dalvikvm_cmdline)
 
     if DRY_RUN:
       return

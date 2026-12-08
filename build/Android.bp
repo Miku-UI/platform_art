@@ -98,9 +98,6 @@ art_global_defaults {
         // Base set of cflags used by all things ART.
         "-fno-rtti",
         "-ggdb3",
-        "-Wall",
-        "-Werror",
-        "-Wextra",
         "-Wstrict-aliasing",
         "-fstrict-aliasing",
         "-Wunreachable-code",
@@ -287,6 +284,9 @@ cc_defaults {
     name: "art_debug_defaults",
     defaults: ["art_defaults"],
     visibility: ["//art:__subpackages__"],
+    sanitize: {
+        memtag_heap: true,
+    },
     cflags: [
         "-DDYNAMIC_ANNOTATIONS_ENABLED=1",
         "-DVIXL_DEBUG",

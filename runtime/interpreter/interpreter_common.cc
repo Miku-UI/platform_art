@@ -56,6 +56,8 @@
 #include "mirror/virtual_thread_context.h"
 #include "mirror/virtual_thread_frame-inl.h"
 #include "mirror/virtual_thread_frame.h"
+#include "mirror/virtual_thread_parked_states-inl.h"
+#include "mirror/virtual_thread_parked_states.h"
 #include "obj_ptr.h"
 #include "reflection-inl.h"
 #include "reflection.h"
@@ -175,15 +177,14 @@ bool SendMethodExitEvents(Thread* self,
 // We accept a null Instrumentation* meaning we must not report anything to the instrumentation.
 // TODO We should have a better way to skip instrumentation reporting or possibly rethink that
 // behavior.
-bool MoveToExceptionHandler(Thread* self,
-                            ShadowFrame& shadow_frame,
-                            bool skip_listeners,
-                            bool skip_throw_listener) {
+bool MoveToExceptionHandler(Thread* self, ShadowFrame& shadow_frame, bool skip_throw_listener) {
   self->VerifyStack();
   StackHandleScope<2> hs(self);
   Handle<mirror::Throwable> exception(hs.NewHandle(self->GetException()));
   const instrumentation::Instrumentation* instrumentation =
       Runtime::Current()->GetInstrumentation();
+  bool skip_listeners = shadow_frame.GetSkipNextExceptionEvent();
+  shadow_frame.SetSkipNextExceptionEvent(false);
   if (!skip_throw_listener &&
       instrumentation->HasExceptionThrownListeners() &&
       self->IsExceptionThrownByCurrentMethod(exception.Get())) {
@@ -1391,17 +1392,22 @@ void FillVirtualThreadFrame(Thread* self, ShadowFrame* frame) {
   ObjPtr<mirror::Object> jpeer = self->GetPeer();
   ObjPtr<mirror::VirtualThreadContext> v_context;
   if (self->AreVirtualThreadFlagsEnabled(kContinuation)) {
-    ObjPtr<mirror::Object> cont = WellKnownClasses::java_lang_Thread_cont->GetObject(jpeer);
+    ObjPtr<mirror::Object> cont = WellKnownClasses::java_lang_Thread_cont->GetObject(
+        WellKnownClasses::java_lang_Thread.Get(), jpeer);
     DCHECK(!cont.IsNull());
     v_context = ObjPtr<mirror::VirtualThreadContext>::DownCast(
-        WellKnownClasses::jdk_internal_vm_Continuation_virtualThreadContext->GetObject(cont));
+        WellKnownClasses::jdk_internal_vm_Continuation_virtualThreadContext->GetObject(
+            WellKnownClasses::jdk_internal_vm_Continuation.Get(),
+            cont));
   } else {
     v_context = ObjPtr<mirror::VirtualThreadContext>::DownCast(
-        WellKnownClasses::java_lang_Thread_target->GetObject(jpeer));
+        WellKnownClasses::java_lang_Thread_target->GetObject(
+            WellKnownClasses::java_lang_Thread.Get(), jpeer));
   }
   DCHECK(v_context->InstanceOf(GetClassRoot<mirror::VirtualThreadContext>()))
       << frame->GetMethod()->PrettyMethod();
-  ObjPtr<mirror::ObjectArray<mirror::VirtualThreadFrame>> frames = v_context->GetFramesArray();
+  ObjPtr<mirror::ObjectArray<mirror::VirtualThreadFrame>> frames =
+      v_context->GetParkedStates()->GetFrames();
   DCHECK(!frames.IsNull()) << frame->GetMethod()->PrettyMethod();
 
   // TODO(b/346542404): Cache the tail index in the VirtualThreadContext.

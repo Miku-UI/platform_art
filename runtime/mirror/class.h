@@ -300,9 +300,13 @@ class EXPORT MANAGED Class final : public Object {
 
   ALWAYS_INLINE void SetHasTypeChecksFailure() REQUIRES_SHARED(Locks::mutator_lock_);
   ALWAYS_INLINE bool HasTypeChecksFailure() REQUIRES_SHARED(Locks::mutator_lock_);
+  ALWAYS_INLINE void ClearHasTypeChecksFailure() REQUIRES_SHARED(Locks::mutator_lock_);
 
   ALWAYS_INLINE void SetHasDuplicateMethods() REQUIRES_SHARED(Locks::mutator_lock_);
   ALWAYS_INLINE bool HasDuplicateMethods() REQUIRES_SHARED(Locks::mutator_lock_);
+
+  ALWAYS_INLINE void SetHasFieldIdOrMethodId() REQUIRES_SHARED(Locks::mutator_lock_);
+  ALWAYS_INLINE bool HasFieldIdOrMethodId() REQUIRES_SHARED(Locks::mutator_lock_);
 
   ALWAYS_INLINE void SetFinalizable() REQUIRES_SHARED(Locks::mutator_lock_) {
     uint32_t flags = GetField32(OFFSET_OF_OBJECT_MEMBER(Class, access_flags_));
@@ -673,6 +677,7 @@ class EXPORT MANAGED Class final : public Object {
   template<typename T>
   ALWAYS_INLINE static bool IsDiscoverable(bool public_only,
                                            const hiddenapi::AccessContext& access_context,
+                                           Handle<mirror::Class> declaring_class,
                                            T* member)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
@@ -1139,22 +1144,24 @@ class EXPORT MANAGED Class final : public Object {
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Find a static or instance field using the JLS resolution order
-  ArtField* FindField(ObjPtr<mirror::DexCache> dex_cache, uint32_t field_idx)
+  std::pair<ObjPtr<mirror::Class>, ArtField*> FindField(ObjPtr<mirror::DexCache> dex_cache,
+                                                        uint32_t field_idx)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Finds the given instance field in this class or a superclass.
-  ArtField* FindInstanceField(std::string_view name, std::string_view type)
+  std::pair<ObjPtr<mirror::Class>, ArtField*> FindInstanceField(std::string_view name,
+                                                                std::string_view type)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Finds the given instance field in this class or a superclass, only searches classes that
   // have the same dex cache.
-  ArtField* FindInstanceField(ObjPtr<DexCache> dex_cache, uint32_t dex_field_idx)
+  std::pair<ObjPtr<mirror::Class>, ArtField*> FindInstanceField(ObjPtr<DexCache> dex_cache,
+                                                                uint32_t dex_field_idx)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   ArtField* FindDeclaredField(ObjPtr<DexCache> dex_cache, uint32_t dex_field_idx)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
-  template <bool kOnlyLookAtIndex = false>
   ArtField* FindDeclaredField(uint32_t dex_field_idx)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
@@ -1168,12 +1175,14 @@ class EXPORT MANAGED Class final : public Object {
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Finds the given static field in this class or a superclass.
-  ArtField* FindStaticField(std::string_view name, std::string_view type)
+  std::pair<ObjPtr<mirror::Class>, ArtField*> FindStaticField(std::string_view name,
+                                                              std::string_view type)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Finds the given static field in this class or superclass, only searches classes that
   // have the same dex cache.
-  ArtField* FindStaticField(ObjPtr<DexCache> dex_cache, uint32_t dex_field_idx)
+  std::pair<ObjPtr<mirror::Class>, ArtField*> FindStaticField(ObjPtr<DexCache> dex_cache,
+                                                              uint32_t dex_field_idx)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   ArtField* FindDeclaredStaticField(std::string_view name, std::string_view type)
@@ -1220,16 +1229,26 @@ class EXPORT MANAGED Class final : public Object {
         OFFSET_OF_OBJECT_MEMBER(Class, dex_type_idx_), type_idx.index_);
   }
 
+  uint32_t GetFirstFieldIdx() REQUIRES_SHARED(Locks::mutator_lock_) {
+    return GetField32(OFFSET_OF_OBJECT_MEMBER(Class, first_field_idx_));
+  }
+
+  void SetFirstFieldIdx(uint32_t first_field_idx) REQUIRES_SHARED(Locks::mutator_lock_) {
+    SetField32</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
+        OFFSET_OF_OBJECT_MEMBER(Class, first_field_idx_), first_field_idx);
+  }
+
   dex::TypeIndex FindTypeIndexInOtherDexFile(const DexFile& dex_file)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Visit native roots visits roots which are keyed off the native pointers such as ArtFields and
   // ArtMethods.
-  template<ReadBarrierOption kReadBarrierOption = kWithReadBarrier,
-           bool kVisitProxyMethod = true,
-           class Visitor>
+  template <bool kVisitDeclaringClass,
+            ReadBarrierOption kReadBarrierOption = kWithReadBarrier,
+            bool kVisitProxyMethod = true,
+            class Visitor>
   void VisitNativeRoots(Visitor& visitor, PointerSize pointer_size)
-      REQUIRES_SHARED(Locks::mutator_lock_);
+      REQUIRES(Locks::heap_bitmap_lock_) REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Visit obsolete dex caches possibly stored in ext_data_
   template<ReadBarrierOption kReadBarrierOption = kWithReadBarrier>
@@ -1414,11 +1433,13 @@ class EXPORT MANAGED Class final : public Object {
 
   // Calculate the index in the fields_ or methods_ arrays a method is located at. This
   // is to be used with the above Get{,OrCreate}...Ids functions.
-  size_t GetStaticFieldIdOffset(ArtField* field)
+  uint32_t GetFieldIndex(ArtField* field)
       REQUIRES_SHARED(Locks::mutator_lock_);
-  size_t GetInstanceFieldIdOffset(ArtField* field)
+  size_t GetStaticFieldIdIndex(ArtField* field)
       REQUIRES_SHARED(Locks::mutator_lock_);
-  size_t GetMethodIdOffset(ArtMethod* method, PointerSize pointer_size)
+  size_t GetInstanceFieldIdIndex(ArtField* field)
+      REQUIRES_SHARED(Locks::mutator_lock_);
+  size_t GetMethodIdIndex(ArtMethod* method, PointerSize pointer_size)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Returns whether the class should be visible to an app.
@@ -1490,11 +1511,12 @@ class EXPORT MANAGED Class final : public Object {
 
   template <bool kVisitNativeRoots,
             bool kVisitInstanceFieldsRefs,
+            bool kVisitDeclaringClass,
             VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags,
             ReadBarrierOption kReadBarrierOption = kWithReadBarrier,
             typename Visitor>
   void VisitReferences(ObjPtr<Class> klass, const Visitor& visitor)
-      REQUIRES_SHARED(Locks::mutator_lock_);
+      REQUIRES(Locks::heap_bitmap_lock_) REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Helper to set the status without any validity cheks.
   void SetStatusInternal(ClassStatus new_status)
@@ -1617,6 +1639,10 @@ class EXPORT MANAGED Class final : public Object {
   // Type index in dex file.
   // TODO: really 16bits
   int32_t dex_type_idx_;
+
+  // The lowest dex field index of all fields declared by this class in the dex file.
+  // Used to compute field dex indexes dynamically using pointer arithmetic on ArtField.
+  uint32_t first_field_idx_;
 
   // Number of instance fields that are object refs. Does not count object refs
   // in any super classes.

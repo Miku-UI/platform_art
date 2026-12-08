@@ -16,6 +16,7 @@
 
 #include "reflection-inl.h"
 
+#include "android-base/endian.h"
 #include "art_field-inl.h"
 #include "art_method-alloc-inl.h"
 #include "base/pointer_size.h"
@@ -139,7 +140,8 @@ class ArgArray {
   }
 
   void BuildArgArrayFromJValues(const ScopedObjectAccessAlreadyRunnable& soa,
-                                ObjPtr<mirror::Object> receiver, const jvalue* args)
+                                ObjPtr<mirror::Object> receiver,
+                                const jvalue* args)
       REQUIRES_SHARED(Locks::mutator_lock_) {
     // Set receiver if non-null (method is not static)
     if (receiver != nullptr) {
@@ -222,26 +224,20 @@ class ArgArray {
                      PrettyDescriptor(found_descriptor).c_str()).c_str());
   }
 
-  bool BuildArgArrayFromObjectArray(ObjPtr<mirror::Object> receiver,
-                                    ObjPtr<mirror::ObjectArray<mirror::Object>> raw_args,
+  bool BuildArgArrayFromObjectArray(Handle<mirror::Object> receiver,
+                                    Handle<mirror::ObjectArray<mirror::Object>> args,
                                     ArtMethod* m,
                                     Thread* self)
       REQUIRES_SHARED(Locks::mutator_lock_) {
     const dex::TypeList* classes = m->GetParameterTypeList();
-    // Set receiver if non-null (method is not static)
-    if (receiver != nullptr) {
-      Append(receiver);
-    }
-    StackHandleScope<2> hs(self);
+    StackHandleScope<1> hs(self);
     MutableHandle<mirror::Object> arg(hs.NewHandle<mirror::Object>(nullptr));
-    Handle<mirror::ObjectArray<mirror::Object>> args(
-        hs.NewHandle<mirror::ObjectArray<mirror::Object>>(raw_args));
+
+    // Resolve parameter types, and check that arguments match.
     for (size_t i = 1, args_offset = 0; i < shorty_len_; ++i, ++args_offset) {
       arg.Assign(args->Get(args_offset));
       if (((shorty_[i] == 'L') && (arg != nullptr)) ||
           ((arg == nullptr && shorty_[i] != 'L'))) {
-        // TODO: The method's parameter's type must have been previously resolved, yet
-        // we've seen cases where it's not b/34440020.
         ObjPtr<mirror::Class> dst_class(
             m->ResolveClassFromTypeIndex(classes->GetTypeItem(args_offset).type_idx_));
         if (dst_class == nullptr) {
@@ -258,18 +254,26 @@ class ArgArray {
           return false;
         }
       }
+    }
+
+    // Set receiver if non-null (method is not static)
+    if (receiver != nullptr) {
+      Append(receiver.Get());
+    }
+    for (size_t i = 1, args_offset = 0; i < shorty_len_; ++i, ++args_offset) {
+      arg.Assign(args->Get(args_offset));
 
 #define DO_FIRST_ARG(boxed, get_fn, append) { \
           if (LIKELY(arg != nullptr && \
                      arg->GetClass() == WellKnownClasses::java_lang_##boxed)) { \
             ArtField* primitive_field = WellKnownClasses::java_lang_##boxed##_value; \
-            append(primitive_field-> get_fn(arg.Get()));
+            append(primitive_field->get_fn(arg->GetClass(), arg.Get()));
 
 #define DO_ARG(boxed, get_fn, append) \
           } else if (LIKELY(arg != nullptr && \
                             arg->GetClass() == WellKnownClasses::java_lang_##boxed)) { \
             ArtField* primitive_field = WellKnownClasses::java_lang_##boxed##_value; \
-            append(primitive_field-> get_fn(arg.Get()));
+            append(primitive_field->get_fn(arg->GetClass(), arg.Get()));
 
 #define DO_FAIL(expected) \
           } else { \
@@ -368,6 +372,7 @@ class ArgArray {
 
 void CheckMethodArguments(JavaVMExt* vm, ArtMethod* m, uint32_t* args)
     REQUIRES_SHARED(Locks::mutator_lock_) {
+  ScopedAssertNoThreadSuspension sants("CheckMethodArguments");
   const dex::TypeList* params = m->GetParameterTypeList();
   if (params == nullptr) {
     return;  // No arguments so nothing to check.
@@ -378,22 +383,16 @@ void CheckMethodArguments(JavaVMExt* vm, ArtMethod* m, uint32_t* args)
   if (!m->IsStatic()) {
     offset = 1;
   }
-  // TODO: If args contain object references, it may cause problems.
-  Thread* const self = Thread::Current();
   for (uint32_t i = 0; i < num_params; i++) {
     dex::TypeIndex type_idx = params->GetTypeItem(i).type_idx_;
-    ObjPtr<mirror::Class> param_type(m->ResolveClassFromTypeIndex(type_idx));
+    ObjPtr<mirror::Class> param_type(m->LookupResolvedClassFromTypeIndex(type_idx));
     if (param_type == nullptr) {
-      CHECK(self->IsExceptionPending());
-      LOG(ERROR) << "Internal error: unresolvable type for argument type in JNI invoke: "
-          << m->GetTypeDescriptorFromTypeIdx(type_idx) << "\n"
-          << self->GetException()->Dump();
-      self->ClearException();
-      ++error_count;
+      if (args[i + offset] != 0u) {
+        LOG(ERROR) << "Internal error: unresolved type for argument type in JNI invoke: "
+            << m->GetTypeDescriptorFromTypeIdx(type_idx) << "\n";
+        ++error_count;
+      }
     } else if (!param_type->IsPrimitive()) {
-      // TODO: There is a compaction bug here since GetClassFromTypeIdx can cause thread suspension,
-      // this is a hard to fix problem since the args can contain Object*, we need to save and
-      // restore them by using a visitor similar to the ones used in the trampoline entrypoints.
       ObjPtr<mirror::Object> argument =
           (reinterpret_cast<StackReference<mirror::Object>*>(&args[i + offset]))->AsMirrorPtr();
       if (argument != nullptr && !argument->InstanceOf(param_type)) {
@@ -448,8 +447,10 @@ ArtMethod* FindVirtualMethod(ObjPtr<mirror::Object> receiver, ArtMethod* method)
 
 
 void InvokeWithArgArray(const ScopedObjectAccessAlreadyRunnable& soa,
-                               ArtMethod* method, ArgArray* arg_array, JValue* result,
-                               const char* shorty)
+                        ArtMethod* method,
+                        ArgArray* arg_array,
+                        JValue* result,
+                        const char* shorty)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   uint32_t* args = arg_array->GetArray();
   if (UNLIKELY(soa.Env()->IsCheckJniEnabled())) {
@@ -460,7 +461,7 @@ void InvokeWithArgArray(const ScopedObjectAccessAlreadyRunnable& soa,
 
 ALWAYS_INLINE
 bool CheckArgsForInvokeMethod(ArtMethod* np_method,
-                              ObjPtr<mirror::ObjectArray<mirror::Object>> objects)
+                              Handle<mirror::ObjectArray<mirror::Object>> objects)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   const dex::TypeList* classes = np_method->GetParameterTypeList();
   uint32_t classes_size = (classes == nullptr) ? 0 : classes->Size();
@@ -477,8 +478,8 @@ ALWAYS_INLINE
 bool InvokeMethodImpl(const ScopedObjectAccessAlreadyRunnable& soa,
                       ArtMethod* m,
                       ArtMethod* np_method,
-                      ObjPtr<mirror::Object> receiver,
-                      ObjPtr<mirror::ObjectArray<mirror::Object>> objects,
+                      Handle<mirror::Object> receiver,
+                      Handle<mirror::ObjectArray<mirror::Object>> objects,
                       const char** shorty,
                       JValue* result) REQUIRES_SHARED(Locks::mutator_lock_) {
   // Invoke the method.
@@ -521,6 +522,24 @@ bool InvokeMethodImpl(const ScopedObjectAccessAlreadyRunnable& soa,
   return true;
 }
 
+void MaybeResolveParameterTypes(const ScopedObjectAccessAlreadyRunnable& soa, ArtMethod* method)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  // When check JNI is enabled, we eagerly resolve parameter types, before
+  // creating the arguments array.
+  if (UNLIKELY(soa.Env()->IsCheckJniEnabled())) {
+    method = method->GetInterfaceMethodIfProxy(kRuntimePointerSize);
+    const dex::TypeList* params = method->GetParameterTypeList();
+    if (params != nullptr) {
+      uint32_t num_params = params->Size();
+      for (uint32_t i = 0; i < num_params; i++) {
+        dex::TypeIndex type_idx = params->GetTypeItem(i).type_idx_;
+        method->ResolveClassFromTypeIndex(type_idx);
+        soa.Self()->ClearException();
+      }
+    }
+  }
+}
+
 }  // anonymous namespace
 
 template <>
@@ -536,11 +555,13 @@ JValue InvokeWithVarArgs(const ScopedObjectAccessAlreadyRunnable& soa,
     ThrowStackOverflowError<kNativeStackType>(soa.Self());
     return JValue();
   }
+  MaybeResolveParameterTypes(soa, method);
   bool is_string_init = method->IsStringConstructor();
   if (is_string_init) {
     // Replace calls to String.<init> with equivalent StringFactory call.
     method = WellKnownClasses::StringInitToStringFactory(method);
   }
+
   ObjPtr<mirror::Object> receiver = method->IsStatic() ? nullptr : soa.Decode<mirror::Object>(obj);
   uint32_t shorty_len = 0;
   const char* shorty =
@@ -578,6 +599,7 @@ JValue InvokeWithJValues(const ScopedObjectAccessAlreadyRunnable& soa,
     ThrowStackOverflowError<kNativeStackType>(soa.Self());
     return JValue();
   }
+  MaybeResolveParameterTypes(soa, method);
   bool is_string_init = method->IsStringConstructor();
   if (is_string_init) {
     // Replace calls to String.<init> with equivalent StringFactory call.
@@ -619,6 +641,7 @@ JValue InvokeVirtualOrInterfaceWithJValues(const ScopedObjectAccessAlreadyRunnab
     ThrowStackOverflowError<kNativeStackType>(soa.Self());
     return JValue();
   }
+  MaybeResolveParameterTypes(soa, interface_method);
   ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(obj);
   ArtMethod* method = FindVirtualMethod(receiver, interface_method);
   bool is_string_init = method->IsStringConstructor();
@@ -662,6 +685,7 @@ JValue InvokeVirtualOrInterfaceWithVarArgs(const ScopedObjectAccessAlreadyRunnab
     ThrowStackOverflowError<kNativeStackType>(soa.Self());
     return JValue();
   }
+  MaybeResolveParameterTypes(soa, interface_method);
 
   ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(obj);
   ArtMethod* method = FindVirtualMethod(receiver, interface_method);
@@ -695,8 +719,11 @@ JValue InvokeVirtualOrInterfaceWithVarArgs(const ScopedObjectAccessAlreadyRunnab
 }
 
 template <PointerSize kPointerSize>
-jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa, jobject javaMethod,
-                     jobject javaReceiver, jobject javaArgs, size_t num_frames) {
+jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa,
+                     jobject javaMethod,
+                     jobject javaReceiver,
+                     jobject javaArgs,
+                     size_t num_frames) {
   // We want to make sure that the stack is not within a small distance from the
   // protected region in case we are calling into a leaf function whose stack
   // check has been elided.
@@ -709,21 +736,26 @@ jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa, jobject javaM
   ObjPtr<mirror::Executable> executable = soa.Decode<mirror::Executable>(javaMethod);
   const bool accessible = executable->IsAccessible();
   ArtMethod* m = executable->GetArtMethod();
+  executable = nullptr;  // The following call may suspend, so don't use
+                         // executable from now on.
+  MaybeResolveParameterTypes(soa, m);
 
-  ObjPtr<mirror::Class> declaring_class = m->GetDeclaringClass();
+  StackHandleScope<3> hs(soa.Self());
+  Handle<mirror::Class> declaring_class = hs.NewHandle(m->GetDeclaringClass());
   if (UNLIKELY(!declaring_class->IsVisiblyInitialized())) {
-    Thread* self = soa.Self();
-    StackHandleScope<1> hs(self);
-    HandleWrapperObjPtr<mirror::Class> h_class(hs.NewHandleWrapper(&declaring_class));
     if (UNLIKELY(!Runtime::Current()->GetClassLinker()->EnsureInitialized(
-                      self, h_class, /*can_init_fields=*/ true, /*can_init_parents=*/ true))) {
-      DCHECK(self->IsExceptionPending());
+                      soa.Self(),
+                      declaring_class,
+                      /*can_init_fields=*/ true,
+                      /*can_init_parents=*/ true))) {
+      DCHECK(soa.Self()->IsExceptionPending());
       return nullptr;
     }
-    DCHECK(h_class->IsInitializing());
+    DCHECK(declaring_class->IsInitializing());
   }
 
-  ObjPtr<mirror::Object> receiver;
+  Handle<mirror::Object> receiver = hs.NewHandle(
+      m->IsStatic() ? nullptr : soa.Decode<mirror::Object>(javaReceiver));
   if (!m->IsStatic()) {
     // Replace calls to String.<init> with equivalent StringFactory call.
     if (declaring_class->IsStringClass() && m->IsConstructor()) {
@@ -731,8 +763,7 @@ jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa, jobject javaM
       CHECK(javaReceiver == nullptr);
     } else {
       // Check that the receiver is non-null and an instance of the field's declaring class.
-      receiver = soa.Decode<mirror::Object>(javaReceiver);
-      if (!VerifyObjectIsClass(receiver, declaring_class)) {
+      if (!VerifyObjectIsClass(receiver.Get(), declaring_class.Get())) {
         return nullptr;
       }
 
@@ -742,8 +773,8 @@ jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa, jobject javaM
   }
 
   // Get our arrays of arguments and their types, and check they're the same size.
-  ObjPtr<mirror::ObjectArray<mirror::Object>> objects =
-      soa.Decode<mirror::ObjectArray<mirror::Object>>(javaArgs);
+  Handle<mirror::ObjectArray<mirror::Object>> objects = hs.NewHandle(
+      soa.Decode<mirror::ObjectArray<mirror::Object>>(javaArgs));
   auto* np_method = m->GetInterfaceMethodIfProxy(kPointerSize);
   if (!CheckArgsForInvokeMethod(np_method, objects)) {
     return nullptr;
@@ -752,8 +783,8 @@ jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa, jobject javaM
   // If method is not set to be accessible, verify it can be accessed by the caller.
   ObjPtr<mirror::Class> calling_class;
   if (!accessible && !VerifyAccess(soa.Self(),
-                                   receiver,
-                                   declaring_class,
+                                   receiver.Get(),
+                                   declaring_class.Get(),
                                    m->GetAccessFlags(),
                                    &calling_class,
                                    num_frames)) {
@@ -791,7 +822,7 @@ jobject InvokeMethod<PointerSize::k64>(const ScopedObjectAccessAlreadyRunnable& 
 
 void InvokeConstructor(const ScopedObjectAccessAlreadyRunnable& soa,
                        ArtMethod* constructor,
-                       ObjPtr<mirror::Object> receiver,
+                       jobject javaReceiver,
                        jobject javaArgs) {
   // We want to make sure that the stack is not within a small distance from the
   // protected region in case we are calling into a leaf function whose stack
@@ -811,7 +842,8 @@ void InvokeConstructor(const ScopedObjectAccessAlreadyRunnable& soa,
     CHECK(!declaring_class->IsStringClass());
 
     // Check that the receiver is non-null and an instance of the field's declaring class.
-    CHECK(receiver != nullptr);
+    CHECK(javaReceiver != nullptr);
+    ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(javaReceiver);
     CHECK(VerifyObjectIsClass(receiver, declaring_class));
     CHECK_EQ(constructor,
              receiver->GetClass()->FindVirtualMethodForVirtualOrInterface(constructor,
@@ -819,8 +851,9 @@ void InvokeConstructor(const ScopedObjectAccessAlreadyRunnable& soa,
   }
 
   // Get our arrays of arguments and their types, and check they're the same size.
-  ObjPtr<mirror::ObjectArray<mirror::Object>> objects =
-      soa.Decode<mirror::ObjectArray<mirror::Object>>(javaArgs);
+  StackHandleScope<2> hs(soa.Self());
+  Handle<mirror::ObjectArray<mirror::Object>> objects =
+      hs.NewHandle(soa.Decode<mirror::ObjectArray<mirror::Object>>(javaArgs));
   ArtMethod* np_method = constructor->GetInterfaceMethodIfProxy(kRuntimePointerSize);
   if (!CheckArgsForInvokeMethod(np_method, objects)) {
     return;
@@ -829,84 +862,295 @@ void InvokeConstructor(const ScopedObjectAccessAlreadyRunnable& soa,
   // Invoke the constructor.
   JValue result;
   const char* shorty;
+  Handle<mirror::Object> receiver = hs.NewHandle(soa.Decode<mirror::Object>(javaReceiver));
   InvokeMethodImpl(soa, constructor, np_method, receiver, objects, &shorty, &result);
 }
 
-ObjPtr<mirror::Object> BoxPrimitive(Primitive::Type src_class, const JValue& value) {
-  if (src_class == Primitive::kPrimNot) {
-    return value.GetL();
-  }
-  if (src_class == Primitive::kPrimVoid) {
-    // There's no such thing as a void field, and void methods invoked via reflection return null.
-    return nullptr;
-  }
-
-  ArtMethod* m = nullptr;
-  const char* shorty;
-  switch (src_class) {
-  case Primitive::kPrimBoolean:
-    m = WellKnownClasses::java_lang_Boolean_valueOf;
-    shorty = "LZ";
-    break;
-  case Primitive::kPrimByte:
-    m = WellKnownClasses::java_lang_Byte_valueOf;
-    shorty = "LB";
-    break;
-  case Primitive::kPrimChar:
-    m = WellKnownClasses::java_lang_Character_valueOf;
-    shorty = "LC";
-    break;
-  case Primitive::kPrimDouble:
-    m = WellKnownClasses::java_lang_Double_valueOf;
-    shorty = "LD";
-    break;
-  case Primitive::kPrimFloat:
-    m = WellKnownClasses::java_lang_Float_valueOf;
-    shorty = "LF";
-    break;
-  case Primitive::kPrimInt:
-    m = WellKnownClasses::java_lang_Integer_valueOf;
-    shorty = "LI";
-    break;
-  case Primitive::kPrimLong:
-    m = WellKnownClasses::java_lang_Long_valueOf;
-    shorty = "LJ";
-    break;
-  case Primitive::kPrimShort:
-    m = WellKnownClasses::java_lang_Short_valueOf;
-    shorty = "LS";
-    break;
-  default:
-    LOG(FATAL) << static_cast<int>(src_class);
-    shorty = nullptr;
-  }
-
-  ScopedObjectAccessUnchecked soa(Thread::Current());
-  DCHECK_EQ(soa.Self()->GetState(), ThreadState::kRunnable);
-
-  ArgArray arg_array(shorty, 2);
-  JValue result;
-  if (src_class == Primitive::kPrimDouble || src_class == Primitive::kPrimLong) {
-    arg_array.AppendWide(value.GetJ());
-  } else {
-    arg_array.Append(value.GetI());
-  }
-
-  DCHECK(m->GetDeclaringClass()->IsInitialized());  // By `ClassLinker::RunRootClinits()`.
-  m->Invoke(soa.Self(), arg_array.GetArray(), arg_array.GetNumBytes(), &result, shorty);
-  return result.GetL();
+NO_INLINE
+static ObjPtr<mirror::Object> GetBoxedPrimitiveBooleanWithReadBarrier(MemberOffset offset)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  return WellKnownClasses::java_lang_Boolean->GetFieldObject<mirror::Object>(offset);
 }
 
-static std::string UnboxingFailureKind(ArtField* f)
+NO_INLINE
+static ObjPtr<mirror::Object> UnexpectedPrimitiveType(Primitive::Type src_class) {
+  LOG(FATAL) << "Wrong primitive type in BoxPrimitive(): " << static_cast<int>(src_class);
+  // Note: `UNREACHABLE()` here requires `NO_RETURN` function attribute and that makes clang++
+  // emit a function frame in the caller. That frame is constructed only in the path that calls
+  // here but we prefer to avoid any frame rather than relying on this current clang++ behavior.
+  return nullptr;
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> ThrowNullPointerExceptionForMissingBoxingCache()
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ThrowNullPointerException("Missing boxing cache.");
+  return nullptr;
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> ThrowAIOOBEForClobberedBoxingCache(int32_t index, int32_t length)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ThrowArrayIndexOutOfBoundsException(index, length);
+  return nullptr;
+}
+
+template <ReadBarrierOption kReadBarrierOption>
+ALWAYS_INLINE
+static ObjPtr<mirror::Object>GetBoxedPrimitiveFromCache(ArtMethod* cache_class_init,
+                                                        ArtField* cache_field,
+                                                        int32_t cache_index)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ObjPtr<mirror::Object> boxed;
+  bool throw_npe = false;
+  // The `bool` part of `std::optional<>` is optimized away with scalarization and jump-threading
+  // in release mode. (The `sants` destructor may prevent that in debug mode.)
+  std::optional<int32_t> throw_aioobe(std::nullopt);
+  {
+    ScopedAssertNoThreadSuspension sants("BoxPrimitive(): getting cache entry.");
+    ObjPtr<mirror::Class> cache_class = cache_class_init->GetDeclaringClass<kReadBarrierOption>();
+    ObjPtr<mirror::Object> cache =
+        cache_class->GetFieldObject<mirror::Object, kDefaultVerifyFlags, kReadBarrierOption>(
+            cache_field->GetOffset());
+    // Guard against the cache being somehow clobbered. Crash if we encounter that in debug build.
+    DCHECK(cache != nullptr);
+    if (UNLIKELY(cache == nullptr)) {
+      throw_npe = true;
+    } else {
+      ObjPtr<mirror::ObjectArray<mirror::Object>> array = cache->AsObjectArray<mirror::Object>();
+      int32_t length = array->GetLength();
+      DCHECK_LT(static_cast<uint32_t>(cache_index), static_cast<uint32_t>(length));
+      if (UNLIKELY(static_cast<uint32_t>(cache_index) >= static_cast<uint32_t>(length))) {
+        throw_aioobe.emplace(length);
+      } else {
+        boxed = array->GetWithoutChecks<kDefaultVerifyFlags, kReadBarrierOption>(cache_index);
+      }
+    }
+  }
+  if (throw_npe) {
+    return ThrowNullPointerExceptionForMissingBoxingCache();
+  }
+  if (throw_aioobe.has_value()) {
+    return ThrowAIOOBEForClobberedBoxingCache(cache_index, *throw_aioobe);
+  }
+  return boxed;
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> GetBoxedPrimitiveFromCacheWithReadBarrier(
+    ArtMethod* cache_class_init, ArtField* cache_field, int32_t cache_index)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  return GetBoxedPrimitiveFromCache<kWithReadBarrier>(cache_class_init, cache_field, cache_index);
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> AllocBoxedPrimitive(ArtMethod* alloc_class_valueOf, JValue value)
+    REQUIRES_SHARED(Locks::mutator_lock_);
+
+// This function is highly optimized for getting the boxed primitive object from a boxing cache.
+// All code paths that need to make any calls (allocation, read barrier, throwing, aborting)
+// in release mode are delegated to NO_INLINE function tail calls (these functions must also
+// return `ObjPtr<mirror::Object>` to enable the tail call optimization). This allows the C++
+// compiler to emit code without a frame for this function.
+ObjPtr<mirror::Object> BoxPrimitive(Primitive::Type src_class, JValue value) {
+  // The `bool` part of `std::optional<>` is optimized away with scalarization and jump-threading.
+  std::optional<int32_t> cache_index(std::nullopt);
+  ArtMethod* cache_class_init = nullptr;
+  ArtField* cache_field = nullptr;
+  switch (src_class) {
+    case Primitive::kPrimNot:
+      return value.GetL();
+    case Primitive::kPrimVoid:
+      // There's no such thing as a void field, and void methods invoked via reflection return null.
+      return nullptr;
+    case Primitive::kPrimBoolean: {
+      ArtField* field = (value.GetZ() != 0u) ? WellKnownClasses::java_lang_Boolean_TRUE
+                                             : WellKnownClasses::java_lang_Boolean_FALSE;
+      MemberOffset offset = field->GetOffset();
+      if (UNLIKELY(Thread::Current()->GetIsGcMarking())) {
+        return GetBoxedPrimitiveBooleanWithReadBarrier(offset);
+      } else {
+        return WellKnownClasses::java_lang_Boolean.Get<kWithoutReadBarrier>()
+            ->GetFieldObject<mirror::Object, kDefaultVerifyFlags, kWithoutReadBarrier>(offset);
+      }
+    }
+    case Primitive::kPrimByte:
+      DCHECK_GE(value.GetB(), WellKnownClasses::kByteCacheMinValue);
+      DCHECK_LE(value.GetB(), WellKnownClasses::kByteCacheMaxValue);
+      cache_index.emplace(
+          static_cast<int32_t>(value.GetB()) - WellKnownClasses::kByteCacheMinValue);
+      cache_class_init = WellKnownClasses::java_lang_Byte_ByteCache_init;
+      cache_field = WellKnownClasses::java_lang_Byte_ByteCache_cache;
+      break;
+    case Primitive::kPrimShort:
+      if (value.GetS() >= WellKnownClasses::kShortCacheMinValue &&
+          value.GetS() <= WellKnownClasses::kShortCacheMaxValue) {
+        cache_index.emplace(
+            static_cast<int32_t>(value.GetS()) - WellKnownClasses::kShortCacheMinValue);
+        cache_class_init = WellKnownClasses::java_lang_Short_ShortCache_init;
+        cache_field = WellKnownClasses::java_lang_Short_ShortCache_cache;
+      } else {
+        value.SetJ(static_cast<uint16_t>(value.GetS()));  // Clear padding bits.
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Short_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimChar:
+      if (value.GetC() >= WellKnownClasses::kCharacterCacheMinValue &&
+          value.GetC() <= WellKnownClasses::kCharacterCacheMaxValue) {
+        cache_index.emplace(
+            static_cast<int32_t>(value.GetC()) - WellKnownClasses::kCharacterCacheMinValue);
+        cache_class_init = WellKnownClasses::java_lang_Character_CharacterCache_init;
+        cache_field = WellKnownClasses::java_lang_Character_CharacterCache_cache;
+      } else {
+        value.SetJ(value.GetC());  // Clear padding bits.
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Character_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimInt:
+      if (value.GetI() >= WellKnownClasses::kIntegerCacheMinValue &&
+          value.GetI() <= WellKnownClasses::kIntegerCacheMaxValue) {
+        cache_index.emplace(value.GetI() - WellKnownClasses::kIntegerCacheMinValue);
+        cache_class_init = WellKnownClasses::java_lang_Integer_IntegerCache_init;
+        cache_field = WellKnownClasses::java_lang_Integer_IntegerCache_cache;
+      } else {
+        value.SetJ(static_cast<uint32_t>(value.GetI()));  // Clear padding bits.
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Integer_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimLong:
+      if (value.GetJ() >= WellKnownClasses::kLongCacheMinValue &&
+          value.GetJ() <= WellKnownClasses::kLongCacheMaxValue) {
+        cache_index.emplace(
+            dchecked_integral_cast<int32_t>(value.GetJ() - WellKnownClasses::kLongCacheMinValue));
+        cache_class_init = WellKnownClasses::java_lang_Long_LongCache_init;
+        cache_field = WellKnownClasses::java_lang_Long_LongCache_cache;
+      } else {
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Long_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimFloat:
+      value.SetJ(static_cast<uint32_t>(value.GetI()));  // Clear padding bits.
+      return AllocBoxedPrimitive(WellKnownClasses::java_lang_Float_valueOf, value);
+    case Primitive::kPrimDouble:
+      return AllocBoxedPrimitive(WellKnownClasses::java_lang_Double_valueOf, value);
+    default:
+      return UnexpectedPrimitiveType(src_class);
+  }
+
+  DCHECK(cache_index.has_value());
+  DCHECK(cache_class_init != nullptr);
+  DCHECK(cache_field != nullptr);
+  ObjPtr<mirror::Object> boxed;
+  Thread* self = Thread::Current();
+  if (UNLIKELY(self->GetIsGcMarking())) {
+    if (kIsDebugBuild) {
+      // To facilitate the debug checks below, inline the read-barrier path here.
+      boxed = GetBoxedPrimitiveFromCache<kWithReadBarrier>(
+          cache_class_init, cache_field, *cache_index);
+    } else {
+      // Offload the read-barrier path to a NO_INLINE function to keep this function clean.
+      return GetBoxedPrimitiveFromCacheWithReadBarrier(
+          cache_class_init, cache_field, *cache_index);
+    }
+  } else {
+    ScopedDebugDisallowReadBarriers sddrb(self);
+    boxed = GetBoxedPrimitiveFromCache<kWithoutReadBarrier>(
+          cache_class_init, cache_field, *cache_index);
+  }
+  if (kIsDebugBuild) {
+    CHECK(!self->IsExceptionPending());
+    CHECK(boxed != nullptr);
+    switch (src_class) {
+      case Primitive::kPrimByte:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Byte.Get());
+        CHECK_EQ(boxed->GetFieldByte(WellKnownClasses::java_lang_Byte_value->GetOffset()),
+                 value.GetB());
+        break;
+      case Primitive::kPrimShort:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Short.Get());
+        CHECK_EQ(boxed->GetFieldShort(WellKnownClasses::java_lang_Short_value->GetOffset()),
+                 value.GetS());
+        break;
+      case Primitive::kPrimChar:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Character.Get());
+        CHECK_EQ(boxed->GetFieldChar(WellKnownClasses::java_lang_Character_value->GetOffset()),
+                 value.GetC());
+        break;
+      case Primitive::kPrimInt:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Integer.Get());
+        CHECK_EQ(boxed->GetField32(WellKnownClasses::java_lang_Integer_value->GetOffset()),
+                 value.GetI());
+        break;
+      case Primitive::kPrimLong:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Long.Get());
+        CHECK_EQ(boxed->GetField64(WellKnownClasses::java_lang_Long_value->GetOffset()),
+                 value.GetJ());
+        break;
+      default:
+        LOG(FATAL) << "UNREACHABLE";
+        UNREACHABLE();
+    }
+  }
+  return boxed;
+}
+
+// Allocate a new boxed primitive object.
+static ObjPtr<mirror::Object> AllocBoxedPrimitive(ArtMethod* alloc_class_valueOf, JValue value) {
+  DCHECK(alloc_class_valueOf != nullptr);
+  ObjPtr<mirror::Class> alloc_class = alloc_class_valueOf->GetDeclaringClass();
+  DCHECK(alloc_class->IsInitialized());  // By `ClassLinker::RunRootClinits()`.
+
+  // Boxing classes have a single instance field, namely the `value` field.
+  // TODO: Update this when implementing the reduced 32-bit header, b/484909677 .
+  if (kIsDebugBuild) {
+    switch (alloc_class->GetObjectSize()) {
+      case mirror::kObjectHeaderSize + sizeof(uint16_t):
+        CHECK(alloc_class == WellKnownClasses::java_lang_Short.Get() ||
+              alloc_class == WellKnownClasses::java_lang_Character.Get());
+        break;
+      case mirror::kObjectHeaderSize + sizeof(uint32_t):
+        CHECK(alloc_class == WellKnownClasses::java_lang_Integer.Get() ||
+              alloc_class == WellKnownClasses::java_lang_Float.Get());
+        break;
+      case mirror::kObjectHeaderSize + sizeof(uint64_t):
+        CHECK(alloc_class == WellKnownClasses::java_lang_Long.Get() ||
+              alloc_class == WellKnownClasses::java_lang_Double.Get());
+        break;
+      default:
+        LOG(FATAL) << "Unexpected object size: " << alloc_class->GetObjectSize();
+        UNREACHABLE();
+    }
+  }
+  static constexpr MemberOffset kValueOffset(mirror::kObjectHeaderSize);
+
+  gc::Heap* heap = Runtime::Current()->GetHeap();
+  return heap->AllocObjectWithAllocator</*kInstrumented=*/ true, /*kCheckLargeObject=*/ false>(
+      Thread::Current(),
+      alloc_class,
+      alloc_class->GetObjectSize(),
+      heap->GetCurrentAllocator(),
+      [value](ObjPtr<mirror::Object> obj, [[maybe_unused]] size_t usable_size)
+          REQUIRES_SHARED(Locks::mutator_lock_) {
+        // Set the value field and store zeros to the object allocation padding if any.
+        static_assert(__BYTE_ORDER == __LITTLE_ENDIAN);
+        static_assert(IsAligned<kObjectAlignment>(kValueOffset.SizeValue()));
+        static_assert(kObjectAlignment >= sizeof(int64_t));
+        obj->SetField64</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
+            kValueOffset, value.GetJ());
+      });
+}
+
+static std::string UnboxingFailureKind(ObjPtr<mirror::Class> declaring_class, ArtField* f)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   if (f != nullptr) {
-    return "field " + f->PrettyField(false);
+    return "field " + f->PrettyField(declaring_class, false);
   }
   return "result";
 }
 
 static bool UnboxPrimitive(ObjPtr<mirror::Object> o,
                            ObjPtr<mirror::Class> dst_class,
+                           ObjPtr<mirror::Class> declaring_class,
                            ArtField* f,
                            JValue* unboxed_value)
     REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -916,7 +1160,7 @@ static bool UnboxPrimitive(ObjPtr<mirror::Object> o,
       if (!unbox_for_result) {
         ThrowIllegalArgumentException(
             StringPrintf("%s has type %s, got %s",
-                         UnboxingFailureKind(f).c_str(),
+                         UnboxingFailureKind(declaring_class, f).c_str(),
                          dst_class->PrettyDescriptor().c_str(),
                          o->PrettyTypeOf().c_str()).c_str());
       } else {
@@ -931,15 +1175,16 @@ static bool UnboxPrimitive(ObjPtr<mirror::Object> o,
     return true;
   }
   if (UNLIKELY(dst_class->GetPrimitiveType() == Primitive::kPrimVoid)) {
-    ThrowIllegalArgumentException(StringPrintf("Can't unbox %s to void",
-                                               UnboxingFailureKind(f).c_str()).c_str());
+    ThrowIllegalArgumentException(
+        StringPrintf("Can't unbox %s to void",
+                     UnboxingFailureKind(declaring_class, f).c_str()).c_str());
     return false;
   }
   if (UNLIKELY(o == nullptr)) {
     if (!unbox_for_result) {
       ThrowIllegalArgumentException(
           StringPrintf("%s has type %s, got null",
-                       UnboxingFailureKind(f).c_str(),
+                       UnboxingFailureKind(declaring_class, f).c_str(),
                        dst_class->PrettyDescriptor().c_str()).c_str());
     } else {
       ThrowNullPointerException(
@@ -954,34 +1199,35 @@ static bool UnboxPrimitive(ObjPtr<mirror::Object> o,
   Primitive::Type primitive_type;
   if (klass == WellKnownClasses::java_lang_Boolean) {
     primitive_type = Primitive::kPrimBoolean;
-    boxed_value.SetZ(WellKnownClasses::java_lang_Boolean_value->GetBoolean(o));
+    boxed_value.SetZ(WellKnownClasses::java_lang_Boolean_value->GetBoolean(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Byte) {
     primitive_type = Primitive::kPrimByte;
-    boxed_value.SetB(WellKnownClasses::java_lang_Byte_value->GetByte(o));
+    boxed_value.SetB(WellKnownClasses::java_lang_Byte_value->GetByte(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Character) {
     primitive_type = Primitive::kPrimChar;
-    boxed_value.SetC(WellKnownClasses::java_lang_Character_value->GetChar(o));
+    boxed_value.SetC(WellKnownClasses::java_lang_Character_value->GetChar(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Float) {
     primitive_type = Primitive::kPrimFloat;
-    boxed_value.SetF(WellKnownClasses::java_lang_Float_value->GetFloat(o));
+    boxed_value.SetF(WellKnownClasses::java_lang_Float_value->GetFloat(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Double) {
     primitive_type = Primitive::kPrimDouble;
-    boxed_value.SetD(WellKnownClasses::java_lang_Double_value->GetDouble(o));
+    boxed_value.SetD(WellKnownClasses::java_lang_Double_value->GetDouble(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Integer) {
     primitive_type = Primitive::kPrimInt;
-    boxed_value.SetI(WellKnownClasses::java_lang_Integer_value->GetInt(o));
+    boxed_value.SetI(WellKnownClasses::java_lang_Integer_value->GetInt(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Long) {
     primitive_type = Primitive::kPrimLong;
-    boxed_value.SetJ(WellKnownClasses::java_lang_Long_value->GetLong(o));
+    boxed_value.SetJ(WellKnownClasses::java_lang_Long_value->GetLong(klass, o));
   } else if (klass == WellKnownClasses::java_lang_Short) {
     primitive_type = Primitive::kPrimShort;
-    boxed_value.SetS(WellKnownClasses::java_lang_Short_value->GetShort(o));
+    boxed_value.SetS(WellKnownClasses::java_lang_Short_value->GetShort(klass, o));
   } else {
     std::string temp;
     ThrowIllegalArgumentException(
-        StringPrintf("%s has type %s, got %s", UnboxingFailureKind(f).c_str(),
-            dst_class->PrettyDescriptor().c_str(),
-            PrettyDescriptor(o->GetClass()->GetDescriptor(&temp)).c_str()).c_str());
+        StringPrintf("%s has type %s, got %s",
+                     UnboxingFailureKind(declaring_class, f).c_str(),
+                     dst_class->PrettyDescriptor().c_str(),
+                     PrettyDescriptor(o->GetClass()->GetDescriptor(&temp)).c_str()).c_str());
     return false;
   }
 
@@ -993,16 +1239,17 @@ static bool UnboxPrimitive(ObjPtr<mirror::Object> o,
 
 bool UnboxPrimitiveForField(ObjPtr<mirror::Object> o,
                             ObjPtr<mirror::Class> dst_class,
+                            ObjPtr<mirror::Class> declaring_class,
                             ArtField* f,
                             JValue* unboxed_value) {
   DCHECK(f != nullptr);
-  return UnboxPrimitive(o, dst_class, f, unboxed_value);
+  return UnboxPrimitive(o, dst_class, declaring_class, f, unboxed_value);
 }
 
 bool UnboxPrimitiveForResult(ObjPtr<mirror::Object> o,
                              ObjPtr<mirror::Class> dst_class,
                              JValue* unboxed_value) {
-  return UnboxPrimitive(o, dst_class, nullptr, unboxed_value);
+  return UnboxPrimitive(o, dst_class, nullptr, nullptr, unboxed_value);
 }
 
 ObjPtr<mirror::Class> GetCallingClass(Thread* self, size_t num_frames) {

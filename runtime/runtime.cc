@@ -24,7 +24,7 @@
 #endif
 
 #include <fcntl.h>
-#include <signal.h>
+
 #include <sys/mount.h>
 #include <sys/syscall.h>
 
@@ -163,6 +163,7 @@
 #include "object_callbacks.h"
 #include "odr_statslog/odr_statslog.h"
 #include "parsed_options.h"
+#include "plugin.h"
 #include "quick/quick_method_frame_info.h"
 #include "reflection.h"
 #include "runtime_callbacks.h"
@@ -346,6 +347,7 @@ Runtime::Runtime()
       implicit_null_checks_(false),
       implicit_so_checks_(false),
       implicit_suspend_checks_(false),
+      faulting_slow_paths_(false),
       no_sig_chain_(false),
       force_native_bridge_(false),
       is_native_bridge_loaded_(false),
@@ -366,6 +368,7 @@ Runtime::Runtime()
       hidden_api_policy_(hiddenapi::EnforcementPolicy::kDisabled),
       core_platform_api_policy_(hiddenapi::EnforcementPolicy::kDisabled),
       test_api_policy_(hiddenapi::EnforcementPolicy::kDisabled),
+      hidden_api_exemptions_are_set_(false),
       dedupe_hidden_api_warnings_(true),
       hidden_api_access_event_log_rate_(0),
       dump_native_stack_on_sig_quit_(true),
@@ -458,6 +461,9 @@ Runtime::~Runtime() {
         << " (" <<  PrettySize(post_gc_weighted_allocated_bytes)  << ")"
         << "\n";
   }
+
+  // Wait for the runtime image write task to complete.
+  WaitForRuntimeImageWriteToComplete();
 
   // Wait for the workers of thread pools to be created since there can't be any
   // threads attaching during shutdown.
@@ -591,7 +597,6 @@ Runtime::~Runtime() {
   // Destroy allocators before shutting down the MemMap because they may use it.
   java_vm_.reset();
   linear_alloc_.reset();
-  delete ReleaseStartupLinearAlloc();
   linear_alloc_arena_pool_.reset();
   arena_pool_.reset();
   jit_arena_pool_.reset();
@@ -634,14 +639,18 @@ struct AbortState {
     // Dump all threads first and then the aborting thread. While this is counter the logical flow,
     // it improves the chance of relevant data surviving in the Android logs.
 
-    DumpAllThreads(os, self);
+    bool locks_available = DumpAllThreads(os, self);
 
     if (self == nullptr) {
       os << "(Aborting thread was not attached to runtime!)\n";
       DumpNativeStack(os, GetTid(), "  native: ", nullptr);
+    } else if (!locks_available) {
+      os << "(Cannot dump Java stack due to held mutex(es))\n";
+      DumpNativeStack(os, GetTid(), "  native: ", nullptr);
     } else {
       os << "Aborting thread:\n";
       if (Locks::mutator_lock_->IsExclusiveHeld(self) || Locks::mutator_lock_->IsSharedHeld(self)) {
+        art::Locks::mutator_lock_->AssertSharedHeld(self);
         DumpThread(os, self);
       } else {
         if (Locks::mutator_lock_->SharedTryLock(self)) {
@@ -653,7 +662,7 @@ struct AbortState {
   }
 
   // No thread-safety analysis as we do explicitly test for holding the mutator lock.
-  void DumpThread(std::ostream& os, Thread* self) const NO_THREAD_SAFETY_ANALYSIS {
+  void DumpThread(std::ostream& os, Thread* self) const REQUIRES_SHARED(art::Locks::mutator_lock_) {
     DCHECK(Locks::mutator_lock_->IsExclusiveHeld(self) || Locks::mutator_lock_->IsSharedHeld(self));
     self->Dump(os);
     if (self->IsExceptionPending()) {
@@ -662,7 +671,8 @@ struct AbortState {
     }
   }
 
-  void DumpAllThreads(std::ostream& os, Thread* self) const {
+  // Returns false if we hold locks that make it impossible to even dump the current thread.
+  bool DumpAllThreads(std::ostream& os, Thread* self) const {
     Runtime* runtime = Runtime::Current();
     if (runtime != nullptr) {
       ThreadList* thread_list = runtime->GetThreadList();
@@ -673,17 +683,17 @@ struct AbortState {
         //                    acquiring the locks.
         bool tll_already_held = Locks::thread_list_lock_->IsExclusiveHeld(self);
         bool tscl_already_held = Locks::thread_suspend_count_lock_->IsExclusiveHeld(self);
-        if (tll_already_held || tscl_already_held) {
+        bool wgl_already_held = Locks::jni_weak_globals_lock_->IsExclusiveHeld(self);
+        bool critical_lock_held = tll_already_held || tscl_already_held || wgl_already_held;
+        bool ml_already_excl_held = Locks::mutator_lock_->IsExclusiveHeld(self);
+        if (critical_lock_held || ml_already_excl_held) {
           os << "Skipping all-threads dump as locks are held:"
-             << (tll_already_held ? "" : " thread_list_lock")
-             << (tscl_already_held ? "" : " thread_suspend_count_lock")
-             << "\n";
-          return;
-        }
-        bool ml_already_exlusively_held = Locks::mutator_lock_->IsExclusiveHeld(self);
-        if (ml_already_exlusively_held) {
-          os << "Skipping all-threads dump as mutator lock is exclusively held.";
-          return;
+             << (tll_already_held ? " thread_list_lock" : "")
+             << (tscl_already_held ? " thread_suspend_count_lock" : "")
+             << (wgl_already_held ? " jni_weak_globals_lock" : "")
+             << (ml_already_excl_held ? " mutator_lock (exclusively)" : "") << "\n";
+          return !critical_lock_held;
+          // If we hold mutator lock exclusively, we should still dump the current thread.
         }
         bool ml_already_held = Locks::mutator_lock_->IsSharedHeld(self);
         if (!ml_already_held) {
@@ -693,6 +703,7 @@ struct AbortState {
         thread_list->Dump(os);
       }
     }
+    return true;
   }
 
   // For recursive aborts.
@@ -1059,7 +1070,7 @@ static jobject CreateSystemClassLoader(Runtime* runtime) {
   CHECK(contextClassLoader != nullptr);
 
   // We can't run in a transaction yet.
-  contextClassLoader->SetObject<false>(soa.Self()->GetPeer(), system_class_loader);
+  contextClassLoader->SetObject<false>(thread_class, soa.Self()->GetPeer(), system_class_loader);
 
   return g_system_class_loader;
 }
@@ -1451,8 +1462,8 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
       continue;
     }
     bool verify = Runtime::Current()->IsVerificationEnabled();
-    ArtDexFileLoader dex_file_loader(dex_filename, file, dex_location);
-    if (!dex_file_loader.Open(verify, kVerifyChecksum, &error_msg, out_dex_files)) {
+    ArtDexFileLoader dex_file_loader(dex_filename, file);
+    if (!dex_file_loader.Open(dex_location, verify, kVerifyChecksum, &error_msg, out_dex_files)) {
       LOG(WARNING) << "Failed to open .dex from file '" << dex_filename << "' / fd " << file->Fd()
                    << ": " << error_msg;
       ++failure_count;
@@ -1468,7 +1479,8 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
 void Runtime::SetSentinel(ObjPtr<mirror::Object> sentinel) {
   CHECK(sentinel_.Read() == nullptr);
   CHECK(sentinel != nullptr);
-  CHECK(!heap_->IsMovableObject(sentinel));
+  // IsNonMovable(sentinel) doesn't hold if it came from an image.
+  CHECK(!heap_->ObjectMayMove(sentinel));
   sentinel_ = GcRoot<mirror::Object>(sentinel);
 }
 
@@ -1499,7 +1511,8 @@ static inline void CreatePreAllocatedException(Thread* self,
   ArtField* detailMessageField =
       throwable->FindDeclaredInstanceField("detailMessage", "Ljava/lang/String;");
   CHECK(detailMessageField != nullptr);
-  detailMessageField->SetObject</* kTransactionActive= */ false>(exception->Read(), message);
+  detailMessageField->SetObject</* kTransactionActive= */ false>(
+      throwable, exception->Read(), message);
 }
 
 inline void Runtime::CreatePreAllocatedExceptions(Thread* self) {
@@ -1784,6 +1797,10 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
 
   target_sdk_version_ = runtime_options.GetOrDefault(Opt::TargetSdkVersion);
 
+  if (runtime_options.Exists(Opt::SdkVersion)) {
+    sdk_version_ = runtime_options.GetOrDefault(Opt::SdkVersion);
+  }
+
   // Set hidden API enforcement policy. The checks are disabled by default and
   // we only enable them if:
   // (a) runtime was started with a command line flag that enables the checks, or
@@ -1791,32 +1808,29 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
   hidden_api_policy_ = runtime_options.GetOrDefault(Opt::HiddenApiPolicy);
   DCHECK_IMPLIES(is_zygote_, hidden_api_policy_ == hiddenapi::EnforcementPolicy::kDisabled);
 
-  // Set core platform API enforcement policy. Always enabled if the
-  // hiddenapi_platform_enforcement flag is set, otherwise the checks are
-  // disabled by default and can be enabled with a command line flag.
-  // AndroidRuntime will pass the flag if a system property is set.
+  // Set core platform API enforcement policy. Always enabled if platform
+  // enforcement is active, otherwise the checks are disabled by default and can
+  // be enabled with a command line flag. AndroidRuntime will pass the flag if a
+  // system property is set.
   {
-    bool always_enable = false;
-#ifdef ART_TARGET_ANDROID
-    if (hiddenapi::EnableHiddenapiPlatformEnforcement()) {
-      always_enable = true;
-    }
-#endif
     const char* reason;
-    if (always_enable) {
+    if (hiddenapi::EnableHiddenapiPlatformEnforcement()) {
       core_platform_api_policy_ = hiddenapi::EnforcementPolicy::kEnabled;
+#ifdef ART_TARGET_ANDROID
       reason = "from the hiddenapi_platform_enforcement flag and the device API level";
+#else
+      reason = "from the hiddenapi_platform_enforcement flag and being on host";
+#endif
     } else {
       core_platform_api_policy_ = runtime_options.GetOrDefault(Opt::CorePlatformApiPolicy);
       reason = "by runtime option";
     }
-    if (core_platform_api_policy_ != hiddenapi::EnforcementPolicy::kDisabled) {
-      LOG(INFO) << "Core platform API "
-                << (core_platform_api_policy_ == hiddenapi::EnforcementPolicy::kEnabled
-                        ? "enforcement"
-                        : "reporting")
-                << " enabled " << reason;
-    }
+    LOG(INFO) << "Core platform API enforcement "
+              << (core_platform_api_policy_ == hiddenapi::EnforcementPolicy::kDisabled ? "disabled"
+                  : core_platform_api_policy_ == hiddenapi::EnforcementPolicy::kEnabled
+                      ? "enabled"
+                      : "reporting only")
+              << " " << reason;
   }
 
   // Dex2Oat's Runtime does not need the signal chain or the fault handler
@@ -1879,6 +1893,17 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
                         (gUseUserfaultfd ? BackgroundGcOption(gc::kCollectorTypeCMCBackground) :
                                            runtime_options.GetOrDefault(Opt::BackgroundGc));
 
+  // Read barrier marking is only implemented by CC (see ReadBarrier::Mark()) so override any -Xgc
+  // option given and use CC.
+  gc::CollectorType foreground_gc =
+      gUseReadBarrier ? gc::kCollectorTypeCC : xgc_option.collector_type_;
+
+#ifdef ART_USE_RESTRICTED_MODE
+  // TODO(Simulator): Support other GC types.
+  background_gc = BackgroundGcOption(gc::kCollectorTypeMS);
+  foreground_gc = gc::kCollectorTypeMS;
+#endif
+
   bool enable_time_based_gc_trigger =
       runtime_options.GetOrDefault(Opt::EnableTimeBasedGcTrigger) &&
       !GetBoolProperty(
@@ -1910,8 +1935,7 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
                        GetBootClassPathOatFiles(),
                        image_locations_,
                        instruction_set_,
-                       // Override the collector type to CC if the read barrier config.
-                       gUseReadBarrier ? gc::kCollectorTypeCC : xgc_option.collector_type_,
+                       foreground_gc,
                        background_gc,
                        runtime_options.GetOrDefault(Opt::LargeObjectSpace),
                        runtime_options.GetOrDefault(Opt::LargeObjectThreshold),
@@ -1994,17 +2018,15 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
     jit_arena_pool_.reset(new MemMapArenaPool(/* low_4gb= */ false, "CompilerMetadata"));
   }
 
-  // For 64 bit compilers, it needs to be in low 4GB in the case where we are cross compiling for a
-  // 32 bit target. In this case, we have 32 bit pointers in the dex cache arrays which can't hold
-  // when we have 64 bit ArtMethod pointers.
-  const bool low_4gb = IsAotCompiler() && Is64BitInstructionSet(kRuntimeISA);
+  // We allocate LinearAlloc in low 4GB on 64-bit instruction sets so that pointers to
+  // LinearAlloc (like methods_ and fields_ in Class) can compress to 32-bit.
+  const bool low_4gb = Is64BitInstructionSet(kRuntimeISA);
   if (gUseUserfaultfd) {
     linear_alloc_arena_pool_.reset(new GcVisitedArenaPool(low_4gb, IsZygote()));
   } else if (low_4gb) {
     linear_alloc_arena_pool_.reset(new MemMapArenaPool(low_4gb));
   }
   linear_alloc_.reset(CreateLinearAlloc());
-  startup_linear_alloc_.store(CreateLinearAlloc(), std::memory_order_relaxed);
 
   small_lrt_allocator_ = new jni::SmallLrtAllocator();
 
@@ -2015,6 +2037,7 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
   switch (kRuntimeQuickCodeISA) {
     case InstructionSet::kArm64:
       implicit_suspend_checks_ = true;
+      faulting_slow_paths_ = true;
       FALLTHROUGH_INTENDED;
     case InstructionSet::kArm:
     case InstructionSet::kThumb2:
@@ -2031,8 +2054,8 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
   }
 
 #ifdef ART_USE_RESTRICTED_MODE
-  // TODO(Simulator): support implicit suspend checks.
-  implicit_suspend_checks_ = false;
+  // TODO(Simulator): support faulting slow paths.
+  faulting_slow_paths_ = false;
 #endif  // ART_USE_RESTRICTED_MODE
 
   fault_manager.Init(!no_sig_chain_);
@@ -2043,13 +2066,25 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
       //
       // Note: The manager will delete the handlers on Shutdown().
       if (implicit_suspend_checks_) {
+#ifdef ART_USE_SIMULATOR
+        fault_manager.AddHandler(new SuspensionHandlerSimulator(),
+                                 SuspensionHandlerSimulator::IsGeneratedCodeHandler());
+#else
         fault_manager.AddHandler(new SuspensionHandler(),
                                  SuspensionHandler::IsGeneratedCodeHandler());
+#endif
       }
 
       if (implicit_so_checks_) {
+#ifdef ART_USE_SIMULATOR
+        // Implicit stack overflows can only occur from quick code therefore only the simulator
+        // specific fault handler is needed.
+        fault_manager.AddHandler(new StackOverflowHandlerSimulator(),
+                                 StackOverflowHandlerSimulator::IsGeneratedCodeHandler());
+#else
         fault_manager.AddHandler(new StackOverflowHandler(),
                                  StackOverflowHandler::IsGeneratedCodeHandler());
+#endif
       }
 
       if (implicit_null_checks_) {
@@ -2071,6 +2106,11 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
         // Nterp code can use signal handling just like the compiled managed code.
         OatQuickMethodHeader* nterp_header = OatQuickMethodHeader::NterpMethodHeader;
         fault_manager.AddGeneratedCodeRange(nterp_header->GetCode(), nterp_header->GetCodeSize());
+      }
+
+      if (faulting_slow_paths_) {
+        fault_manager.AddHandler(new FaultingSlowPathHandler(),
+                                 FaultingSlowPathHandler::IsGeneratedCodeHandler());
       }
     }
   }
@@ -2496,7 +2536,7 @@ void Runtime::InitThreadGroups(Thread* self) {
   // (and therefore the `WellKnownClasses::Init()` shall not initialize any classes).
   StackHandleScope<2u> hs(self);
   Handle<mirror::Class> thread_group_class =
-      hs.NewHandle(main_thread_group_field->GetDeclaringClass());
+      hs.NewHandle(WellKnownClasses::java_lang_ThreadGroup.Get());
   bool initialized = GetClassLinker()->EnsureInitialized(
       self, thread_group_class, /*can_init_fields=*/ true, /*can_init_parents=*/ true);
   CHECK(initialized);
@@ -2504,11 +2544,12 @@ void Runtime::InitThreadGroups(Thread* self) {
   initialized = GetClassLinker()->EnsureInitialized(
       self, thread_class, /*can_init_fields=*/ true, /*can_init_parents=*/ true);
   CHECK(initialized);
-  main_thread_group_ =
-      soa.Vm()->AddGlobalRef(self, main_thread_group_field->GetObject(thread_group_class.Get()));
+  main_thread_group_ = soa.Vm()->AddGlobalRef(
+      self, main_thread_group_field->GetObject(thread_group_class.Get(), thread_group_class.Get()));
   CHECK_IMPLIES(main_thread_group_ == nullptr, IsAotCompiler());
-  system_thread_group_ =
-      soa.Vm()->AddGlobalRef(self, system_thread_group_field->GetObject(thread_group_class.Get()));
+  system_thread_group_ = soa.Vm()->AddGlobalRef(
+      self,
+      system_thread_group_field->GetObject(thread_group_class.Get(), thread_group_class.Get()));
   CHECK_IMPLIES(system_thread_group_ == nullptr, IsAotCompiler());
 }
 
@@ -2785,7 +2826,7 @@ void Runtime::VisitConcurrentRoots(RootVisitor* visitor, VisitRootFlags flags) {
   jni_id_manager_->VisitRoots(visitor);
   heap_->VisitAllocationRecords(visitor);
   if (jit_ != nullptr) {
-    jit_->VisitRoots(visitor);
+    jit_->VisitRoots(visitor, flags);
   }
   if ((flags & kVisitRootFlagNewRoots) == 0) {
     // Guaranteed to have no new roots in the constant roots.
@@ -2804,6 +2845,9 @@ void Runtime::VisitNonThreadRoots(RootVisitor* visitor) {
       .VisitRootIfNonNull(visitor, RootInfo(kRootVMInternal));
   pre_allocated_NoClassDefFoundError_.VisitRootIfNonNull(visitor, RootInfo(kRootVMInternal));
   VisitImageRoots(visitor);
+  if (com::android::art::flags::load_string_img_rel_ro()) {
+    class_linker_->VisitOatFileRelRoRoots(visitor);
+  }
   class_linker_->VisitTransactionRoots(visitor);
 }
 
@@ -3041,7 +3085,7 @@ void Runtime::RegisterAppInfo(const std::string& package_name,
     std::optional<uint32_t> checksum;
     std::vector<std::string> dex_locations;
     DexFileLoader loader(path);
-    if (!loader.GetMultiDexChecksum(&checksum, &error_msg)) {
+    if (!loader.GetMultiDexChecksum(path, &checksum, &error_msg)) {
       LOG(WARNING) << error_msg;
       continue;
     }
@@ -3245,9 +3289,6 @@ void Runtime::SetupLinearAllocForPostZygoteFork(Thread* self) {
     if (GetLinearAlloc() != nullptr) {
       GetLinearAlloc()->SetupForPostZygoteFork(self);
     }
-    if (GetStartupLinearAlloc() != nullptr) {
-      GetStartupLinearAlloc()->SetupForPostZygoteFork(self);
-    }
     {
       Locks::mutator_lock_->AssertNotHeld(self);
       ReaderMutexLock mu2(self, *Locks::mutator_lock_);
@@ -3316,6 +3357,9 @@ void Runtime::AddSystemWeakHolder(gc::AbstractSystemWeakHolder* holder) {
   gc::ScopedGCCriticalSection gcs(Thread::Current(),
                                   gc::kGcCauseAddRemoveSystemWeakHolder,
                                   gc::kCollectorTypeAddRemoveSystemWeakHolder);
+  // We expect the holder is not a nullptr. We use the holder without doing any null checks.
+  // It is the responsibility of the owner to remove it from this list before deleting the holder.
+  DCHECK_NE(holder, nullptr);
   // Note: The ScopedGCCriticalSection also ensures that the rest of the function is in
   //       a critical section.
   system_weak_holders_.push_back(holder);
@@ -3334,6 +3378,8 @@ void Runtime::RemoveSystemWeakHolder(gc::AbstractSystemWeakHolder* holder) {
 RuntimeCallbacks* Runtime::GetRuntimeCallbacks() {
   return callbacks_.get();
 }
+
+bool Runtime::HasLoadedPlugins() const { return !plugins_.empty(); }
 
 // Used to update boot image to not use AOT code. This is used when transitioning the runtime to
 // java debuggable. This visitor re-initializes the entry points without using AOT code. This also
@@ -3507,74 +3553,79 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
                                     const uint8_t* map_end,
                                     const std::string& file_name,
                                     int optional_fd) {
-  // TODO(b/359932564): Fix map_size_bytes adjustment to account for map_begin alignment.
-  map_begin = AlignDown(map_begin, gPageSize);
-  map_size_bytes = RoundUp(map_size_bytes, gPageSize);
+  if (map_size_bytes == 0 || madvise_size_limit_bytes == 0) {
+    return 0;
+  }
+  const uint8_t* aligned_map_begin = AlignDown(map_begin, gPageSize);
+  const uint8_t* aligned_map_end = AlignUp(map_begin + map_size_bytes, gPageSize);
+  map_size_bytes = aligned_map_end - aligned_map_begin;
+  map_begin = aligned_map_begin;
+  map_end = AlignUp(map_end, gPageSize);
 
   size_t madvised_bytes = 0;
   size_t target_size_bytes = std::min<size_t>(map_size_bytes, madvise_size_limit_bytes);
-  if (target_size_bytes > 0) {
-    // Based on requested size (target_size_bytes)
-    const uint8_t* target_pos = map_begin + target_size_bytes;
+  DCHECK_GT(target_size_bytes, 0u);
 
-    // Clamp endOfFile if its past map_end
-    if (target_pos > map_end) {
-      target_pos = map_end;
+  // Based on requested size (target_size_bytes)
+  const uint8_t* target_pos = map_begin + target_size_bytes;
+
+  // Clamp endOfFile if its past map_end
+  if (target_pos > map_end) {
+    target_pos = map_end;
+  }
+
+  // Apply madvise(WILLNEED) to the mapped range up to target_pos, in ideal transfer sized chunks.
+  // Note: madvise(WILLNEED) will prefetch max(fd readahead size, optimal block size for device)
+  // per call, hence the need for chunks. 128KB is a sensible default.
+  static constexpr size_t kDefaultIoTransferSizeBytes = 128 * KB;
+  static constexpr size_t kFadviseSafeIoTransferSizeBytes = 256 * KB;
+  static constexpr size_t kFadviseLargeIoTransferSizeBytes = 16 * MB;
+  static constexpr size_t kFadviseThresholdBytes = kFadviseSafeIoTransferSizeBytes;
+
+  size_t io_transfer_size_bytes = kDefaultIoTransferSizeBytes;
+
+  // fadvise req 1: The target size is sufficiently large *and* we have a valid backing FD.
+  // This unlocks larger readahead and improves IO, but minimizes extra syscalls for small reads.
+  const bool should_fadvise =
+      com::android::art::rw::flags::madvise_optimized_readahead() &&
+      optional_fd >= 0 &&
+      target_size_bytes > kFadviseThresholdBytes;
+  if (should_fadvise) {
+    // fadvise req 2: File is in f2fs-backed /data partition for larger readahead support.
+    // Otherwise, fall back to a more conservative but universally supported window.
+    if (LocationSupportsLargeReadahead(file_name)) {
+      io_transfer_size_bytes = kFadviseLargeIoTransferSizeBytes;
+    } else {
+      io_transfer_size_bytes = kFadviseSafeIoTransferSizeBytes;
     }
+    // Note: We temporarily hint the entire file, resetting after madvise completes.
+    posix_fadvise(optional_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+  }
 
-    // Apply madvise(WILLNEED) to the mapped range up to target_pos, in ideal transfer sized chunks.
-    // Note: madvise(WILLNEED) will prefetch max(fd readahead size, optimal block size for device)
-    // per call, hence the need for chunks. 128KB is a sensible default.
-    static constexpr size_t kDefaultIoTransferSizeBytes = 128 * KB;
-    static constexpr size_t kFadviseSafeIoTransferSizeBytes = 256 * KB;
-    static constexpr size_t kFadviseLargeIoTransferSizeBytes = 16 * MB;
-    static constexpr size_t kFadviseThresholdBytes = kFadviseSafeIoTransferSizeBytes;
+  size_t chunks = (target_pos - map_begin + io_transfer_size_bytes - 1) / io_transfer_size_bytes;
+  SCOPED_TRACE << "madvising " << file_name
+               << " size=" << target_size_bytes
+               << " chunks=" << chunks;
 
-    size_t io_transfer_size_bytes = kDefaultIoTransferSizeBytes;
-
-    // fadvise req 1: The target size is sufficiently large *and* we have a valid backing FD.
-    // This unlocks larger readahead and improves IO, but minimizes extra syscalls for small reads.
-    const bool should_fadvise =
-        com::android::art::rw::flags::madvise_optimized_readahead() &&
-        optional_fd >= 0 &&
-        target_size_bytes > kFadviseThresholdBytes;
-    if (should_fadvise) {
-      // fadvise req 2: File is in f2fs-backed /data partition for larger readahead support.
-      // Otherwise, fall back to a more conservative but universally supported window.
-      if (LocationSupportsLargeReadahead(file_name)) {
-        io_transfer_size_bytes = kFadviseLargeIoTransferSizeBytes;
-      } else {
-        io_transfer_size_bytes = kFadviseSafeIoTransferSizeBytes;
-      }
-      // Note: We temporarily hint the entire file, resetting after madvise completes.
-      posix_fadvise(optional_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+  for (const uint8_t* madvise_start = map_begin;
+       madvise_start < target_pos;
+       madvise_start += io_transfer_size_bytes) {
+    void* madvise_addr = const_cast<void*>(reinterpret_cast<const void*>(madvise_start));
+    size_t madvise_length =
+        std::min(io_transfer_size_bytes, static_cast<size_t>(target_pos - madvise_start));
+    int status = madvise(madvise_addr, madvise_length, MADV_WILLNEED);
+    // In case of error we stop madvising rest of the file
+    if (status < 0) {
+      LOG(ERROR) << "Failed to madvise file " << file_name
+                 << " for size:" << map_size_bytes
+                 << ": " << strerror(errno);
+      break;
     }
-
-    size_t chunks = (target_pos - map_begin + io_transfer_size_bytes - 1) / io_transfer_size_bytes;
-    SCOPED_TRACE << "madvising " << file_name
-                 << " size=" << target_size_bytes
-                 << " chunks=" << chunks;
-
-    for (const uint8_t* madvise_start = map_begin;
-         madvise_start < target_pos;
-         madvise_start += io_transfer_size_bytes) {
-      void* madvise_addr = const_cast<void*>(reinterpret_cast<const void*>(madvise_start));
-      size_t madvise_length =
-          std::min(io_transfer_size_bytes, static_cast<size_t>(target_pos - madvise_start));
-      int status = madvise(madvise_addr, madvise_length, MADV_WILLNEED);
-      // In case of error we stop madvising rest of the file
-      if (status < 0) {
-        LOG(ERROR) << "Failed to madvise file " << file_name
-                   << " for size:" << map_size_bytes
-                   << ": " << strerror(errno);
-        break;
-      }
-      madvised_bytes += madvise_length;
-    }
-    if (should_fadvise) {
-      // Restore the default file-backed readahead behavior.
-      posix_fadvise(optional_fd, 0, 0, POSIX_FADV_NORMAL);
-    }
+    madvised_bytes += madvise_length;
+  }
+  if (should_fadvise) {
+    // Restore the default file-backed readahead behavior.
+    posix_fadvise(optional_fd, 0, 0, POSIX_FADV_NORMAL);
   }
 
   DCHECK_LE(madvised_bytes, madvise_size_limit_bytes)
@@ -3582,15 +3633,22 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
   return madvised_bytes;
 }
 
+bool Runtime::MaybeInJankPerceptibleProcessState() const {
+  const bool accurate_process_state_at_startup =
+      IsSdkVersionSetAndAtLeast(sdk_version_, SdkVersion::kT);
+  if (!accurate_process_state_at_startup && !GetStartupCompleted()) {
+    // When we don't have a reliable jank-perceptible signal (i.e., pre-T during
+    // app startup), always report jank-perceptible as a performance safeguard.
+    return true;
+  }
+  return InJankPerceptibleProcessState();
+}
+
 bool Runtime::ShouldMadviseForAppStartup(const char* dex_location) {
   // Short-circuit the madvise optimization for background processes. This
   // avoids IO and memory contention with foreground processes, particularly
   // those involving app startup.
-  // Note: We can only safely short-circuit the madvise on T+, as it requires
-  // the framework to always immediately notify ART of process states.
-  const bool accurate_process_state_at_startup =
-      IsSdkVersionSetAndAtLeast(sdk_version_, SdkVersion::kT);
-  if (accurate_process_state_at_startup && !InJankPerceptibleProcessState()) {
+  if (!MaybeInJankPerceptibleProcessState()) {
     return false;
   }
 
@@ -3617,37 +3675,37 @@ bool Runtime::HasImageWithProfile() const {
   return false;
 }
 
-void Runtime::AppendToBootClassPath(const std::string& filename, const std::string& location) {
-  DCHECK(!DexFileLoader::IsMultiDexLocation(filename));
+void Runtime::AppendToBootClassPath(const std::string& filename, const DexLocation& location) {
+  DCHECK(DexLocation(filename).IsPrimary());
   boot_class_path_.push_back(filename);
   if (!boot_class_path_locations_.empty()) {
-    DCHECK(!DexFileLoader::IsMultiDexLocation(location));
-    boot_class_path_locations_.push_back(location);
+    DCHECK(location.IsPrimary());
+    boot_class_path_locations_.push_back(location.ToString());
   }
 }
 
 void Runtime::AppendToBootClassPath(
     const std::string& filename,
-    const std::string& location,
+    const DexLocation& location,
     const std::vector<std::unique_ptr<const art::DexFile>>& dex_files) {
   AppendToBootClassPath(filename, location);
   ScopedObjectAccess soa(Thread::Current());
   for (const std::unique_ptr<const art::DexFile>& dex_file : dex_files) {
     // The first element must not be at a multi-dex location, while other elements must be.
-    DCHECK_NE(DexFileLoader::IsMultiDexLocation(dex_file->GetLocation()),
+    DCHECK_NE(dex_file->GetLocation().IsSecondary(),
               dex_file.get() == dex_files.begin()->get());
     GetClassLinker()->AppendToBootClassPath(Thread::Current(), dex_file.get());
   }
 }
 
 void Runtime::AppendToBootClassPath(const std::string& filename,
-                                    const std::string& location,
+                                    const DexLocation& location,
                                     const std::vector<const art::DexFile*>& dex_files) {
   AppendToBootClassPath(filename, location);
   ScopedObjectAccess soa(Thread::Current());
   for (const art::DexFile* dex_file : dex_files) {
     // The first element must not be at a multi-dex location, while other elements must be.
-    DCHECK_NE(DexFileLoader::IsMultiDexLocation(dex_file->GetLocation()),
+    DCHECK_NE(dex_file->GetLocation().IsSecondary(),
               dex_file == *dex_files.begin());
     GetClassLinker()->AppendToBootClassPath(Thread::Current(), dex_file);
   }
@@ -3655,28 +3713,28 @@ void Runtime::AppendToBootClassPath(const std::string& filename,
 
 void Runtime::AppendToBootClassPath(
     const std::string& filename,
-    const std::string& location,
+    const DexLocation& location,
     const std::vector<std::pair<const art::DexFile*, ObjPtr<mirror::DexCache>>>&
         dex_files_and_cache) {
   AppendToBootClassPath(filename, location);
   ScopedObjectAccess soa(Thread::Current());
   for (const auto& [dex_file, dex_cache] : dex_files_and_cache) {
     // The first element must not be at a multi-dex location, while other elements must be.
-    DCHECK_NE(DexFileLoader::IsMultiDexLocation(dex_file->GetLocation()),
+    DCHECK_NE(dex_file->GetLocation().IsSecondary(),
               dex_file == dex_files_and_cache.begin()->first);
     GetClassLinker()->AppendToBootClassPath(dex_file, dex_cache);
   }
 }
 
 void Runtime::AddExtraBootDexFiles(const std::string& filename,
-                                   const std::string& location,
+                                   const DexLocation& location,
                                    std::vector<std::unique_ptr<const art::DexFile>>&& dex_files) {
   AppendToBootClassPath(filename, location);
   ScopedObjectAccess soa(Thread::Current());
   if (kIsDebugBuild) {
     for (const std::unique_ptr<const art::DexFile>& dex_file : dex_files) {
       // The first element must not be at a multi-dex location, while other elements must be.
-      DCHECK_NE(DexFileLoader::IsMultiDexLocation(dex_file->GetLocation()),
+      DCHECK_NE(dex_file->GetLocation().IsSecondary(),
                 dex_file.get() == dex_files.begin()->get());
     }
   }
@@ -3691,5 +3749,90 @@ void Runtime::DCheckNoTransactionCheckAllowed() {
     }
   }
 }
+
+ThreadPool* Runtime::CreateRuntimeImageThreadPool() {
+  MutexLock mu(Thread::Current(), *Locks::runtime_thread_pool_lock_);
+  if (runtime_image_thread_pool_ != nullptr) {
+    return nullptr;
+  }
+  constexpr size_t kStackSize = 64 * KB;
+  runtime_image_thread_pool_.reset(
+      ThreadPool::Create("Runtime Image Writer Pool",
+                         /*num_threads=*/1,
+                         /*create_peers=*/false,
+                         kStackSize));
+  runtime_image_thread_pool_->StartWorkers(Thread::Current());
+  return runtime_image_thread_pool_.get();
+}
+
+void Runtime::DeleteRuntimeImageThreadPool() {
+  std::unique_ptr<ThreadPool> pool;
+  {
+    MutexLock mu(Thread::Current(), *Locks::runtime_thread_pool_lock_);
+    pool = std::move(runtime_image_thread_pool_);
+  }
+}
+
+void Runtime::WaitForRuntimeImageWriteToComplete() {
+  Thread* self = Thread::Current();
+  std::unique_ptr<ThreadPool> pool;
+  {
+    MutexLock mu(self, *Locks::runtime_thread_pool_lock_);
+    pool = std::move(runtime_image_thread_pool_);
+  }
+  if (pool != nullptr) {
+    pool->Wait(self, /* do_work= */ false, /* may_hold_locks= */ false);
+  }
+}
+
+void Runtime::SetOutOfMemoryErrorHook(OutOfMemoryErrorHookFn hook) {
+  out_of_memory_error_hook_.store(hook, std::memory_order_release);
+}
+
+bool Runtime::StartHeapDumpHook() {
+  return !heap_dump_hook_in_use_.exchange(true, std::memory_order_acquire);
+}
+
+void Runtime::EndHeapDumpHook() {
+  heap_dump_hook_in_use_.store(false, std::memory_order_release);
+  heap_dump_hook_in_use_.notify_all();
+}
+
+void Runtime::WaitForHeapDumpHookToFinish() {
+  while (heap_dump_hook_in_use_.load(std::memory_order_acquire)) {
+    heap_dump_hook_in_use_.wait(true, std::memory_order_relaxed);
+  }
+}
+
+void Runtime::OutOfMemoryErrorHook(Thread* self,
+                                   size_t byte_count,
+                                   size_t total_bytes_free,
+                                   size_t free_bytes_until_oom,
+                                   const std::string& error_msg) {
+  if (!StartHeapDumpHook()) {
+    return;
+  }
+  OutOfMemoryErrorHookFn hook = out_of_memory_error_hook_.load(std::memory_order_acquire);
+  if (hook != nullptr) {
+    hook(self, byte_count, total_bytes_free, free_bytes_until_oom, error_msg);
+  }
+  EndHeapDumpHook();
+}
+
+void Runtime::SetJavaHeapDumpTriggerHook(JavaHeapDumpTriggerHookFn hook) {
+  java_heap_dump_trigger_hook_.store(hook, std::memory_order_release);
+}
+
+void Runtime::JavaHeapDumpTriggerHook(Thread* self) {
+  if (!StartHeapDumpHook()) {
+    return;
+  }
+  JavaHeapDumpTriggerHookFn hook = java_heap_dump_trigger_hook_.load(std::memory_order_acquire);
+  if (hook != nullptr) {
+    hook(self);
+  }
+  EndHeapDumpHook();
+}
+
 
 }  // namespace art

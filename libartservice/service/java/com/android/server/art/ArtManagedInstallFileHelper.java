@@ -28,7 +28,7 @@ import static com.android.server.art.model.ValidationResult.RESULT_UNRECOGNIZED;
 import static com.android.server.art.model.ValidationResult.UNRECOGNIZED_PATH;
 
 import android.annotation.CheckResult;
-import android.annotation.FlaggedApi;
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.SystemApi;
 import android.content.pm.PackageManager;
@@ -38,7 +38,6 @@ import android.os.Build;
 
 import androidx.annotation.RequiresApi;
 
-import com.android.art.flags.Flags;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.server.art.model.ValidationResult;
 import com.android.server.art.utils.AsLog;
@@ -59,8 +58,6 @@ import java.util.stream.Stream;
 /**
  * Helper class for <i>ART-managed install files</i> (files installed by Package Manager
  * and managed by ART).
- *
- * @hide
  */
 @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -74,7 +71,7 @@ public final class ArtManagedInstallFileHelper {
                     .toList();
     private static final String APK_FILE_EXT = ".apk";
 
-    /** @hide */
+    @Hide
     @VisibleForTesting public static Injector sInjector = new Injector();
 
     private ArtManagedInstallFileHelper() {}
@@ -181,7 +178,6 @@ public final class ArtManagedInstallFileHelper {
      *         .sdm file), they must be in the same directory as the file itself.
      */
     @CheckResult
-    @FlaggedApi(Flags.FLAG_ART_MANAGED_INSTALL_FILES_VALIDATION_API)
     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
     public static @NonNull List<ValidationResult> validateFiles(@NonNull List<String> paths) {
         List<ValidationResult> results = new ArrayList<>();
@@ -285,9 +281,8 @@ public final class ArtManagedInstallFileHelper {
 
     /**
      * Injector pattern for testing purpose.
-     *
-     * @hide
      */
+    @Hide
     @VisibleForTesting
     public static class Injector {
         @RequiresApi(Build.VERSION_CODES.BAKLAVA)

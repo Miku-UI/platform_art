@@ -270,6 +270,42 @@ void IntrinsicCodeGeneratorARM64::VisitFloatIntBitsToFloat(HInvoke* invoke) {
   MoveIntToFP(invoke->GetLocations(), /* is64bit= */ false, GetVIXLAssembler());
 }
 
+void IntrinsicLocationsBuilderARM64::VisitIdentityHashCode(HInvoke* invoke) {
+  LocationSummary* locations =
+      LocationSummary::Create(allocator_, invoke, LocationSummary::kCallOnSlowPath, kIntrinsified);
+  locations->SetInAt(0, Location::RequiresCoreRegister());
+  locations->SetOut(Location::RequiresCoreRegister(), Location::kOutputOverlap);
+}
+
+void IntrinsicCodeGeneratorARM64::VisitIdentityHashCode(HInvoke* invoke) {
+  MacroAssembler* masm = GetVIXLAssembler();
+  LocationSummary* locations = invoke->GetLocations();
+  Register obj = XRegisterFrom(locations->InAt(0));
+  Register out = WRegisterFrom(locations->Out());
+
+  UseScratchRegisterScope temps(masm);
+  Register lock_word = temps.AcquireW();
+
+  // Load monitor field.
+  __ Ldr(lock_word, MemOperand(obj, mirror::Object::MonitorOffset().Int32Value()));
+
+  SlowPathCodeARM64* slow_path =
+      new (codegen_->GetScopedAllocator()) IntrinsicSlowPathARM64(invoke);
+  codegen_->AddSlowPath(slow_path);
+  // Check state.
+  vixl::aarch64::Label done;
+  Register state = out;
+  __ And(state, lock_word, LockWord::kStateMaskShifted);
+  __ Lsr(state, state, LockWord::kStateShift);
+  __ Cmp(state, LockWord::kStateHash);
+  __ B(slow_path->GetEntryLabel(), ne);
+
+  // Extract hash if lock word is in kStateHash.
+  __ And(out, lock_word, LockWord::kHashMask);
+
+  __ Bind(slow_path->GetExitLabel());
+}
+
 static void CreateIntToIntLocations(ArenaAllocator* allocator, HInvoke* invoke) {
   LocationSummary* locations = LocationSummary::CreateNoCall(allocator, invoke, kIntrinsified);
   locations->SetInAt(0, Location::RequiresCoreRegister());
@@ -741,11 +777,13 @@ void IntrinsicCodeGeneratorARM64::VisitThreadCurrentThread(HInvoke* invoke) {
 // for synchronization and those can't be simulated on x86 host.
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGet);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetAbsolute);
-UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetVolatile);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetAcquire);
+UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetUnaligned);
+UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetVolatile);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetLong);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetLongVolatile);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetLongAcquire);
+UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetLongUnaligned);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetReference);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetReferenceVolatile);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeGetReferenceAcquire);
@@ -760,6 +798,7 @@ UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafePutReferenceRelease);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafePutLong);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafePutLongVolatile);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafePutLongRelease);
+UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafePutLongUnaligned);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafePutByte);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeCompareAndSetInt);
 UNIMPLEMENTED_INTRINSIC(ARM64, JdkUnsafeCompareAndSetLong);
@@ -948,6 +987,9 @@ void IntrinsicLocationsBuilderARM64::VisitUnsafeGetByte(HInvoke* invoke) {
 void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGet(HInvoke* invoke) {
   CreateUnsafeGetLocations(allocator_, invoke, codegen_);
 }
+void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGetUnaligned(HInvoke* invoke) {
+  CreateUnsafeGetLocations(allocator_, invoke, codegen_);
+}
 void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGetAbsolute(HInvoke* invoke) {
   CreateUnsafeGetAbsoluteLocations(allocator_, invoke);
 }
@@ -958,6 +1000,9 @@ void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGetAcquire(HInvoke* invoke) {
   CreateUnsafeGetLocations(allocator_, invoke, codegen_, /* is_volatile= */ true);
 }
 void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGetLong(HInvoke* invoke) {
+  CreateUnsafeGetLocations(allocator_, invoke, codegen_);
+}
+void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGetLongUnaligned(HInvoke* invoke) {
   CreateUnsafeGetLocations(allocator_, invoke, codegen_);
 }
 void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeGetLongVolatile(HInvoke* invoke) {
@@ -1007,6 +1052,9 @@ void IntrinsicCodeGeneratorARM64::VisitUnsafeGetByte(HInvoke* invoke) {
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGet(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ false, codegen_);
 }
+void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetUnaligned(HInvoke* invoke) {
+  GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ false, codegen_);
+}
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetAbsolute(HInvoke* invoke) {
   GenUnsafeGetAbsolute(invoke, DataType::Type::kInt32, /*is_volatile=*/ false, codegen_);
 }
@@ -1017,6 +1065,9 @@ void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetAcquire(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ true, codegen_);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetLong(HInvoke* invoke) {
+  GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
+}
+void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetLongUnaligned(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetLongVolatile(HInvoke* invoke) {
@@ -1129,6 +1180,9 @@ void IntrinsicLocationsBuilderARM64::VisitJdkUnsafePutReferenceRelease(HInvoke* 
   CreateUnsafePutLocations(allocator_, invoke);
 }
 void IntrinsicLocationsBuilderARM64::VisitJdkUnsafePutLong(HInvoke* invoke) {
+  CreateUnsafePutLocations(allocator_, invoke);
+}
+void IntrinsicLocationsBuilderARM64::VisitJdkUnsafePutLongUnaligned(HInvoke* invoke) {
   CreateUnsafePutLocations(allocator_, invoke);
 }
 void IntrinsicLocationsBuilderARM64::VisitJdkUnsafePutLongVolatile(HInvoke* invoke) {
@@ -1306,6 +1360,13 @@ void IntrinsicCodeGeneratorARM64::VisitJdkUnsafePutReferenceRelease(HInvoke* inv
                codegen_);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafePutLong(HInvoke* invoke) {
+  GenUnsafePut(invoke,
+               DataType::Type::kInt64,
+               /*is_volatile=*/ false,
+               /*is_ordered=*/ false,
+               codegen_);
+}
+void IntrinsicCodeGeneratorARM64::VisitJdkUnsafePutLongUnaligned(HInvoke* invoke) {
   GenUnsafePut(invoke,
                DataType::Type::kInt64,
                /*is_volatile=*/ false,
@@ -1860,7 +1921,7 @@ void IntrinsicLocationsBuilderARM64::VisitJdkUnsafeCompareAndSetReference(HInvok
     // We need two non-scratch temporary registers for read barrier.
     LocationSummary* locations = invoke->GetLocations();
     if (kUseBakerReadBarrier) {
-      locations->AddRegisterTemps(2);
+      locations->AddCoreRegisterTemps(2);
     } else {
       // To preserve the old value across the non-Baker read barrier
       // slow path, use a fixed callee-save register.
@@ -2289,11 +2350,7 @@ void IntrinsicLocationsBuilderARM64::VisitStringCompareTo(HInvoke* invoke) {
       kIntrinsified);
   locations->SetInAt(0, Location::RequiresCoreRegister());
   locations->SetInAt(1, Location::RequiresCoreRegister());
-  locations->AddRegisterTemps(3);
-  // Need temporary registers for String compression's feature.
-  if (mirror::kUseStringCompression) {
-    locations->AddTemp(Location::RequiresCoreRegister());
-  }
+  locations->AddCoreRegisterTemps(4);
   locations->SetOut(Location::RequiresCoreRegister(), Location::kOutputOverlap);
 }
 
@@ -2310,10 +2367,7 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
   Register temp0 = WRegisterFrom(locations->GetTemp(0));
   Register temp1 = WRegisterFrom(locations->GetTemp(1));
   Register temp2 = WRegisterFrom(locations->GetTemp(2));
-  Register temp3;
-  if (mirror::kUseStringCompression) {
-    temp3 = WRegisterFrom(locations->GetTemp(3));
-  }
+  Register temp3 = WRegisterFrom(locations->GetTemp(3));
 
   vixl::aarch64::Label loop;
   vixl::aarch64::Label find_char_diff;
@@ -2340,18 +2394,12 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
   __ Subs(out, str, arg);
   __ B(&end, eq);
 
-  if (mirror::kUseStringCompression) {
-    // Load `count` fields of this and argument strings.
-    __ Ldr(temp3, HeapOperand(str, count_offset));
-    __ Ldr(temp2, HeapOperand(arg, count_offset));
-    // Clean out compression flag from lengths.
-    __ Lsr(temp0, temp3, 1u);
-    __ Lsr(temp1, temp2, 1u);
-  } else {
-    // Load lengths of this and argument strings.
-    __ Ldr(temp0, HeapOperand(str, count_offset));
-    __ Ldr(temp1, HeapOperand(arg, count_offset));
-  }
+  // Load `count` fields of this and argument strings.
+  __ Ldr(temp3, HeapOperand(str, count_offset));
+  __ Ldr(temp2, HeapOperand(arg, count_offset));
+  // Clean out compression flag from lengths.
+  __ Lsr(temp0, temp3, 1u);
+  __ Lsr(temp1, temp2, 1u);
   // out = length diff.
   __ Subs(out, temp0, temp1);
   // temp0 = min(len(str), len(arg)).
@@ -2359,21 +2407,17 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
   // Shorter string is empty?
   __ Cbz(temp0, &end);
 
-  if (mirror::kUseStringCompression) {
-    // Check if both strings using same compression style to use this comparison loop.
-    __ Eor(temp2, temp2, Operand(temp3));
-    // Interleave with compression flag extraction which is needed for both paths
-    // and also set flags which is needed only for the different compressions path.
-    __ Ands(temp3.W(), temp3.W(), Operand(1));
-    __ Tbnz(temp2, 0, &different_compression);  // Does not use flags.
-  }
+  // Check if both strings are using the same compression style to use this comparison loop.
+  __ Eor(temp2, temp2, Operand(temp3));
+  // Interleave with compression flag extraction which is needed for both paths
+  // and also set flags which is needed only for the different compressions path.
+  __ Ands(temp3.W(), temp3.W(), Operand(1));
+  __ Tbnz(temp2, 0, &different_compression);  // Does not use flags.
   // Store offset of string value in preparation for comparison loop.
   __ Mov(temp1, value_offset);
-  if (mirror::kUseStringCompression) {
-    // For string compression, calculate the number of bytes to compare (not chars).
-    // This could in theory exceed INT32_MAX, so treat temp0 as unsigned.
-    __ Lsl(temp0, temp0, temp3);
-  }
+  // Calculate the number of bytes to compare (not chars).
+  // This could in theory exceed INT32_MAX, so treat temp0 as unsigned.
+  __ Lsl(temp0, temp0, temp3);
 
   UseScratchRegisterScope scratch_scope(masm);
   Register temp4 = scratch_scope.AcquireX();
@@ -2395,8 +2439,7 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
   __ Cmp(temp4, temp2);
   __ B(ne, &find_char_diff);
   __ Add(temp1, temp1, char_size * 4);
-  // With string compression, we have compared 8 bytes, otherwise 4 chars.
-  __ Subs(temp0, temp0, (mirror::kUseStringCompression) ? 8 : 4);
+  __ Subs(temp0, temp0, 8);  // We have compared 8 bytes.
   __ B(&loop, hi);
   __ B(&end);
 
@@ -2410,82 +2453,70 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
   __ Rbit(temp1, temp1);
   __ Clz(temp1, temp1);
 
-  // If the number of chars remaining <= the index where the difference occurs (0-3), then
+  // If the number of bytes remaining <= the byte where the difference occurs (0-7), then
   // the difference occurs outside the remaining string data, so just return length diff (out).
-  // Unlike ARM, we're doing the comparison in one go here, without the subtraction at the
-  // find_char_diff_2nd_cmp path, so it doesn't matter whether the comparison is signed or
-  // unsigned when string compression is disabled.
-  // When it's enabled, the comparison must be unsigned.
-  __ Cmp(temp0, Operand(temp1.W(), LSR, (mirror::kUseStringCompression) ? 3 : 4));
+  __ Cmp(temp0, Operand(temp1.W(), LSR, 3));
   __ B(ls, &end);
 
   // Extract the characters and calculate the difference.
-  if (mirror:: kUseStringCompression) {
-    __ Bic(temp1, temp1, 0x7);
-    __ Bic(temp1, temp1, Operand(temp3.X(), LSL, 3u));
-  } else {
-    __ Bic(temp1, temp1, 0xf);
-  }
+  __ Bic(temp1, temp1, 0x7);
+  __ Bic(temp1, temp1, Operand(temp3.X(), LSL, 3u));
   __ Lsr(temp2, temp2, temp1);
   __ Lsr(temp4, temp4, temp1);
-  if (mirror::kUseStringCompression) {
-    // Prioritize the case of compressed strings and calculate such result first.
-    __ Uxtb(temp1, temp4);
-    __ Sub(out, temp1.W(), Operand(temp2.W(), UXTB));
-    __ Tbz(temp3, 0u, &end);  // If actually compressed, we're done.
-  }
+  // Prioritize the case of compressed strings and calculate such result first.
+  __ Uxtb(temp1, temp4);
+  __ Sub(out, temp1.W(), Operand(temp2.W(), UXTB));
+  __ Tbz(temp3, 0u, &end);  // If actually compressed, we're done.
   __ Uxth(temp4, temp4);
   __ Sub(out, temp4.W(), Operand(temp2.W(), UXTH));
+  __ B(&end);
 
-  if (mirror::kUseStringCompression) {
-    __ B(&end);
-    __ Bind(&different_compression);
+  __ Bind(&different_compression);
 
-    // Comparison for different compression style.
-    const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
-    DCHECK_EQ(c_char_size, 1u);
-    temp1 = temp1.W();
-    temp2 = temp2.W();
-    temp4 = temp4.W();
+  // Comparison for different compression style.
+  const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
+  DCHECK_EQ(c_char_size, 1u);
+  temp1 = temp1.W();
+  temp2 = temp2.W();
+  temp4 = temp4.W();
 
-    // `temp1` will hold the compressed data pointer, `temp2` the uncompressed data pointer.
-    // Note that flags have been set by the `str` compression flag extraction to `temp3`
-    // before branching to the `different_compression` label.
-    __ Csel(temp1, str, arg, eq);   // Pointer to the compressed string.
-    __ Csel(temp2, str, arg, ne);   // Pointer to the uncompressed string.
+  // `temp1` will hold the compressed data pointer, `temp2` the uncompressed data pointer.
+  // Note that flags have been set by the `str` compression flag extraction to `temp3`
+  // before branching to the `different_compression` label.
+  __ Csel(temp1, str, arg, eq);   // Pointer to the compressed string.
+  __ Csel(temp2, str, arg, ne);   // Pointer to the uncompressed string.
 
-    // We want to free up the temp3, currently holding `str` compression flag, for comparison.
-    // So, we move it to the bottom bit of the iteration count `temp0` which we then need to treat
-    // as unsigned. Start by freeing the bit with a LSL and continue further down by a SUB which
-    // will allow `subs temp0, #2; bhi different_compression_loop` to serve as the loop condition.
-    __ Lsl(temp0, temp0, 1u);
+  // We want to free up the temp3, currently holding `str` compression flag, for comparison.
+  // So, we move it to the bottom bit of the iteration count `temp0` which we then need to treat
+  // as unsigned. Start by freeing the bit with a LSL and continue further down by a SUB which
+  // will allow `subs temp0, #2; bhi different_compression_loop` to serve as the loop condition.
+  __ Lsl(temp0, temp0, 1u);
 
-    // Adjust temp1 and temp2 from string pointers to data pointers.
-    __ Add(temp1, temp1, Operand(value_offset));
-    __ Add(temp2, temp2, Operand(value_offset));
+  // Adjust temp1 and temp2 from string pointers to data pointers.
+  __ Add(temp1, temp1, Operand(value_offset));
+  __ Add(temp2, temp2, Operand(value_offset));
 
-    // Complete the move of the compression flag.
-    __ Sub(temp0, temp0, Operand(temp3));
+  // Complete the move of the compression flag.
+  __ Sub(temp0, temp0, Operand(temp3));
 
-    vixl::aarch64::Label different_compression_loop;
-    vixl::aarch64::Label different_compression_diff;
+  vixl::aarch64::Label different_compression_loop;
+  vixl::aarch64::Label different_compression_diff;
 
-    __ Bind(&different_compression_loop);
-    __ Ldrb(temp4, MemOperand(temp1.X(), c_char_size, PostIndex));
-    __ Ldrh(temp3, MemOperand(temp2.X(), char_size, PostIndex));
-    __ Subs(temp4, temp4, Operand(temp3));
-    __ B(&different_compression_diff, ne);
-    __ Subs(temp0, temp0, 2);
-    __ B(&different_compression_loop, hi);
-    __ B(&end);
+  __ Bind(&different_compression_loop);
+  __ Ldrb(temp4, MemOperand(temp1.X(), c_char_size, PostIndex));
+  __ Ldrh(temp3, MemOperand(temp2.X(), char_size, PostIndex));
+  __ Subs(temp4, temp4, Operand(temp3));
+  __ B(&different_compression_diff, ne);
+  __ Subs(temp0, temp0, 2);
+  __ B(&different_compression_loop, hi);
+  __ B(&end);
 
-    // Calculate the difference.
-    __ Bind(&different_compression_diff);
-    __ Tst(temp0, Operand(1));
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-    __ Cneg(out, temp4, ne);
-  }
+  // Calculate the difference.
+  __ Bind(&different_compression_diff);
+  __ Tst(temp0, Operand(1));
+  static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                "Expecting 0=compressed, 1=uncompressed");
+  __ Cneg(out, temp4, ne);
 
   __ Bind(&end);
 
@@ -2523,7 +2554,6 @@ void IntrinsicLocationsBuilderARM64::VisitStringEquals(HInvoke* invoke) {
     const_string = GetConstString(invoke->InputAt(1), &const_string_length);
   }
   bool is_compressed =
-      mirror::kUseStringCompression &&
       const_string != nullptr &&
       mirror::String::DexFileStringAllASCII(const_string, const_string_length);
   if (const_string == nullptr || const_string_length > (is_compressed ? 8u : 4u)) {
@@ -2601,7 +2631,6 @@ void IntrinsicCodeGeneratorARM64::VisitStringEquals(HInvoke* invoke) {
     }
   }
   bool is_compressed =
-      mirror::kUseStringCompression &&
       const_string != nullptr &&
       mirror::String::DexFileStringAllASCII(const_string, const_string_length);
 
@@ -2656,13 +2685,22 @@ void IntrinsicCodeGeneratorARM64::VisitStringEquals(HInvoke* invoke) {
       __ B(&return_false, ne);
     }
   } else {
-    // Return true if both strings are empty. Even with string compression `count == 0` means empty.
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-    __ Cbz(temp, &return_true);
+    if (const_string != nullptr) {
+      // Do not check for zero length. Zero-length constant string is handled above.
+      // Use the known compression flag for calculating the number of bytes to compare (not chars).
+      if (is_compressed) {
+        __ Lsr(temp, temp, 1u);           // Extract length in bytes.
+      } else {
+        __ Bic(temp, temp, 1u);           // Clear compression flag to get length in bytes.
+      }
+    } else {
+      // Return true if both strings are empty.
+      // Even with string compression `count == 0` means empty.
+      static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                    "Expecting 0=compressed, 1=uncompressed");
+      __ Cbz(temp, &return_true);
 
-    if (mirror::kUseStringCompression) {
-      // For string compression, calculate the number of bytes to compare (not chars).
+      // Calculate the number of bytes to compare (not chars).
       // This could in theory exceed INT32_MAX, so treat temp as unsigned.
       __ And(temp1, temp, Operand(1));    // Extract compression flag.
       __ Lsr(temp, temp, 1u);             // Extract length.
@@ -2681,8 +2719,7 @@ void IntrinsicCodeGeneratorARM64::VisitStringEquals(HInvoke* invoke) {
     __ Add(temp1, temp1, Operand(sizeof(uint64_t)));
     __ Cmp(out, temp2);
     __ B(&return_false, ne);
-    // With string compression, we have compared 8 bytes, otherwise 4 chars.
-    __ Sub(temp, temp, Operand(mirror::kUseStringCompression ? 8 : 4), SetFlags);
+    __ Sub(temp, temp, Operand(8), SetFlags);  // We have compared 8 bytes.
     __ B(&loop, hi);
   }
 
@@ -2793,11 +2830,10 @@ void IntrinsicCodeGeneratorARM64::VisitStringNewStringFromBytes(HInvoke* invoke)
   LocationSummary* locations = invoke->GetLocations();
 
   Register byte_array = WRegisterFrom(locations->InAt(0));
-  __ Cmp(byte_array, 0);
   SlowPathCodeARM64* slow_path =
       new (codegen_->GetScopedAllocator()) IntrinsicSlowPathARM64(invoke);
   codegen_->AddSlowPath(slow_path);
-  __ B(eq, slow_path->GetEntryLabel());
+  __ Cbz(byte_array, slow_path->GetEntryLabel());
 
   codegen_->InvokeRuntime(kQuickAllocStringFromBytes, invoke, slow_path);
   CheckEntrypointTypes<kQuickAllocStringFromBytes, void*, void*, int32_t, int32_t, int32_t>();
@@ -2838,11 +2874,10 @@ void IntrinsicCodeGeneratorARM64::VisitStringNewStringFromString(HInvoke* invoke
   LocationSummary* locations = invoke->GetLocations();
 
   Register string_to_copy = WRegisterFrom(locations->InAt(0));
-  __ Cmp(string_to_copy, 0);
   SlowPathCodeARM64* slow_path =
       new (codegen_->GetScopedAllocator()) IntrinsicSlowPathARM64(invoke);
   codegen_->AddSlowPath(slow_path);
-  __ B(eq, slow_path->GetEntryLabel());
+  __ Cbz(string_to_copy, slow_path->GetEntryLabel());
 
   codegen_->InvokeRuntime(kQuickAllocStringFromString, invoke, slow_path);
   CheckEntrypointTypes<kQuickAllocStringFromString, void*, void*>();
@@ -3050,7 +3085,7 @@ void IntrinsicLocationsBuilderARM64::VisitStringGetCharsNoCheck(HInvoke* invoke)
   locations->SetInAt(3, Location::RequiresCoreRegister());
   locations->SetInAt(4, Location::RequiresCoreRegister());
 
-  locations->AddRegisterTemps(3);
+  locations->AddCoreRegisterTemps(3);
 }
 
 void IntrinsicCodeGeneratorARM64::VisitStringGetCharsNoCheck(HInvoke* invoke) {
@@ -3097,13 +3132,11 @@ void IntrinsicCodeGeneratorARM64::VisitStringGetCharsNoCheck(HInvoke* invoke) {
   // src address to copy from.
   __ Add(src_ptr, srcObj, Operand(value_offset));
   vixl::aarch64::Label compressed_string_preloop;
-  if (mirror::kUseStringCompression) {
-    // Location of count in string.
-    const uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
-    // String's length.
-    __ Ldr(tmp2, MemOperand(srcObj, count_offset));
-    __ Tbz(tmp2, 0, &compressed_string_preloop);
-  }
+  // Location of count in string.
+  const uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
+  // Check for compressed string.
+  __ Ldr(tmp2, MemOperand(srcObj, count_offset));
+  __ Tbz(tmp2, 0, &compressed_string_preloop);
   __ Add(src_ptr, src_ptr, Operand(srcBegin, LSL, 1));
 
   // Do the copy.
@@ -3137,41 +3170,39 @@ void IntrinsicCodeGeneratorARM64::VisitStringGetCharsNoCheck(HInvoke* invoke) {
   __ B(gt, &remainder);
   __ B(&done);
 
-  if (mirror::kUseStringCompression) {
-    // For compressed strings, acquire a SIMD temporary register.
-    VRegister vtmp1 = temps.AcquireVRegisterOfSize(kQRegSize);
-    const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
-    DCHECK_EQ(c_char_size, 1u);
-    __ Bind(&compressed_string_preloop);
-    __ Add(src_ptr, src_ptr, Operand(srcBegin));
+  // For compressed strings, acquire a SIMD temporary register.
+  VRegister vtmp1 = temps.AcquireVRegisterOfSize(kQRegSize);
+  const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
+  DCHECK_EQ(c_char_size, 1u);
+  __ Bind(&compressed_string_preloop);
+  __ Add(src_ptr, src_ptr, Operand(srcBegin));
 
-    // Save repairing the value of num_chr on the < 8 character path.
-    __ Subs(tmp1, num_chr, 8);
-    __ B(lt, &compressed_string_remainder);
+  // Save repairing the value of num_chr on the < 8 character path.
+  __ Subs(tmp1, num_chr, 8);
+  __ B(lt, &compressed_string_remainder);
 
-    // Keep the result of the earlier subs, we are going to fetch at least 8 characters.
-    __ Mov(num_chr, tmp1);
+  // Keep the result of the earlier subs, we are going to fetch at least 8 characters.
+  __ Mov(num_chr, tmp1);
 
-    // Main loop for compressed src, copying 8 characters (8-bit) to (16-bit) at a time.
-    // Uses SIMD instructions.
-    __ Bind(&compressed_string_vector_loop);
-    __ Ld1(vtmp1.V8B(), MemOperand(src_ptr, c_char_size * 8, PostIndex));
-    __ Subs(num_chr, num_chr, 8);
-    __ Uxtl(vtmp1.V8H(), vtmp1.V8B());
-    __ St1(vtmp1.V8H(), MemOperand(dst_ptr, char_size * 8, PostIndex));
-    __ B(ge, &compressed_string_vector_loop);
+  // Main loop for compressed src, copying 8 characters (8-bit) to (16-bit) at a time.
+  // Uses SIMD instructions.
+  __ Bind(&compressed_string_vector_loop);
+  __ Ld1(vtmp1.V8B(), MemOperand(src_ptr, c_char_size * 8, PostIndex));
+  __ Subs(num_chr, num_chr, 8);
+  __ Uxtl(vtmp1.V8H(), vtmp1.V8B());
+  __ St1(vtmp1.V8H(), MemOperand(dst_ptr, char_size * 8, PostIndex));
+  __ B(ge, &compressed_string_vector_loop);
 
-    __ Adds(num_chr, num_chr, 8);
-    __ B(eq, &done);
+  __ Adds(num_chr, num_chr, 8);
+  __ B(eq, &done);
 
-    // Loop for < 8 character case and remainder handling with a compressed src.
-    // Copies 1 character (8-bit) to (16-bit) at a time.
-    __ Bind(&compressed_string_remainder);
-    __ Ldrb(tmp1, MemOperand(src_ptr, c_char_size, PostIndex));
-    __ Strh(tmp1, MemOperand(dst_ptr, char_size, PostIndex));
-    __ Subs(num_chr, num_chr, Operand(1));
-    __ B(gt, &compressed_string_remainder);
-  }
+  // Loop for < 8 character case and remainder handling with a compressed src.
+  // Copies 1 character (8-bit) to (16-bit) at a time.
+  __ Bind(&compressed_string_remainder);
+  __ Ldrb(tmp1, MemOperand(src_ptr, c_char_size, PostIndex));
+  __ Strh(tmp1, MemOperand(dst_ptr, char_size, PostIndex));
+  __ Subs(num_chr, num_chr, Operand(1));
+  __ B(gt, &compressed_string_remainder);
 
   __ Bind(&done);
 }
@@ -4853,6 +4884,13 @@ class VarHandleSlowPathARM64 : public IntrinsicSlowPathARM64 {
     return mirror::VarHandle::GetAccessModeTemplateByIntrinsic(GetInvoke()->GetIntrinsic());
   }
 
+  bool IsPlainAccess() const {
+    mirror::VarHandle::AccessMode access_mode =
+        mirror::VarHandle::GetAccessModeByIntrinsic(GetInvoke()->GetIntrinsic());
+    return access_mode == mirror::VarHandle::AccessMode::kGet ||
+           access_mode == mirror::VarHandle::AccessMode::kSet;
+  }
+
   void EmitByteArrayViewCode(CodeGenerator* codegen_in);
 
   vixl::aarch64::Label byte_array_view_check_label_;
@@ -5164,9 +5202,11 @@ static void GenerateVarHandleTarget(HInvoke* invoke,
   if (expected_coordinates_count <= 1u) {
     if (VarHandleOptimizations(invoke).GetUseKnownImageVarHandle()) {
       ScopedObjectAccess soa(Thread::Current());
-      ArtField* target_field = GetImageVarHandleField(invoke);
+      ObjPtr<mirror::FieldVarHandle> var_handle = GetImageVarHandle(invoke);
+      ArtField* target_field = var_handle->GetArtField();
       if (expected_coordinates_count == 0u) {
-        ObjPtr<mirror::Class> declaring_class = target_field->GetDeclaringClass();
+        ObjPtr<mirror::Class> declaring_class =
+            ObjPtr<mirror::StaticFieldVarHandle>::DownCast(var_handle)->GetDeclaringClass();
         if (Runtime::Current()->GetHeap()->ObjectIsInBootImageSpace(declaring_class)) {
           uint32_t boot_image_offset = CodeGenerator::GetBootImageOffset(declaring_class);
           codegen->LoadBootImageRelRoEntry(target.object, boot_image_offset);
@@ -5559,7 +5599,7 @@ static void CreateVarHandleCompareAndSetOrExchangeLocations(HInvoke* invoke,
       size_t temps_needed = /* pointer, old value, store result */ 3u - available_scratch_registers;
       // We can reuse the declaring class (if present) and offset temporary.
       if (temps_needed > old_temp_count) {
-        locations->AddRegisterTemps(temps_needed - old_temp_count);
+        locations->AddCoreRegisterTemps(temps_needed - old_temp_count);
       }
     } else if ((value_type != DataType::Type::kReference && DataType::Size(value_type) != 1u) &&
                !IsZeroBitPattern(invoke->InputAt(number_of_arguments - 2u)) &&
@@ -6241,13 +6281,16 @@ void VarHandleSlowPathARM64::EmitByteArrayViewCode(CodeGenerator* codegen_in) {
     // Construct the target.
     __ Add(target.offset, index, data_offset.Int32Value());
 
-    // Alignment check. For unaligned access, go to the runtime.
-    DCHECK(IsPowerOfTwo(size));
-    if (size == 2u) {
-      __ Tbnz(target.offset, 0, GetEntryLabel());
-    } else {
-      __ Tst(target.offset, size - 1u);
-      __ B(GetEntryLabel(), ne);
+    // 64 bit ARM allows unaligned non-atomic accesses.
+    if (!IsPlainAccess()) {
+      // Alignment check. For unaligned access, go to the runtime.
+      DCHECK(IsPowerOfTwo(size));
+      if (size == 2u) {
+        __ Tbnz(target.offset, 0, GetEntryLabel());
+      } else {
+        __ Tst(target.offset, size - 1u);
+        __ B(GetEntryLabel(), ne);
+      }
     }
 
     // Byte order check. For native byte order return to the main path.
@@ -6307,7 +6350,7 @@ void IntrinsicLocationsBuilderARM64::VisitMethodHandleInvokeExact(HInvoke* invok
   }
 
   locations->AddTemp(calling_convention.GetMethodLocation());
-  locations->AddRegisterTemps(4);
+  locations->AddCoreRegisterTemps(4);
 
   if (!receiver_mh_loc.IsCoreRegister()) {
     locations->AddTemp(Location::RequiresCoreRegister());
@@ -6393,6 +6436,8 @@ void IntrinsicCodeGeneratorARM64::VisitMethodHandleInvokeExact(HInvoke* invoke) 
 
     // MethodIndex is uint16_t.
     __ Ldrh(temp, MemOperand(method, ArtMethod::MethodIndexOffset().Int32Value()));
+    __ Cmp(temp, Operand(ArtMethod::kVTableIndexNonOverridable));
+    __ B(eq, &execute_target_method);
 
     // Re-using receiver class register to store vtable.
     constexpr uint32_t vtable_offset =

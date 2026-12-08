@@ -27,21 +27,15 @@
 #include "macros.h"
 #include "utils.h"
 
-#if __has_include(<linux/membarrier.h>)
+#if __has_include(<sys/membarrier.h>)
+
+#include <sys/membarrier.h>
+
+#elif __has_include(<linux/membarrier.h>)
 
 #include <linux/membarrier.h>
 
-#define CHECK_MEMBARRIER_CMD(art_value, membarrier_value) \
-  static_assert(static_cast<int>(art_value) == (membarrier_value), "Bad value for " # art_value)
-CHECK_MEMBARRIER_CMD(art::MembarrierCommand::kQuery, MEMBARRIER_CMD_QUERY);
-CHECK_MEMBARRIER_CMD(art::MembarrierCommand::kGlobal, MEMBARRIER_CMD_SHARED);
-CHECK_MEMBARRIER_CMD(art::MembarrierCommand::kPrivateExpedited, MEMBARRIER_CMD_PRIVATE_EXPEDITED);
-CHECK_MEMBARRIER_CMD(art::MembarrierCommand::kRegisterPrivateExpedited,
-                     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
-CHECK_MEMBARRIER_CMD(art::MembarrierCommand::kPrivateExpedited, MEMBARRIER_CMD_PRIVATE_EXPEDITED);
-#undef CHECK_MEMBARRIER_CMD
-
-#endif  // __has_include(<linux/membarrier.h>)
+#endif  // __has_include(<sys/membarrier.h>)
 
 namespace art {
 
@@ -56,18 +50,26 @@ static bool IsMemBarrierSupported() {
   return IsKernelVersionAtLeast(4, 14);
 }
 
-int membarrier(MembarrierCommand command) {
+int membarrier(int command) {
   static const bool membarrier_supported = IsMemBarrierSupported();
   if (UNLIKELY(!membarrier_supported)) {
     errno = ENOSYS;
     return -1;
   }
-  return syscall(__NR_membarrier, static_cast<int>(command), 0);
+#if defined(__BIONIC__) && __has_include(<sys/membarrier.h>)
+  // Bionic added <sys/membarrier.h> in API level 38. Because the ART APEX supports older Android
+  // releases check availability before calling the C library wrapper.
+  if (__builtin_available(android 38, *)) {
+    return ::membarrier(command, 0, 0);
+  }
+#endif  // defined(__BIONIC__) && __has_include(<sys/membarrier.h>)
+  // Fallback to using the syscall.
+  return syscall(__NR_membarrier, command, 0);
 }
 
 #else  // __linux__
 
-int membarrier([[maybe_unused]] MembarrierCommand command) {
+int membarrier([[maybe_unused]] int command) {
   errno = ENOSYS;
   return -1;
 }

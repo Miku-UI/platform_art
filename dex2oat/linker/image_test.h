@@ -25,6 +25,7 @@
 #include "android-base/stringprintf.h"
 #include "android-base/strings.h"
 #include "art_method-inl.h"
+#include "base/compiler_filter.h"
 #include "base/file_utils.h"
 #include "base/hash_set.h"
 #include "base/stl_util.h"
@@ -37,6 +38,7 @@
 #include "debug/method_debug_info.h"
 #include "dex/quick_compiler_callbacks.h"
 #include "dex/signature-inl.h"
+#include "dex2oat_sigbus_handler.h"
 #include "driver/compiler_driver.h"
 #include "driver/compiler_options.h"
 #include "driver/image_class_map-inl.h"
@@ -83,6 +85,8 @@ class ImageTest : public CommonCompilerDriverTest {
   void SetUp() override {
     ReserveImageSpace();
     CommonCompilerDriverTest::SetUp();
+    // Create and destroy `Dex2oatSigbusHandler` to initialize its `gPid` for `DCHECK()`s.
+    std::make_unique<Dex2oatSigbusHandler>(1);
   }
 
   CompilerFilter::Filter GetCompilerFilter() const override {
@@ -187,9 +191,14 @@ inline std::vector<size_t> CompilationHelper::GetImageObjectSectionSizes() {
   for (ScratchFile& image_file : image_files) {
     std::unique_ptr<File> file(OS::OpenFileForReading(image_file.GetFilename().c_str()));
     CHECK(file.get() != nullptr);
+    GlobalImageHeader global_header;
+    ProcessMetadata process_metadata;
+    std::string error_msg;
+    CHECK(gc::space::ImageSpace::ReadGlobalImageHeaderAndProcessMetadata(
+        file.get(), &global_header, &process_metadata, &error_msg))
+        << error_msg;
     ImageHeader image_header;
-    CHECK_EQ(file->ReadFully(&image_header, sizeof(image_header)), true);
-    CHECK(image_header.IsValid());
+    CHECK(file->PreadFully(&image_header, sizeof(image_header), process_metadata.GetImageOffset()));
     ret.push_back(image_header.GetObjectsSection().Size());
   }
   return ret;
@@ -199,13 +208,13 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
                                  /*out*/ CompilationHelper& out_helper) {
   CompilerDriver* driver = compiler_driver_.get();
   Runtime::Current()->AppendToBootClassPath(
-      out_helper.extra_dex, out_helper.extra_dex, out_helper.extra_dex_files);
+      out_helper.extra_dex, DexLocation(out_helper.extra_dex), out_helper.extra_dex_files);
   ClassLinker* class_linker = Runtime::Current()->GetClassLinker();
   std::vector<const DexFile*> class_path = class_linker->GetBootClassPath();
 
   // Enable write for dex2dex.
   for (const DexFile* dex_file : class_path) {
-    out_helper.dex_file_locations.push_back(dex_file->GetLocation());
+    out_helper.dex_file_locations.push_back(std::string(dex_file->GetLocation().Base()));
     if (dex_file->IsReadOnly()) {
       dex_file->EnableWrite();
     }
@@ -252,13 +261,16 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
     dex_file_to_oat_index_map.insert(std::make_pair(dex_file, image_idx));
     ++image_idx;
   }
+  std::vector<ImageContainerMetadata> image_container_metadata(oat_filenames.size());
   std::unique_ptr<ImageWriter> writer(new ImageWriter(*compiler_options_,
                                                       kRequestedImageBase,
                                                       storage_mode,
                                                       oat_filenames,
                                                       dex_file_to_oat_index_map,
-                                                      /*class_loader=*/ nullptr,
-                                                      /*dirty_image_objects=*/ nullptr));
+                                                      /*class_loader=*/nullptr,
+                                                      /*dirty_image_objects=*/nullptr,
+                                                      &image_container_metadata,
+                                                      ProcessMetadata::kWildcardProcessName));
   {
     {
       jobject class_loader = nullptr;
@@ -273,6 +285,8 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
                                           Runtime::Current()->GetApexVersions());
       key_value_store.Put(OatHeader::kConcurrentCopying, compiler_options_->EmitReadBarrier());
       key_value_store.Put(OatHeader::kEnableProfileCodeKey, compiler_options_->EnableProfileCode());
+      key_value_store.Put(OatHeader::kCompilerFilter,
+                          CompilerFilter::NameOfFilter(CompilerFilter::kSpeed));
 
       std::vector<std::unique_ptr<ElfWriter>> elf_writers;
       std::vector<std::unique_ptr<OatWriter>> oat_writers;
@@ -287,19 +301,21 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
       std::vector<OutputStream*> rodata;
       std::vector<MemMap> opened_dex_files_maps;
       std::vector<std::unique_ptr<const DexFile>> opened_dex_files;
+      std::vector<ScopedDex2oatSigbusHandlerRegion> opened_dex_files_maps_regions;
       // Now that we have finalized key_value_store_, start writing the oat file.
       for (size_t i = 0, size = oat_writers.size(); i != size; ++i) {
         const DexFile* dex_file = class_path[i];
         rodata.push_back(elf_writers[i]->StartRoData());
-        oat_writers[i]->AddRawDexFileSource(dex_file->GetContainer(),
+        oat_writers[i]->AddRawDexFileSource(dex_file->GetStorage(),
                                             dex_file->Begin(),
                                             dex_file->GetLocation().c_str(),
                                             dex_file->GetLocationChecksum());
 
         std::vector<MemMap> cur_opened_dex_files_maps;
         std::vector<std::unique_ptr<const DexFile>> cur_opened_dex_files;
+        File* vdex_file = out_helper.vdex_files[i].GetFile();
         bool dex_files_ok = oat_writers[i]->WriteAndOpenDexFiles(
-            out_helper.vdex_files[i].GetFile(),
+            vdex_file,
             /* verify */ false,           // Dex files may be dex-to-dex-ed, don't verify.
             /* update_input_vdex */ false,
             /* copy_dex_files */ CopyOption::kOnlyIfCompressed,
@@ -309,6 +325,11 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
 
         if (!cur_opened_dex_files_maps.empty()) {
           for (MemMap& cur_map : cur_opened_dex_files_maps) {
+            opened_dex_files_maps_regions.emplace_back(cur_map.Begin(),
+                                                       cur_map.Size(),
+                                                       vdex_file->Fd(),
+                                                       /*offset=*/ 0,
+                                                       vdex_file->GetPath());
             opened_dex_files_maps.push_back(std::move(cur_map));
           }
           for (std::unique_ptr<const DexFile>& cur_dex_file : cur_opened_dex_files) {
@@ -382,10 +403,31 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
       }
     }
 
-    bool success_image = writer->Write(File::kInvalidFd,
-                                       image_filenames,
-                                       image_filenames.size());
+    for (size_t oat_index = 0; oat_index < image_filenames.size(); ++oat_index) {
+      std::unique_ptr<File>& image_file = image_container_metadata[oat_index].image_file;
+      if (image_file == nullptr) {
+        image_file.reset(OS::CreateEmptyFile(image_filenames[oat_index].c_str()));
+        ASSERT_TRUE(image_file != nullptr);
+      }
+    }
+    bool success_image = writer->Write(image_filenames.size());
     ASSERT_TRUE(success_image);
+    for (auto& metadata : image_container_metadata) {
+      File* file = metadata.image_file.get();
+      ASSERT_TRUE(file != nullptr);
+      GlobalImageHeader& global_header = metadata.global_header;
+      std::vector<ProcessTocEntry>& process_metadata_entries = metadata.process_metadata;
+      const std::vector<gc::accounting::ContinuousSpaceBitmap>& gc_bitmaps = metadata.gc_bitmaps;
+
+      std::string error_msg;
+      ASSERT_TRUE(global_header.WriteGlobalContainerMetadata(
+          file,
+          ArrayRef<ProcessTocEntry>(process_metadata_entries),
+          ArrayRef<const gc::accounting::ContinuousSpaceBitmap>(gc_bitmaps),
+          &error_msg))
+          << error_msg;
+      ASSERT_EQ(file->FlushClose(), 0);
+    }
   }
 }
 

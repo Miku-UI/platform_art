@@ -16,6 +16,7 @@
 
 package com.android.server.art;
 
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.content.Context;
@@ -48,7 +49,7 @@ import com.android.server.pm.pkg.PackageState;
 import java.util.List;
 import java.util.Objects;
 
-/** @hide */
+@Hide
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public class PrimaryDexopter extends Dexopter<DetailedPrimaryDexInfo> {
     private final int mSharedGid;
@@ -185,6 +186,11 @@ public class PrimaryDexopter extends Dexopter<DetailedPrimaryDexInfo> {
     @Nullable
     protected DexMetadataPath buildDmPath(@NonNull DetailedPrimaryDexInfo dexInfo) {
         return AidlUtils.buildDexMetadataPath(dexInfo.dexPath());
+    }
+
+    @Override
+    protected boolean isCompOsAllowed() {
+        return true;
     }
 
     @Override

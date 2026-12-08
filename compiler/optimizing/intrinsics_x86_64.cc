@@ -261,7 +261,7 @@ void IntrinsicLocationsBuilderX86_64::VisitIntegerReverseBytes(HInvoke* invoke) 
 }
 
 void IntrinsicCodeGeneratorX86_64::VisitIntegerReverseBytes(HInvoke* invoke) {
-  codegen_->GetInstructionCodegen()->Bswap(invoke->GetLocations()->Out(), DataType::Type::kInt32);
+  codegen_->Bswap(invoke->GetLocations()->Out(), DataType::Type::kInt32);
 }
 
 void IntrinsicLocationsBuilderX86_64::VisitLongReverseBytes(HInvoke* invoke) {
@@ -269,7 +269,7 @@ void IntrinsicLocationsBuilderX86_64::VisitLongReverseBytes(HInvoke* invoke) {
 }
 
 void IntrinsicCodeGeneratorX86_64::VisitLongReverseBytes(HInvoke* invoke) {
-  codegen_->GetInstructionCodegen()->Bswap(invoke->GetLocations()->Out(), DataType::Type::kInt64);
+  codegen_->Bswap(invoke->GetLocations()->Out(), DataType::Type::kInt64);
 }
 
 void IntrinsicLocationsBuilderX86_64::VisitShortReverseBytes(HInvoke* invoke) {
@@ -277,7 +277,7 @@ void IntrinsicLocationsBuilderX86_64::VisitShortReverseBytes(HInvoke* invoke) {
 }
 
 void IntrinsicCodeGeneratorX86_64::VisitShortReverseBytes(HInvoke* invoke) {
-  codegen_->GetInstructionCodegen()->Bswap(invoke->GetLocations()->Out(), DataType::Type::kInt16);
+  codegen_->Bswap(invoke->GetLocations()->Out(), DataType::Type::kInt16);
 }
 
 static void GenIsInfinite(LocationSummary* locations,
@@ -1291,18 +1291,17 @@ void IntrinsicCodeGeneratorX86_64::VisitStringEquals(HInvoke* invoke) {
                 "Expecting 0=compressed, 1=uncompressed");
   __ jrcxz(&return_true);
 
-  if (mirror::kUseStringCompression) {
-    NearLabel string_uncompressed;
-    // Extract length and differentiate between both compressed or both uncompressed.
-    // Different compression style is cut above.
-    __ shrl(rcx, Immediate(1));
-    __ j(kCarrySet, &string_uncompressed);
-    // Divide string length by 2, rounding up, and continue as if uncompressed.
-    // Merge clearing the compression flag with +1 for rounding.
-    __ addl(rcx, Immediate(1));
-    __ shrl(rcx, Immediate(1));
-    __ Bind(&string_uncompressed);
-  }
+  NearLabel string_uncompressed;
+  // Extract length and differentiate between both compressed or both uncompressed.
+  // Different compression style is cut above.
+  __ shrl(rcx, Immediate(1));
+  __ j(kCarrySet, &string_uncompressed);
+  // Divide string length by 2, rounding up, and continue as if uncompressed.
+  // Merge clearing the compression flag with +1 for rounding.
+  __ addl(rcx, Immediate(1));
+  __ shrl(rcx, Immediate(1));
+  __ Bind(&string_uncompressed);
+
   // Load starting addresses of string values into RSI/RDI as required for repe_cmpsq instruction.
   __ leal(rsi, Address(str, value_offset));
   __ leal(rdi, Address(arg, value_offset));
@@ -1416,12 +1415,10 @@ static void GenerateStringIndexOf(HInvoke* invoke,
   __ testl(string_length, string_length);
   __ j(kEqual, &not_found_label);
 
-  if (mirror::kUseStringCompression) {
-    // Use TMP to keep string_length_flagged.
-    __ movl(CpuRegister(TMP), string_length);
-    // Mask out first bit used as compression flag.
-    __ shrl(string_length, Immediate(1));
-  }
+  // Use TMP to keep the `count` field's value for checking the compression flag.
+  __ movl(CpuRegister(TMP), string_length);
+  // Mask out first bit used as compression flag.
+  __ shrl(string_length, Immediate(1));
 
   if (start_at_zero) {
     // Number of chars to scan is the same as the string length.
@@ -1440,44 +1437,38 @@ static void GenerateStringIndexOf(HInvoke* invoke,
     __ cmpl(start_index, Immediate(0));
     __ cmov(kGreater, counter, start_index, /* is64bit= */ false);  // 32-bit copy is enough.
 
-    if (mirror::kUseStringCompression) {
-      NearLabel modify_counter, offset_uncompressed_label;
-      __ testl(CpuRegister(TMP), Immediate(1));
-      __ j(kNotZero, &offset_uncompressed_label);
-      __ leaq(string_obj, Address(string_obj, counter, ScaleFactor::TIMES_1, value_offset));
-      __ jmp(&modify_counter);
-      // Move to the start of the string: string_obj + value_offset + 2 * start_index.
-      __ Bind(&offset_uncompressed_label);
-      __ leaq(string_obj, Address(string_obj, counter, ScaleFactor::TIMES_2, value_offset));
-      __ Bind(&modify_counter);
-    } else {
-      __ leaq(string_obj, Address(string_obj, counter, ScaleFactor::TIMES_2, value_offset));
-    }
+    NearLabel modify_counter, offset_uncompressed_label;
+    __ testl(CpuRegister(TMP), Immediate(1));
+    __ j(kNotZero, &offset_uncompressed_label);
+    __ leaq(string_obj, Address(string_obj, counter, ScaleFactor::TIMES_1, value_offset));
+    __ jmp(&modify_counter);
+    // Move to the start of the string: string_obj + value_offset + 2 * start_index.
+    __ Bind(&offset_uncompressed_label);
+    __ leaq(string_obj, Address(string_obj, counter, ScaleFactor::TIMES_2, value_offset));
+    __ Bind(&modify_counter);
+
     // Now update ecx, the work counter: it's gonna be string.length - start_index.
     __ negq(counter);  // Needs to be 64-bit negation, as the address computation is 64-bit.
     __ leaq(counter, Address(string_length, counter, ScaleFactor::TIMES_1, 0));
   }
 
-  if (mirror::kUseStringCompression) {
-    NearLabel uncompressed_string_comparison;
-    NearLabel comparison_done;
-    __ testl(CpuRegister(TMP), Immediate(1));
-    __ j(kNotZero, &uncompressed_string_comparison);
-    // Check if RAX (search_value) is ASCII.
-    __ cmpl(search_value, Immediate(127));
-    __ j(kGreater, &not_found_label);
-    // Comparing byte-per-byte.
-    __ repne_scasb();
-    __ jmp(&comparison_done);
-    // Everything is set up for repne scasw:
-    //   * Comparison address in RDI.
-    //   * Counter in ECX.
-    __ Bind(&uncompressed_string_comparison);
-    __ repne_scasw();
-    __ Bind(&comparison_done);
-  } else {
-    __ repne_scasw();
-  }
+  NearLabel uncompressed_string_comparison;
+  NearLabel comparison_done;
+  __ testl(CpuRegister(TMP), Immediate(1));
+  __ j(kNotZero, &uncompressed_string_comparison);
+  // Check if RAX (search_value) is ASCII.
+  __ cmpl(search_value, Immediate(127));
+  __ j(kGreater, &not_found_label);
+  // Comparing byte-per-byte.
+  __ repne_scasb();
+  __ jmp(&comparison_done);
+  // Everything is set up for repne scasw:
+  //   * Comparison address in RDI.
+  //   * Counter in ECX.
+  __ Bind(&uncompressed_string_comparison);
+  __ repne_scasw();
+  __ Bind(&comparison_done);
+
   // Did we find a match?
   __ j(kNotEqual, &not_found_label);
 
@@ -1632,39 +1623,37 @@ void IntrinsicCodeGeneratorX86_64::VisitStringGetCharsNoCheck(HInvoke* invoke) {
     DCHECK(srcBegin.IsCoreRegister());
     __ subl(CpuRegister(RCX), srcBegin.AsCoreRegister<CpuRegister>());
   }
-  if (mirror::kUseStringCompression) {
-    NearLabel copy_uncompressed, copy_loop;
-    const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
-    DCHECK_EQ(c_char_size, 1u);
-    // Location of count in string.
-    const uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
 
-    __ testl(Address(obj, count_offset), Immediate(1));
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-    __ j(kNotZero, &copy_uncompressed);
-    // Compute the address of the source string by adding the number of chars from
-    // the source beginning to the value offset of a string.
-    __ leaq(CpuRegister(RSI),
-            CodeGeneratorX86_64::ArrayAddress(obj, srcBegin, TIMES_1, value_offset));
-    // Start the loop to copy String's value to Array of Char.
-    __ leaq(CpuRegister(RDI), Address(dst, dstBegin, ScaleFactor::TIMES_2, data_offset));
+  NearLabel copy_uncompressed, copy_loop;
+  const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
+  DCHECK_EQ(c_char_size, 1u);
+  // Location of count in string.
+  const uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
 
-    __ Bind(&copy_loop);
-    __ jrcxz(&done);
-    // Use TMP as temporary (convert byte from RSI to word).
-    // TODO: Selecting RAX as the temporary and using LODSB/STOSW.
-    __ movzxb(CpuRegister(TMP), Address(CpuRegister(RSI), 0));
-    __ movw(Address(CpuRegister(RDI), 0), CpuRegister(TMP));
-    __ leaq(CpuRegister(RDI), Address(CpuRegister(RDI), char_size));
-    __ leaq(CpuRegister(RSI), Address(CpuRegister(RSI), c_char_size));
-    // TODO: Add support for LOOP to X86_64Assembler.
-    __ subl(CpuRegister(RCX), Immediate(1));
-    __ jmp(&copy_loop);
+  __ testl(Address(obj, count_offset), Immediate(1));
+  static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                "Expecting 0=compressed, 1=uncompressed");
+  __ j(kNotZero, &copy_uncompressed);
+  // Compute the address of the source string by adding the number of chars from
+  // the source beginning to the value offset of a string.
+  __ leaq(CpuRegister(RSI),
+          CodeGeneratorX86_64::ArrayAddress(obj, srcBegin, TIMES_1, value_offset));
+  // Start the loop to copy String's value to Array of Char.
+  __ leaq(CpuRegister(RDI), Address(dst, dstBegin, ScaleFactor::TIMES_2, data_offset));
 
-    __ Bind(&copy_uncompressed);
-  }
+  __ Bind(&copy_loop);
+  __ jrcxz(&done);
+  // Use TMP as temporary (convert byte from RSI to word).
+  // TODO: Selecting RAX as the temporary and using LODSB/STOSW.
+  __ movzxb(CpuRegister(TMP), Address(CpuRegister(RSI), 0));
+  __ movw(Address(CpuRegister(RDI), 0), CpuRegister(TMP));
+  __ leaq(CpuRegister(RDI), Address(CpuRegister(RDI), char_size));
+  __ leaq(CpuRegister(RSI), Address(CpuRegister(RSI), c_char_size));
+  // TODO: Add support for LOOP to X86_64Assembler.
+  __ subl(CpuRegister(RCX), Immediate(1));
+  __ jmp(&copy_loop);
 
+  __ Bind(&copy_uncompressed);
   __ leaq(CpuRegister(RSI),
           CodeGeneratorX86_64::ArrayAddress(obj, srcBegin, TIMES_2, value_offset));
   // Compute the address of the destination buffer.
@@ -1959,6 +1948,9 @@ void IntrinsicLocationsBuilderX86_64::VisitUnsafeGetByte(HInvoke* invoke) {
 void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGet(HInvoke* invoke) {
   CreateIntIntIntToIntLocations(allocator_, invoke, codegen_);
 }
+void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetUnaligned(HInvoke* invoke) {
+  CreateIntIntIntToIntLocations(allocator_, invoke, codegen_);
+}
 void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetAbsolute(HInvoke* invoke) {
   CreateIntIntToIntLocations(allocator_, invoke);
 }
@@ -1969,6 +1961,9 @@ void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetAcquire(HInvoke* invoke) 
   CreateIntIntIntToIntLocations(allocator_, invoke, codegen_);
 }
 void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetLong(HInvoke* invoke) {
+  CreateIntIntIntToIntLocations(allocator_, invoke, codegen_);
+}
+void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetLongUnaligned(HInvoke* invoke) {
   CreateIntIntIntToIntLocations(allocator_, invoke, codegen_);
 }
 void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetLongVolatile(HInvoke* invoke) {
@@ -2018,6 +2013,9 @@ void IntrinsicCodeGeneratorX86_64::VisitUnsafeGetByte(HInvoke* invoke) {
 void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGet(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ false, codegen_);
 }
+void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGetUnaligned(HInvoke* invoke) {
+  GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ false, codegen_);
+}
 void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGetAbsolute(HInvoke* invoke) {
   GenUnsafeGetAbsolute(invoke, DataType::Type::kInt32, codegen_);
 }
@@ -2028,6 +2026,9 @@ void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGetAcquire(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ true, codegen_);
 }
 void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGetLong(HInvoke* invoke) {
+  GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
+}
+void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGetLongUnaligned(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
 }
 void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafeGetLongVolatile(HInvoke* invoke) {
@@ -2129,6 +2130,9 @@ void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafePutReferenceRelease(HInvoke*
   CreateIntIntIntIntToVoidPlusTempsLocations(allocator_, DataType::Type::kReference, invoke);
 }
 void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafePutLong(HInvoke* invoke) {
+  CreateIntIntIntIntToVoidPlusTempsLocations(allocator_, DataType::Type::kInt64, invoke);
+}
+void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafePutLongUnaligned(HInvoke* invoke) {
   CreateIntIntIntIntToVoidPlusTempsLocations(allocator_, DataType::Type::kInt64, invoke);
 }
 void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafePutLongVolatile(HInvoke* invoke) {
@@ -2266,6 +2270,9 @@ void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafePutReferenceRelease(HInvoke* in
 void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafePutLong(HInvoke* invoke) {
   GenUnsafePut(invoke->GetLocations(), DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
 }
+void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafePutLongUnaligned(HInvoke* invoke) {
+  GenUnsafePut(invoke->GetLocations(), DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
+}
 void IntrinsicCodeGeneratorX86_64::VisitJdkUnsafePutLongVolatile(HInvoke* invoke) {
   GenUnsafePut(invoke->GetLocations(), DataType::Type::kInt64, /*is_volatile=*/ true, codegen_);
 }
@@ -2351,11 +2358,10 @@ static void GenCompareAndSetOrExchangeInt(CodeGeneratorX86_64* codegen,
                                           bool is_cmpxchg,
                                           bool byte_swap) {
   X86_64Assembler* assembler = down_cast<X86_64Assembler*>(codegen->GetAssembler());
-  InstructionCodeGeneratorX86_64* instr_codegen = codegen->GetInstructionCodegen();
 
   if (byte_swap) {
-    instr_codegen->Bswap(Location::CoreRegister(RAX), type);
-    instr_codegen->Bswap(value, type);
+    codegen->Bswap(Location::CoreRegister(RAX), type);
+    codegen->Bswap(value, type);
   }
 
   switch (type) {
@@ -2382,13 +2388,13 @@ static void GenCompareAndSetOrExchangeInt(CodeGeneratorX86_64* codegen,
 
   if (byte_swap) {
     // Restore byte order for value.
-    instr_codegen->Bswap(value, type);
+    codegen->Bswap(value, type);
   }
 
   CpuRegister rax(RAX);
   if (is_cmpxchg) {
     if (byte_swap) {
-      instr_codegen->Bswap(Location::CoreRegister(RAX), type);
+      codegen->Bswap(Location::CoreRegister(RAX), type);
     }
     // Sign-extend or zero-extend the result as necessary.
     switch (type) {
@@ -2422,7 +2428,6 @@ static void GenCompareAndSetOrExchangeFP(CodeGeneratorX86_64* codegen,
                                          bool is_cmpxchg,
                                          bool byte_swap) {
   X86_64Assembler* assembler = down_cast<X86_64Assembler*>(codegen->GetAssembler());
-  InstructionCodeGeneratorX86_64* instr_codegen = codegen->GetInstructionCodegen();
 
   Location rax_loc = Location::CoreRegister(RAX);
   Location temp_loc = Location::CoreRegister(temp.AsRegister());
@@ -2437,8 +2442,8 @@ static void GenCompareAndSetOrExchangeFP(CodeGeneratorX86_64* codegen,
   codegen->Move(temp_loc, value);
 
   if (byte_swap) {
-    instr_codegen->Bswap(rax_loc, type);
-    instr_codegen->Bswap(temp_loc, type);
+    codegen->Bswap(rax_loc, type);
+    codegen->Bswap(temp_loc, type);
   }
 
   if (is64bit) {
@@ -2451,7 +2456,7 @@ static void GenCompareAndSetOrExchangeFP(CodeGeneratorX86_64* codegen,
 
   if (is_cmpxchg) {
     if (byte_swap) {
-      instr_codegen->Bswap(rax_loc, type);
+      codegen->Bswap(rax_loc, type);
     }
     MoveIntToFP(out.AsFpuRegister<XmmRegister>(), CpuRegister(RAX), is64bit, assembler);
   } else {
@@ -2716,7 +2721,7 @@ void IntrinsicLocationsBuilderX86_64::VisitJdkUnsafeGetAndSetReference(HInvoke* 
   }
 
   CreateUnsafeGetAndUpdateLocations(allocator_, invoke, codegen_);
-  invoke->GetLocations()->AddRegisterTemps(3);
+  invoke->GetLocations()->AddCoreRegisterTemps(3);
 }
 
 enum class GetAndUpdateOp {
@@ -2891,7 +2896,7 @@ void IntrinsicLocationsBuilderX86_64::VisitLongReverse(HInvoke* invoke) {
   LocationSummary* locations = LocationSummary::CreateNoCall(allocator_, invoke, kIntrinsified);
   locations->SetInAt(0, Location::RequiresCoreRegister());
   locations->SetOut(Location::SameAsFirstInput());
-  locations->AddRegisterTemps(2);
+  locations->AddCoreRegisterTemps(2);
 }
 
 static void SwapBits64(CpuRegister reg, CpuRegister temp, CpuRegister temp_mask,
@@ -3631,6 +3636,13 @@ class VarHandleSlowPathX86_64 : public IntrinsicSlowPathX86_64 {
     return mirror::VarHandle::GetAccessModeTemplateByIntrinsic(GetInvoke()->GetIntrinsic());
   }
 
+  bool IsPlainAccess() const {
+    mirror::VarHandle::AccessMode access_mode =
+        mirror::VarHandle::GetAccessModeByIntrinsic(GetInvoke()->GetIntrinsic());
+    return access_mode == mirror::VarHandle::AccessMode::kGet ||
+           access_mode == mirror::VarHandle::AccessMode::kSet;
+  }
+
   void EmitByteArrayViewCode(CodeGeneratorX86_64* codegen);
 
   Label byte_array_view_check_label_;
@@ -3980,14 +3992,20 @@ static void GenerateVarHandleTarget(HInvoke* invoke,
   if (expected_coordinates_count <= 1u) {
     if (VarHandleOptimizations(invoke).GetUseKnownImageVarHandle()) {
       ScopedObjectAccess soa(Thread::Current());
-      ArtField* target_field = GetImageVarHandleField(invoke);
+      ObjPtr<mirror::FieldVarHandle> var_handle = GetImageVarHandle(invoke);
+      ArtField* target_field = var_handle->GetArtField();
       if (expected_coordinates_count == 0u) {
-        ObjPtr<mirror::Class> declaring_class = target_field->GetDeclaringClass();
-        __ movl(CpuRegister(target.object),
-                Address::Absolute(CodeGeneratorX86_64::kPlaceholder32BitOffset, /*no_rip=*/ false));
+        ObjPtr<mirror::Class> declaring_class =
+            ObjPtr<mirror::StaticFieldVarHandle>::DownCast(var_handle)->GetDeclaringClass();
         if (Runtime::Current()->GetHeap()->ObjectIsInBootImageSpace(declaring_class)) {
+          __ movl(
+              CpuRegister(target.object),
+              Address::Absolute(CodeGeneratorX86_64::kPlaceholder32BitOffset, /*no_rip=*/ false));
           codegen->RecordBootImageRelRoPatch(CodeGenerator::GetBootImageOffset(declaring_class));
         } else {
+          __ leal(
+              CpuRegister(target.object),
+              Address::Absolute(CodeGeneratorX86_64::kPlaceholder32BitOffset, /*no_rip=*/ false));
           codegen->RecordBootImageTypePatch(declaring_class->GetDexFile(),
                                             declaring_class->GetDexTypeIndex());
         }
@@ -4007,12 +4025,11 @@ static void GenerateVarHandleTarget(HInvoke* invoke,
       __ movq(field, Address(varhandle, art_field_offset));
       __ movl(CpuRegister(target.offset), Address(field, offset_offset));
       if (expected_coordinates_count == 0u) {
-        InstructionCodeGeneratorX86_64* instr_codegen = codegen->GetInstructionCodegen();
-        instr_codegen->GenerateGcRootFieldLoad(invoke,
-                                               Location::CoreRegister(target.object),
-                                               Address(field, ArtField::DeclaringClassOffset()),
-                                               /*fixup_label=*/nullptr,
-                                               codegen->GetCompilerReadBarrierOption());
+        codegen->GenerateGcRootFieldLoad(invoke,
+                                         Location::CoreRegister(target.object),
+                                         Address(field, ArtField::DeclaringClassOffset()),
+                                         /*fixup_label=*/nullptr,
+                                         codegen->GetCompilerReadBarrierOption());
       }
     }
   } else {
@@ -4131,7 +4148,7 @@ static void GenerateVarHandleGet(HInvoke* invoke,
     codegen->LoadFromMemoryNoReference(type, out, src);
     if (byte_swap) {
       CpuRegister temp = locations->GetTemp(0).AsCoreRegister<CpuRegister>();
-      codegen->GetInstructionCodegen()->Bswap(out, type, &temp);
+      codegen->Bswap(out, type, &temp);
     }
   }
 
@@ -4254,6 +4271,8 @@ void IntrinsicCodeGeneratorX86_64::VisitMethodHandleInvokeExact(HInvoke* invoke)
 
     // MethodIndex is uint16_t.
     __ movzxw(temp, Address(method, ArtMethod::MethodIndexOffset()));
+    __ cmpl(temp, Immediate(ArtMethod::kVTableIndexNonOverridable));
+    __ j(kEqual, &execute_target_method);
 
     constexpr uint32_t class_offset = mirror::Object::ClassOffset().Int32Value();
     // Re-using method register for receiver class.
@@ -4407,7 +4426,7 @@ static void GenerateVarHandleSet(HInvoke* invoke,
   Address dst(CpuRegister(target.object), CpuRegister(target.offset), TIMES_1, 0);
 
   // Store the value to the field.
-  codegen->GetInstructionCodegen()->HandleFieldSet(
+  codegen->HandleFieldSet(
       invoke,
       value_index,
       last_temp_index,
@@ -4495,7 +4514,7 @@ static void CreateVarHandleCompareAndSetOrExchangeLocations(HInvoke* invoke,
     locations->SetInAt(new_value_index, Location::RequiresCoreRegister());
     if (expected_type == DataType::Type::kReference) {
       // Need two temporaries for MarkGCCard.
-      locations->AddRegisterTemps(2);
+      locations->AddCoreRegisterTemps(2);
       if (codegen->EmitReadBarrier()) {
         // Need three temporaries for GenerateReferenceLoadWithBakerReadBarrier.
         DCHECK(kUseBakerReadBarrier);
@@ -4645,7 +4664,7 @@ static void CreateVarHandleGetAndSetLocations(HInvoke* invoke, const CodeGenerat
     locations->SetInAt(new_value_index, Location::CoreRegister(RAX));
     if (value_type == DataType::Type::kReference) {
       // Need two temporaries for MarkGCCard.
-      locations->AddRegisterTemps(2);
+      locations->AddCoreRegisterTemps(2);
       if (codegen->EmitReadBarrier()) {
         // Need a third temporary for GenerateReferenceLoadWithBakerReadBarrier.
         DCHECK(kUseBakerReadBarrier);
@@ -4687,7 +4706,7 @@ static void GenerateVarHandleGetAndSet(HInvoke* invoke,
     bool is64bit = (type == DataType::Type::kFloat64);
     DataType::Type bswap_type = is64bit ? DataType::Type::kUint64 : DataType::Type::kUint32;
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(temp, bswap_type);
+      codegen->Bswap(temp, bswap_type);
     }
     if (is64bit) {
       __ xchgq(temp.AsCoreRegister<CpuRegister>(), field_addr);
@@ -4695,7 +4714,7 @@ static void GenerateVarHandleGetAndSet(HInvoke* invoke,
       __ xchgl(temp.AsCoreRegister<CpuRegister>(), field_addr);
     }
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(temp, bswap_type);
+      codegen->Bswap(temp, bswap_type);
     }
     if (!is_void) {
       MoveIntToFP(
@@ -4749,7 +4768,7 @@ static void GenerateVarHandleGetAndSet(HInvoke* invoke,
     // `getAndSet` for integral types: atomically exchange the new value with the field. Output
     // register is the same as the one holding new value. Do sign extend / zero extend as needed.
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(value, type);
+      codegen->Bswap(value, type);
     }
     CpuRegister valreg = value.AsCoreRegister<CpuRegister>();
     DCHECK_IMPLIES(!is_void, valreg == out.AsCoreRegister<CpuRegister>());
@@ -4792,7 +4811,7 @@ static void GenerateVarHandleGetAndSet(HInvoke* invoke,
         UNREACHABLE();
     }
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(value, type);
+      codegen->Bswap(value, type);
     }
   }
 }
@@ -4864,7 +4883,7 @@ static void GenerateVarHandleGetAndOp(HInvoke* invoke,
   codegen->Move(temp_loc, rax_loc);
   if (byte_swap) {
     // Byte swap the temporary, since we need to perform operation in native endianness.
-    codegen->GetInstructionCodegen()->Bswap(temp_loc, type);
+    codegen->Bswap(temp_loc, type);
   }
 
   DCHECK_IMPLIES(value.IsConstant(), !is64Bit);
@@ -4918,7 +4937,7 @@ static void GenerateVarHandleGetAndOp(HInvoke* invoke,
 
   if (byte_swap) {
     // RAX still contains the original value, but we need to byte swap the temporary back.
-    codegen->GetInstructionCodegen()->Bswap(temp_loc, type);
+    codegen->Bswap(temp_loc, type);
   }
 
   switch (type) {
@@ -4949,7 +4968,7 @@ static void GenerateVarHandleGetAndOp(HInvoke* invoke,
   // The result is in RAX after CMPXCHG. Byte swap if necessary, but do not sign/zero extend,
   // as it has already been done by `LoadFromMemoryNoReference` above (and not altered by CMPXCHG).
   if (byte_swap) {
-    codegen->GetInstructionCodegen()->Bswap(rax_loc, type);
+    codegen->Bswap(rax_loc, type);
   }
 }
 
@@ -4990,7 +5009,7 @@ static void CreateVarHandleGetAndAddLocations(HInvoke* invoke, const CodeGenerat
       // case we need two temporary registers: one to hold value instead of RAX (which may get
       // clobbered by repeated CMPXCHG) and one for performing the operation. At compile time we
       // cannot distinguish this case from arrays or native-endian byte array views.
-      locations->AddRegisterTemps(2);
+      locations->AddCoreRegisterTemps(2);
     }
     // Only set the `out` register if it's needed. In the void case we can still use RAX in the
     // same manner as it is marked as a temp register.
@@ -5055,7 +5074,7 @@ static void GenerateVarHandleGetAndAdd(HInvoke* invoke,
     MoveFPToInt(CpuRegister(RAX), fptemp, is64bit, assembler);
     // If necessary, byte swap RAX and update the value in FP register to also be byte-swapped.
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(rax_loc, bswap_type);
+      codegen->Bswap(rax_loc, bswap_type);
       MoveIntToFP(fptemp, CpuRegister(RAX), is64bit, assembler);
     }
     // Perform the FP addition and move it to a temporary register to prepare for CMPXCHG.
@@ -5067,8 +5086,8 @@ static void GenerateVarHandleGetAndAdd(HInvoke* invoke,
     MoveFPToInt(temp, fptemp, is64bit, assembler);
     // If necessary, byte swap RAX before CMPXCHG and the temporary before copying to FP register.
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(temp_loc, bswap_type);
-      codegen->GetInstructionCodegen()->Bswap(rax_loc, bswap_type);
+      codegen->Bswap(temp_loc, bswap_type);
+      codegen->Bswap(rax_loc, bswap_type);
     }
     if (is64bit) {
       __ LockCmpxchgq(field_addr, temp);
@@ -5080,7 +5099,7 @@ static void GenerateVarHandleGetAndAdd(HInvoke* invoke,
 
     // The old value is in RAX, byte swap if necessary.
     if (byte_swap) {
-      codegen->GetInstructionCodegen()->Bswap(rax_loc, bswap_type);
+      codegen->Bswap(rax_loc, bswap_type);
     }
     if (!is_void) {
       MoveIntToFP(out.AsFpuRegister<XmmRegister>(), CpuRegister(RAX), is64bit, assembler);
@@ -5453,10 +5472,13 @@ void VarHandleSlowPathX86_64::EmitByteArrayViewCode(CodeGeneratorX86_64* codegen
   // Construct the target.
   __ leal(CpuRegister(target.offset), Address(index, TIMES_1, data_offset.Int32Value()));
 
-  // Alignment check. For unaligned access, go to the runtime.
-  DCHECK(IsPowerOfTwo(size));
-  __ testl(CpuRegister(target.offset), Immediate(size - 1u));
-  __ j(kNotZero, GetEntryLabel());
+  // x86-64 allows non-atomic unaligned access.
+  if (!IsPlainAccess()) {
+    // Alignment check. For unaligned access, go to the runtime.
+    DCHECK(IsPowerOfTwo(size));
+    __ testl(CpuRegister(target.offset), Immediate(size - 1u));
+    __ j(kNotZero, GetEntryLabel());
+  }
 
   // Byte order check. For native byte order return to the main path.
   if (access_mode_template == mirror::VarHandle::AccessModeTemplate::kSet &&

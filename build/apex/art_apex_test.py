@@ -287,6 +287,10 @@ class Checker:
     """Check bin/filename32, and/or bin/filename64, with symlink bin/filename."""
     raise NotImplementedError
 
+  def check_multilib_executable(self, filename):
+    """Check bin/filename32, and/or bin/filename64."""
+    raise NotImplementedError
+
   def check_symlinked_first_executable(self, filename):
     """Check bin/filename32, and/or bin/filename64, with symlink bin/filename."""
     raise NotImplementedError
@@ -316,6 +320,9 @@ class Arch32Checker(Checker):
     self.check_executable('%s32' % filename)
     self.check_executable_symlink(filename)
 
+  def check_multilib_executable(self, filename):
+    self.check_executable('%s32' % filename)
+
   def check_symlinked_first_executable(self, filename):
     self.check_executable('%s32' % filename)
     self.check_executable_symlink(filename)
@@ -342,6 +349,9 @@ class Arch64Checker(Checker):
   def check_symlinked_multilib_executable(self, filename):
     self.check_executable('%s64' % filename)
     self.check_executable_symlink(filename)
+
+  def check_multilib_executable(self, filename):
+    self.check_executable('%s64' % filename)
 
   def check_symlinked_first_executable(self, filename):
     self.check_executable('%s64' % filename)
@@ -372,6 +382,10 @@ class MultilibChecker(Checker):
     self.check_executable('%s64' % filename)
     self.check_executable_symlink(filename)
 
+  def check_multilib_executable(self, filename):
+    self.check_executable('%s32' % filename)
+    self.check_executable('%s64' % filename)
+
   def check_symlinked_first_executable(self, filename):
     self.check_executable('%s64' % filename)
     self.check_executable_symlink(filename)
@@ -400,8 +414,9 @@ class MultilibChecker(Checker):
 
 
 class ReleaseChecker:
-  def __init__(self, checker):
+  def __init__(self, checker, emma_instrument_framework):
     self._checker = checker
+    self._emma_instrument_framework = emma_instrument_framework
 
   def __str__(self):
     return 'Release Checker'
@@ -485,7 +500,7 @@ class ReleaseChecker:
     self._checker.check_java_library('core-libart')
     self._checker.check_java_library('core-oj')
     self._checker.check_java_library('okhttp')
-    if isEnvTrue('EMMA_INSTRUMENT_FRAMEWORK'):
+    if self._emma_instrument_framework:
       # In coverage builds jacoco is added to the list of ART apex jars.
       self._checker.check_java_library('jacocoagent')
 
@@ -616,7 +631,9 @@ class TestingChecker:
     self._checker.ignore_path('lib*/com.android.art/lib*')
 
     # Check ART test tools.
-    self._checker.check_executable('signal_dumper')
+    self._checker.check_symlinked_multilib_executable('signal_dumper')
+    self._checker.check_multilib_executable('profman')
+    self._checker.check_multilib_executable('profmand')
 
     # Check ART jar files which are needed for gtests.
     self._checker.check_art_test_data('art-gtest-jars-AbstractMethod.jar')
@@ -627,6 +644,7 @@ class TestingChecker:
     self._checker.check_art_test_data('art-gtest-jars-Transaction.jar')
     self._checker.check_art_test_data('art-gtest-jars-VerifierDepsMulti.dex')
     self._checker.check_art_test_data('art-gtest-jars-Nested.jar')
+    self._checker.check_art_test_data('art-gtest-jars-IMTConflict.jar')
     self._checker.check_art_test_data('art-gtest-jars-MyClass.jar')
     self._checker.check_art_test_data('art-gtest-jars-ManyMethods.jar')
     self._checker.check_art_test_data('art-gtest-jars-GetMethodSignature.jar')
@@ -639,6 +657,7 @@ class TestingChecker:
     self._checker.check_art_test_data('art-gtest-jars-HiddenApiSignatures.jar')
     self._checker.check_art_test_data('art-gtest-jars-ForClassLoaderB.jar')
     self._checker.check_art_test_data('art-gtest-jars-InlinedString.jar')
+    self._checker.check_art_test_data('art-gtest-jars-InlinedString2.jar')
     self._checker.check_art_test_data('art-gtest-jars-LinkageTest.dex')
     self._checker.check_art_test_data('art-gtest-jars-MethodTypes.jar')
     self._checker.check_art_test_data('art-gtest-jars-ErroneousInit.jar')
@@ -682,6 +701,9 @@ class TestingChecker:
     self._checker.check_art_test_data('optimized_compiler_fuzzer_corpus.zip')
     self._checker.check_art_test_data('baseline_compiler_fuzzer_corpus.zip')
     self._checker.check_art_test_data('fast_compiler_fuzzer_corpus.zip')
+
+    # Validations
+    self._checker.check_art_test_data('art-multidex-build-validation.stamp')
 
 
 class NoSuperfluousFilesChecker:
@@ -860,7 +882,7 @@ def art_apex_test_main(test_args):
     assert test_args.bitness == BITNESS_MULTILIB
     base_checker = MultilibChecker(apex_provider)
 
-  checkers.append(ReleaseChecker(base_checker))
+  checkers.append(ReleaseChecker(base_checker, test_args.emma_instrument_framework))
   if test_args.flavor == FLAVOR_DEBUG or test_args.flavor == FLAVOR_TESTING:
     checkers.append(DebugChecker(base_checker))
   if test_args.flavor == FLAVOR_TESTING:
@@ -947,6 +969,7 @@ if __name__ == '__main__':
   parser.add_argument('--deapexer', help='Path to deapexer')
   parser.add_argument('--debugfs', help='Path to debugfs')
   parser.add_argument('--fsckerofs', help='Path to fsck.erofs')
+  parser.add_argument('--emma-instrument-framework', help='Value of EMMA_INSTRUMENT_FRAMEWORK in build', action='store_true')
 
   parser.add_argument('--bitness', help='Bitness to check', choices=BITNESS_ALL,
                       default=BITNESS_AUTO)

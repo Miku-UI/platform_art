@@ -21,6 +21,7 @@ import static com.android.server.art.testing.TestDataHelper.newPackageState;
 import static com.google.common.truth.Truth.assertThat;
 
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -28,10 +29,21 @@ import static org.mockito.Mockito.when;
 
 import android.app.ActivityManager;
 import android.app.ActivityManager.RunningAppProcessInfo;
+import android.app.role.RoleManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
 import android.os.SystemProperties;
 import android.os.UserHandle;
 import android.platform.test.annotations.RequiresFlagsDisabled;
 import android.platform.test.annotations.RequiresFlagsEnabled;
+import android.provider.MediaStore;
 import android.util.SparseArray;
 
 import androidx.test.filters.SmallTest;
@@ -64,6 +76,9 @@ public class UtilsTest {
 
     @Mock private FilteredSnapshot mSnapshot;
     @Mock private DexUseManagerLocal mDexUseManager;
+    @Mock private RoleManager mRoleManager;
+    @Mock private PackageManager mPackageManager;
+    @Mock private Context mContext;
 
     private static final String PKG_NAME = "com.example.foo";
     private static final String WEBVIEW_PKG_NAME = "com.android.webview";
@@ -77,6 +92,9 @@ public class UtilsTest {
         lenient().when(Constants.getNative64BitAbi()).thenReturn("arm64-v8a");
         lenient().when(Constants.getNative32BitAbi()).thenReturn("armeabi-v7a");
         lenient().when(Constants.getWebviewPackageNames()).thenReturn(Set.of(WEBVIEW_PKG_NAME));
+
+        lenient().when(mContext.getSystemService(RoleManager.class)).thenReturn(mRoleManager);
+        lenient().when(mContext.getPackageManager()).thenReturn(mPackageManager);
     }
 
     @Test
@@ -335,11 +353,100 @@ public class UtilsTest {
                                 UserHandle.of(0).getUid(10001), new String[] {packageName1},
                                 RunningAppProcessInfo.IMPORTANCE_FOREGROUND)));
 
-        assertThat(Utils.getRunningProcessInfoForPackage(am, pkgState1)
+        assertThat(Utils.getRunningProcessInfoForPackage(
+                                am, pkgState1, false /* includeCachedProcesses */)
                            .stream()
                            .map(info -> info.pid)
                            .toList())
                 .containsExactly(1000, 1001, 1002, 1004);
+    }
+
+    @Test
+    public void TestGetRunningProcessInfoForPackageWithCachedProcesses() throws Exception {
+        String packageName1 = "com.example.foo";
+        String packageName2 = "com.example.bar";
+        PackageState pkgState1 = newPackageState(packageName1).setAppId(10000).build();
+
+        var am = mock(ActivityManager.class);
+        when(am.getRunningAppProcesses())
+                .thenReturn(List.of(createProcessInfo(1000 /* pid */, "com.example.foo",
+                                            UserHandle.of(0).getUid(10000),
+                                            new String[] {packageName1, packageName2},
+                                            RunningAppProcessInfo.IMPORTANCE_FOREGROUND),
+                        createProcessInfo(1001 /* pid */, "com.example.foo:service1",
+                                UserHandle.of(0).getUid(10000), new String[] {packageName1},
+                                RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE),
+                        createProcessInfo(1002 /* pid */, "random-name",
+                                UserHandle.of(0).getUid(10000),
+                                new String[] {packageName2, packageName1},
+                                RunningAppProcessInfo.IMPORTANCE_SERVICE),
+                        // Cached process, included because includeCachedProcesses is true.
+                        createProcessInfo(1003 /* pid */, "com.example.foo",
+                                UserHandle.of(0).getUid(10000),
+                                new String[] {packageName2, packageName1},
+                                RunningAppProcessInfo.IMPORTANCE_CACHED),
+                        // User 1.
+                        createProcessInfo(1004 /* pid */, "com.example.foo",
+                                UserHandle.of(1).getUid(10000),
+                                new String[] {packageName1, packageName2},
+                                RunningAppProcessInfo.IMPORTANCE_FOREGROUND),
+                        // Wrong package (the process name doesn't matter).
+                        createProcessInfo(1005 /* pid */, "com.example.foo",
+                                UserHandle.of(0).getUid(10000), new String[] {packageName2},
+                                RunningAppProcessInfo.IMPORTANCE_FOREGROUND),
+                        // Wrong app id.
+                        createProcessInfo(1006 /* pid */, "com.example.foo",
+                                UserHandle.of(0).getUid(10001), new String[] {packageName1},
+                                RunningAppProcessInfo.IMPORTANCE_FOREGROUND)));
+
+        assertThat(Utils.getRunningProcessInfoForPackage(
+                                am, pkgState1, true /* includeCachedProcesses */)
+                           .stream()
+                           .map(info -> info.pid)
+                           .toList())
+                .containsExactly(1000, 1001, 1002, 1003, 1004);
+    }
+
+    @Test
+    public void testIsSystemUiPackage() {
+        when(mContext.getString(android.R.string.config_systemUi))
+                .thenReturn("com.android.systemui");
+
+        assertThat(Utils.getSystemUiPackageName(mContext)).isEqualTo("com.android.systemui");
+        assertThat(Utils.isSystemUiPackage(mContext, "com.android.systemui")).isTrue();
+        assertThat(Utils.isSystemUiPackage(mContext, "com.example.other")).isFalse();
+    }
+
+    @Test
+    public void testIsLauncherPackage() {
+        when(mRoleManager.getRoleHolders(RoleManager.ROLE_HOME))
+                .thenReturn(List.of("com.android.launcher"));
+
+        assertThat(Utils.getLauncherPackageNames(mContext)).containsExactly("com.android.launcher");
+        assertThat(Utils.isLauncherPackage(mContext, "com.android.launcher")).isTrue();
+        assertThat(Utils.isLauncherPackage(mContext, "com.example.other")).isFalse();
+    }
+
+    @Test
+    public void testGetCameraPackageNames() {
+        when(mPackageManager.queryIntentActivities(
+                     argThat(intent
+                             -> intent.getAction().equals(
+                                     MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE)),
+                     eq(PackageManager.MATCH_DEFAULT_ONLY | PackageManager.MATCH_DIRECT_BOOT_AWARE
+                             | PackageManager.MATCH_DIRECT_BOOT_UNAWARE)))
+                .thenReturn(List.of(createResolveInfo("com.android.camera1"),
+                        createResolveInfo("com.android.camera2")));
+
+        assertThat(Utils.getCameraPackageNames(mContext))
+                .containsExactly("com.android.camera1", "com.android.camera2");
+    }
+
+    private ResolveInfo createResolveInfo(String packageName) {
+        ResolveInfo info = new ResolveInfo();
+        info.activityInfo = new ActivityInfo();
+        info.activityInfo.packageName = packageName;
+        return info;
     }
 
     private RunningAppProcessInfo createProcessInfo(
@@ -348,5 +455,57 @@ public class UtilsTest {
         info.uid = uid;
         info.importance = importance;
         return info;
+    }
+
+    @Test
+    public void testGetProcessMetrics() throws Exception {
+        PackageInfo packageInfo = new PackageInfo();
+        packageInfo.applicationInfo = new ApplicationInfo();
+        packageInfo.applicationInfo.processName = "main_proc";
+
+        ActivityInfo activityInfo1 = new ActivityInfo();
+        activityInfo1.processName = "main_proc"; // Duplicate
+
+        ActivityInfo activityInfo2 = new ActivityInfo();
+        activityInfo2.processName = "activity_proc";
+
+        packageInfo.activities = new ActivityInfo[] {activityInfo1, activityInfo2};
+
+        ServiceInfo serviceInfo = new ServiceInfo();
+        serviceInfo.processName = "service_proc";
+
+        ServiceInfo serviceInfoNull = new ServiceInfo();
+        serviceInfoNull.processName = null; // Should be ignored
+
+        packageInfo.services = new ServiceInfo[] {serviceInfo, serviceInfoNull};
+
+        ActivityInfo receiverInfo = new ActivityInfo();
+        receiverInfo.processName = "receiver_proc";
+
+        packageInfo.receivers = new ActivityInfo[] {receiverInfo};
+
+        ProviderInfo providerInfo = new ProviderInfo();
+        providerInfo.processName = "provider_proc";
+
+        packageInfo.providers = new ProviderInfo[] {providerInfo};
+
+        when(mPackageManager.getPackageInfo(
+                     eq(PKG_NAME), any(PackageManager.PackageInfoFlags.class)))
+                .thenReturn(packageInfo);
+
+        Utils.ProcessMetrics metrics = Utils.getProcessMetrics(mContext, PKG_NAME);
+        assertThat(metrics.totalProcessCount()).isEqualTo(5);
+        assertThat(metrics.nonUiProcessCount()).isEqualTo(3);
+    }
+
+    @Test
+    public void testGetProcessMetricsPackageNotFound() throws Exception {
+        when(mPackageManager.getPackageInfo(
+                     eq(PKG_NAME), any(PackageManager.PackageInfoFlags.class)))
+                .thenThrow(new PackageManager.NameNotFoundException());
+
+        Utils.ProcessMetrics metrics = Utils.getProcessMetrics(mContext, PKG_NAME);
+        assertThat(metrics.totalProcessCount()).isEqualTo(0);
+        assertThat(metrics.nonUiProcessCount()).isEqualTo(0);
     }
 }

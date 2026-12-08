@@ -37,7 +37,6 @@
 #include "oat/oat_quick_method_header.h"
 #include "sigchain.h"
 #include "thread-current-inl.h"
-#include "verify_object-inl.h"
 
 #ifdef ART_USE_SIMULATOR
 #include "code_simulator.h"
@@ -62,6 +61,11 @@ extern "C" NO_INLINE __attribute__((visibility("default"))) void art_sigsys_faul
   VLOG(signals) << "Caught unknown SIGSYS in ART fault handler - chaining to next handler.";
 }
 
+extern "C" NO_INLINE __attribute__((visibility("default"))) void art_sigill_fault() {
+  // Set a breakpoint here to be informed when a SIGILL is unhandled by ART.
+  VLOG(signals) << "Caught unknown SIGILL in ART fault handler - chaining to next handler.";
+}
+
 // Signal handler called on SIGSEGV.
 static bool art_sigsegv_handler(int sig, siginfo_t* info, void* context) {
   return fault_manager.HandleSigsegvFault(sig, info, context);
@@ -77,11 +81,18 @@ static bool art_sigsys_handler(int sig, siginfo_t* info, void* context) {
   return fault_manager.HandleSigsysFault(sig, info, context);
 }
 
+// Signal handler called on SIGILL.
+static bool art_sigill_handler(int sig, siginfo_t* info, void* context) {
+  return fault_manager.HandleSigillFault(sig, info, context);
+}
+
 FaultManager::FaultManager()
     : generated_code_ranges_lock_("FaultHandler generated code ranges lock",
                                   LockLevel::kGenericBottomLock),
       mark_compact_(nullptr),
-      initialized_(false) {}
+      initialized_(false),
+      use_sig_chain_(false),
+      oldact_(nullptr) {}
 
 FaultManager::~FaultManager() {
   // ~Runtime() calls Shutdown(), but the FaultManager's lifetime can be shorter than the runtime.
@@ -137,6 +148,7 @@ EXPORT void SigBusAdrAlnWorkaround(int signo, siginfo_t* siginfo, void* ucontext
 
 void FaultManager::Init(bool use_sig_chain) {
   CHECK(!initialized_);
+  use_sig_chain_ = use_sig_chain;
   if (gUseUserfaultfd) {
     mark_compact_ = Runtime::Current()->GetHeap()->MarkCompactCollector();
     CHECK_NE(mark_compact_, nullptr);
@@ -165,8 +177,13 @@ void FaultManager::Init(bool use_sig_chain) {
       AddSpecialSignalHandlerFn(SIGSYS, &sa);
     }
 
+    if (Runtime::Current()->GetFaultingSlowPaths()) {
+      sa.sc_sigaction = art_sigill_handler;
+      AddSpecialSignalHandlerFn(SIGILL, &sa);
+    }
+
     // Notify the kernel that we intend to use a specific `membarrier()` command.
-    int result = art::membarrier(MembarrierCommand::kRegisterPrivateExpedited);
+    int result = art::membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
     if (result != 0) {
       LOG(WARNING) << "FaultHandler: MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED failed: "
                    << errno << " " << strerror(errno);
@@ -184,9 +201,10 @@ void FaultManager::Init(bool use_sig_chain) {
       }
       free_generated_code_ranges_ = generated_code_ranges_storage_;
     }
-
-    initialized_ = true;
-  } else if (gUseUserfaultfd) {
+  } else {
+    DCHECK(oldact_ == nullptr);
+    oldact_.reset(reinterpret_cast<struct sigaction*>(calloc(1, sizeof(struct sigaction))));
+    CHECK(oldact_ != nullptr);
     struct sigaction act;
     std::memset(&act, '\0', sizeof(act));
     act.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -205,20 +223,33 @@ void FaultManager::Init(bool use_sig_chain) {
                    << oss.str();
       }
     };
-    if (sigaction(SIGBUS, &act, nullptr)) {
+    if (sigaction(SIGBUS, &act, oldact_.get())) {
       LOG(FATAL) << "Fault handler for SIGBUS couldn't be setup: " << strerror(errno);
     }
   }
+  initialized_ = true;
 }
 
 void FaultManager::Release() {
   if (initialized_) {
-    RemoveSpecialSignalHandlerFn(SIGSEGV, art_sigsegv_handler);
-    if (gUseUserfaultfd) {
-      RemoveSpecialSignalHandlerFn(SIGBUS, art_sigbus_handler);
-      RemoveSpecialSignalHandlerFn(SIGSYS, art_sigsys_handler);
+    if (use_sig_chain_) {
+      RemoveSpecialSignalHandlerFn(SIGSEGV, art_sigsegv_handler);
+      if (gUseUserfaultfd) {
+        RemoveSpecialSignalHandlerFn(SIGBUS, art_sigbus_handler);
+        RemoveSpecialSignalHandlerFn(SIGSYS, art_sigsys_handler);
+      }
+      if (Runtime::Current()->GetFaultingSlowPaths()) {
+        RemoveSpecialSignalHandlerFn(SIGILL, art_sigill_handler);
+      }
+    } else {
+      DCHECK(oldact_ != nullptr);
+      if (sigaction(SIGBUS, oldact_.get(), nullptr)) {
+        LOG(ERROR) << "Fault handler for SIGBUS couldn't be torn down: " << strerror(errno);
+      }
+      oldact_.reset();
     }
     initialized_ = false;
+    use_sig_chain_ = false;
   }
 }
 
@@ -261,6 +292,9 @@ bool FaultManager::HandleFaultByOtherHandlers(int sig, siginfo_t* info, void* co
   DCHECK(Runtime::Current() != nullptr);
   DCHECK(Runtime::Current()->IsStarted());
   for (const auto& handler : other_handlers_) {
+    if (!handler->CanHandle(sig)) {
+      continue;
+    }
     if (handler->Action(sig, info, context)) {
       return true;
     }
@@ -308,9 +342,15 @@ bool FaultManager::HandleSigbusFault(int sig, siginfo_t* info, [[maybe_unused]] 
   // Simulate a crash in a handler.
   raise(SIGBUS);
 #endif
-  if (mark_compact_->SigbusHandler(info)) {
+  DCHECK_EQ(gUseUserfaultfd, mark_compact_ != nullptr);
+  if (mark_compact_ != nullptr && mark_compact_->SigbusHandler(info)) {
     MaybeSuspendFaster(this, info, context);
     return true;
+  }
+  for (const auto& handler : other_handlers_) {
+    if (handler->CanHandle(sig) && handler->Action(sig, info, context)) {
+      return true;
+    }
   }
   // Set a breakpoint in this function to catch unhandled signals.
   art_sigbus_fault();
@@ -357,20 +397,22 @@ inline void FaultManager::CheckForUnrecognizedImplicitSuspendCheckInBootImage(
   UNREACHABLE();
 }
 
-
-bool FaultManager::HandleSigsegvFault(int sig, siginfo_t* info, void* context) {
+bool FaultManager::HandleFault(int sig, siginfo_t* info, void* context) {
   if (VLOG_IS_ON(signals)) {
-    PrintSignalInfo(VLOG_STREAM(signals) << "Handling SIGSEGV fault:\n", info);
+    PrintSignalInfo(VLOG_STREAM(signals) << "Handling fault:\n", info);
   }
 
 #ifdef TEST_NESTED_SIGNAL
   // Simulate a crash in a handler.
-  raise(SIGSEGV);
+  raise(sig);
 #endif
 
   if (IsInGeneratedCode(info, context)) {
     VLOG(signals) << "in generated code, looking for handler";
     for (const auto& handler : generated_code_handlers_) {
+      if (!handler->CanHandle(sig)) {
+        continue;
+      }
       VLOG(signals) << "invoking Action on handler " << handler;
       if (handler->Action(sig, info, context)) {
         // We have handled a signal so it's time to return from the
@@ -378,7 +420,8 @@ bool FaultManager::HandleSigsegvFault(int sig, siginfo_t* info, void* context) {
         return true;
       }
     }
-  } else if (kRuntimeQuickCodeISA == InstructionSet::kArm64) {
+  } else if (sig == SuspensionHandler::Signal() &&
+             kRuntimeQuickCodeISA == InstructionSet::kArm64) {
     CheckForUnrecognizedImplicitSuspendCheckInBootImage(info, context);
   }
 
@@ -389,8 +432,26 @@ bool FaultManager::HandleSigsegvFault(int sig, siginfo_t* info, void* context) {
     return true;
   }
 
+  return false;
+}
+
+bool FaultManager::HandleSigsegvFault(int sig, siginfo_t* info, void* context) {
+  if (HandleFault(sig, info, context)) {
+    return true;
+  }
+
   // Set a breakpoint in this function to catch unhandled signals.
   art_sigsegv_fault();
+  return false;
+}
+
+bool FaultManager::HandleSigillFault(int sig, siginfo_t* info, void* context) {
+  if (HandleFault(sig, info, context)) {
+    return true;
+  }
+
+  // Set a breakpoint in this function to catch unhandled signals.
+  art_sigill_fault();
   return false;
 }
 
@@ -461,7 +522,7 @@ void FaultManager::AddGeneratedCodeRange(const void* start, size_t size) {
   // However a thread that did not try to load a class with oat code can execute the
   // code if a direct or indirect reference to such class escapes from one of the
   // threads that loaded it. Use `membarrier()` for memory visibility in this case.
-  art::membarrier(MembarrierCommand::kPrivateExpedited);
+  art::membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED);
 }
 
 void FaultManager::RemoveGeneratedCodeRange(const void* start, size_t size) {
@@ -684,6 +745,20 @@ bool JavaStackTraceHandler::Action([[maybe_unused]] int sig, siginfo_t* siginfo,
 #ifdef ART_USE_SIMULATOR
 bool NullPointerHandlerSimulator::Action(int sig, siginfo_t* info, void* context) {
   return Thread::Current()->GetSimExecutor()->HandleNullPointer(sig, info, context);
+}
+
+//
+// Suspension fault handler for the simulator.
+//
+bool SuspensionHandlerSimulator::Action(int sig, siginfo_t* info, void* context) {
+  return Thread::Current()->GetSimExecutor()->HandleSuspendCheck(sig, info, context);
+}
+
+//
+// Stack overflow fault handler for the simulator.
+//
+bool StackOverflowHandlerSimulator::Action(int sig, siginfo_t* info, void* context) {
+  return Thread::Current()->GetSimExecutor()->HandleStackOverflow(sig, info, context);
 }
 #endif  // ART_USE_SIMULATOR
 

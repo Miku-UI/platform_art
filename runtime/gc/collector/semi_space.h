@@ -233,7 +233,13 @@ class SemiSpace : public GarbageCollector {
   bool swap_semi_spaces_;
 
  private:
+  void SetForwardingAddress(mirror::Object* obj, mirror::Object* new_obj)
+      REQUIRES_SHARED(Locks::mutator_lock_);
+
+  const bool use_compact_object_header_;
+
   class BitmapSetSlowPathVisitor;
+  class ImmuneObjectVisitor;
   class MarkObjectVisitor;
   class VerifyNoFromSpaceReferencesVisitor;
   DISALLOW_IMPLICIT_CONSTRUCTORS(SemiSpace);

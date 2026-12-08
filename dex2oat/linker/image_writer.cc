@@ -24,6 +24,7 @@
 #include <charconv>
 #include <memory>
 #include <numeric>
+#include <tuple>
 #include <vector>
 
 #include "android-base/strings.h"
@@ -37,6 +38,7 @@
 #include "base/unix_file/fd_file.h"
 #include "class_linker-inl.h"
 #include "class_root-inl.h"
+#include "com_android_art_rw_flags.h"
 #include "dex/dex_file-inl.h"
 #include "dex/dex_file_types.h"
 #include "driver/compiler_options.h"
@@ -186,7 +188,7 @@ std::optional<DirtyEntry> ParseDirtyEntry(std::string_view entry_str) {
 // Doesn't work with ObjectArray instances, because array elements don't have ArtField.
 class ReferenceFieldVisitor {
  public:
-  using VisitFunc = std::function<void(mirror::Object&, ArtField&)>;
+  using VisitFunc = std::function<void(mirror::Object&, ObjPtr<mirror::Class>, ArtField&)>;
 
   explicit ReferenceFieldVisitor(VisitFunc visit_func) : visit_func_(std::move(visit_func)) {}
 
@@ -200,23 +202,27 @@ class ReferenceFieldVisitor {
       return;
     }
     // Skip self references.
-    if (field_obj == obj.Ptr()) {
+    if (field_obj == obj) {
       return;
     }
 
+    ObjPtr<mirror::Class> declaring_class = nullptr;
     ArtField* field = nullptr;
     // Don't use Object::FindFieldByOffset, because it can't find instance fields in classes.
     // field = obj->FindFieldByOffset(offset);
     if (is_static) {
       CHECK(obj->IsClass());
-      field = ArtField::FindStaticFieldWithOffset(obj->AsClass(), offset.Uint32Value());
+      std::tie(declaring_class, field) =
+          ArtField::FindStaticFieldWithOffset(obj->AsClass(), offset.Uint32Value());
     } else {
-      field = ArtField::
-          FindInstanceFieldWithOffset</*kExactOffset*/ true, kVerifyNone, kWithoutReadBarrier>(
-              obj->GetClass<kVerifyNone, kWithoutReadBarrier>(), offset.Uint32Value());
+      std::tie(declaring_class, field) =
+          ArtField::FindInstanceFieldWithOffset<
+              /*kExactOffset*/ true, kVerifyNone, kWithoutReadBarrier>(
+                  obj->GetClass<kVerifyNone, kWithoutReadBarrier>(), offset.Uint32Value());
     }
     DCHECK(field != nullptr);
-    visit_func_(*field_obj, *field);
+    DCHECK(declaring_class != nullptr);
+    visit_func_(*field_obj, declaring_class, *field);
   }
 
   void operator()([[maybe_unused]] ObjPtr<mirror::Class> klass, ObjPtr<mirror::Reference> ref) const
@@ -309,10 +315,12 @@ HashMap<mirror::Object*, uint32_t> MatchDirtyObjectPaths(
           REQUIRES_SHARED(Locks::mutator_lock_) {
             mirror::Object* next_obj = nullptr;
             ReferenceFieldVisitor::VisitFunc visit_func =
-                [&](mirror::Object& ref_obj, ArtField& ref_field)
+                [&](mirror::Object& ref_obj,
+                    ObjPtr<mirror::Class> declaring_class,
+                    ArtField& ref_field)
                     REQUIRES_SHARED(Locks::mutator_lock_) {
-                      if (ref_field.GetName() == ref_info.name &&
-                          ref_field.GetTypeDescriptor() == ref_info.type) {
+                      if (ref_field.GetName(declaring_class) == ref_info.name &&
+                          ref_field.GetTypeDescriptor(declaring_class) == ref_info.type) {
                         next_obj = &ref_obj;
                       }
                     };
@@ -430,7 +438,7 @@ bool ImageWriter::IsImageDexCache(ObjPtr<mirror::DexCache> dex_cache) const {
     return true;
   }
   // Dex caches already in the boot image do not belong to the image being written.
-  if (IsInBootImage(dex_cache.Ptr())) {
+  if (IsInBootImage(dex_cache)) {
     return false;
   }
   // Dex caches for the boot class path components that are not part of the boot image
@@ -449,7 +457,7 @@ static void ClearDexFileCookies() REQUIRES_SHARED(Locks::mutator_lock_) {
     if (klass == WellKnownClasses::dalvik_system_DexFile) {
       ArtField* field = WellKnownClasses::dalvik_system_DexFile_cookie;
       // Null out the cookie to enable determinism. b/34090128
-      field->SetObject</*kTransactionActive*/false>(obj, nullptr);
+      field->SetObject</*kTransactionActive*/ false>(klass, obj, nullptr);
     }
   };
   Runtime::Current()->GetHeap()->VisitObjects(visitor);
@@ -548,32 +556,28 @@ bool ImageWriter::IsStronglyInternedString(ObjPtr<mirror::String> str) NO_THREAD
 }
 
 bool ImageWriter::IsInternedAppImageStringReference(ObjPtr<mirror::Object> referred_obj) const {
-  return referred_obj != nullptr &&
-         !IsInBootImage(referred_obj.Ptr()) &&
-         referred_obj->IsString() &&
+  return referred_obj != nullptr && !IsInBootImage(referred_obj) && referred_obj->IsString() &&
          IsStronglyInternedString(referred_obj->AsString());
 }
 
-bool ImageWriter::Write(int image_fd,
-                        const std::vector<std::string>& image_filenames,
-                        size_t component_count) {
-  // If image_fd or oat_fd are not File::kInvalidFd then we may have empty strings in
-  // image_filenames or oat_filenames.
-  CHECK(!image_filenames.empty());
-  if (image_fd != File::kInvalidFd) {
-    CHECK_EQ(image_filenames.size(), 1u);
-  }
+bool ImageWriter::Write(size_t component_count) {
   DCHECK(!oat_filenames_.empty());
-  CHECK_EQ(image_filenames.size(), oat_filenames_.size());
+  CHECK_EQ(image_container_metadata_->size(), oat_filenames_.size());
 
   Thread* const self = Thread::Current();
   ScopedDebugDisallowReadBarriers sddrb(self);
   {
     ScopedObjectAccess soa(self);
-    for (size_t i = 0; i < oat_filenames_.size(); ++i) {
-      CreateHeader(i, component_count);
-      CopyAndFixupNativeData(i);
-      CopyAndFixupJniStubMethods(i);
+    for (size_t oat_index = 0; oat_index < oat_filenames_.size(); ++oat_index) {
+      // In multi-process app images, multiple ImageWriters write sub-images into the same
+      // container. Only populate the global image header once when writing the first process
+      // (i.e., when no process metadata entries have been recorded yet for oat_index 0).
+      if (GetProcessMetadata(oat_index).empty()) {
+        CreateGlobalHeader(oat_index, component_count);
+      }
+      CreateHeader(oat_index);
+      CopyAndFixupNativeData(oat_index);
+      CopyAndFixupJniStubMethods(oat_index);
     }
   }
 
@@ -588,81 +592,54 @@ bool ImageWriter::Write(int image_fd,
     CopyMetadata();
   }
 
-  // Primary image header shall be written last for two reasons. First, this ensures
-  // that we shall not end up with a valid primary image and invalid secondary image.
-  // Second, its checksum shall include the checksums of the secondary images (XORed).
-  // This way only the primary image checksum needs to be checked to determine whether
-  // any of the images or oat files are out of date. (Oat file checksums are included
-  // in the image checksum calculation.)
-  ImageHeader* primary_header = reinterpret_cast<ImageHeader*>(image_infos_[0].image_.Begin());
-  ImageFileGuard primary_image_file;
-  for (size_t i = 0; i < image_filenames.size(); ++i) {
-    const std::string& image_filename = image_filenames[i];
-    ImageInfo& image_info = GetImageInfo(i);
-    ImageFileGuard image_file;
-    if (image_fd != File::kInvalidFd) {
-      // Ignore image_filename, it is supplied only for better diagnostic.
-      image_file.reset(new File(image_fd, unix_file::kCheckSafeUsage));
-      // Empty the file in case it already exists.
-      if (image_file != nullptr) {
-        TEMP_FAILURE_RETRY(image_file->SetLength(0));
-        TEMP_FAILURE_RETRY(image_file->Flush());
-      }
-    } else {
-      image_file.reset(OS::CreateEmptyFile(image_filename.c_str()));
-    }
-
-    if (image_file == nullptr) {
-      LOG(ERROR) << "Failed to open image file " << image_filename;
-      return false;
-    }
-
-    // Make file world readable if we have created it, i.e. when not passed as file descriptor.
-    if (image_fd == -1 && !compiler_options_.IsAppImage() && fchmod(image_file->Fd(), 0644) != 0) {
-      PLOG(ERROR) << "Failed to make image file world readable: " << image_filename;
-      return false;
-    }
+  for (auto&& [image_info, oat_index] : ZipCount(image_infos_)) {
+    File* image_file = GetImageFile(oat_index);
+    CHECK_NE(image_file, nullptr);
 
     // Image data size excludes the bitmap and the header.
     ImageHeader* const image_header = reinterpret_cast<ImageHeader*>(image_info.image_.Begin());
     std::string error_msg;
-    if (!image_header->WriteData(image_file,
-                                 image_info.image_.Begin(),
-                                 reinterpret_cast<const uint8_t*>(image_info.image_bitmap_.Begin()),
-                                 image_storage_mode_,
-                                 compiler_options_.MaxImageBlockSize(),
-                                 /* update_checksum= */ true,
-                                 &error_msg)) {
+    ProcessMetadata process_metadata;
+    uint32_t image_checksum = 0;
+    std::vector<ProcessTocEntry>& process_metadata_entries = GetProcessMetadata(oat_index);
+    uint32_t file_offset = process_metadata_entries.empty()
+                               ? sizeof(GlobalImageHeader)
+                               : process_metadata_entries.back().metadata.GetPayloadEndOffset();
+    if (image_storage_mode_ == ImageHeader::kStorageModeUncompressed) {
+      file_offset = RoundUp(file_offset, kElfSegmentAlignment);
+    }
+    if (!image_header->WriteData(
+            image_file,
+            image_info.image_.Begin(),
+            reinterpret_cast<const uint8_t*>(GetImageBitmaps(oat_index).back().Begin()),
+            image_storage_mode_,
+            compiler_options_.MaxImageBlockSize(),
+            /* update_checksum= */ true,
+            file_offset,
+            &process_metadata,
+            &image_checksum,
+            &error_msg)) {
       LOG(ERROR) << error_msg;
       return false;
     }
+    process_metadata_entries.push_back(ProcessTocEntry{process_name_, std::move(process_metadata)});
 
-    // Write header last in case the compiler gets killed in the middle of image writing.
-    // We do not want to have a corrupted image with a valid header.
-    // Delay the writing of the primary image header until after writing secondary images.
-    if (i == 0u) {
-      primary_image_file = std::move(image_file);
-    } else {
-      if (!image_file.WriteHeaderAndClose(image_filename, image_header, &error_msg)) {
-        LOG(ERROR) << error_msg;
-        return false;
-      }
-      // Update the primary image checksum with the secondary image checksum.
-      primary_header->SetImageChecksum(
-          primary_header->GetImageChecksum() ^ image_header->GetImageChecksum());
+    if (!image_file->PwriteFully(image_header, sizeof(ImageHeader), file_offset)) {
+      LOG(ERROR) << "Failed to write image file header " << image_file->GetPath() << ": "
+                 << strerror(errno);
+      return false;
     }
-  }
-  DCHECK(primary_image_file != nullptr);
-  std::string error_msg;
-  if (!primary_image_file.WriteHeaderAndClose(image_filenames[0], primary_header, &error_msg)) {
-    LOG(ERROR) << error_msg;
-    return false;
+    GetGlobalImageHeader(oat_index).SetImageChecksum(image_checksum);
+    if (oat_index != 0u) {
+      GetGlobalImageHeader(0).SetImageChecksum(GetGlobalImageHeader(0).GetImageChecksum() ^
+                                               image_checksum);
+    }
   }
 
   return true;
 }
 
-size_t ImageWriter::GetImageOffset(mirror::Object* object, size_t oat_index) const {
+size_t ImageWriter::GetImageOffset(ObjPtr<mirror::Object> object, size_t oat_index) const {
   BinSlot bin_slot = GetImageBinSlot(object, oat_index);
   const ImageInfo& image_info = GetImageInfo(oat_index);
   size_t offset = image_info.GetBinSlotOffset(bin_slot.GetBin()) + bin_slot.GetOffset();
@@ -670,7 +647,7 @@ size_t ImageWriter::GetImageOffset(mirror::Object* object, size_t oat_index) con
   return offset;
 }
 
-void ImageWriter::SetImageBinSlot(mirror::Object* object, BinSlot bin_slot) {
+void ImageWriter::SetImageBinSlot(ObjPtr<mirror::Object> object, BinSlot bin_slot) {
   DCHECK(object != nullptr);
   DCHECK(!IsImageBinSlotAssigned(object));
 
@@ -695,20 +672,25 @@ void ImageWriter::SetImageBinSlot(mirror::Object* object, BinSlot bin_slot) {
       // No hash, don't need to save it.
       break;
     case LockWord::kHashCode:
-      DCHECK(saved_hashcode_map_.find(object) == saved_hashcode_map_.end());
-      saved_hashcode_map_.insert(std::make_pair(object, lw.GetHashCode()));
+      DCHECK(saved_hashcode_map_.find(object.Ptr()) == saved_hashcode_map_.end());
+      saved_hashcode_map_.insert(std::make_pair(object.Ptr(), lw.GetHashCode()));
       break;
     default:
       LOG(FATAL) << "UNREACHABLE";
       UNREACHABLE();
   }
-  object->SetLockWord(LockWord::FromForwardingAddress(bin_slot.Uint32Value()),
-                      /*as_volatile=*/ false);
-  DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+
+  if (UseCompactObjectHeader()) {
+    bin_slots_.insert(std::make_pair(object.Ptr(), bin_slot.Uint32Value()));
+  } else {
+    object->SetLockWord(LockWord::FromForwardingAddress(bin_slot.Uint32Value()),
+                        /*as_volatile=*/false);
+    DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+  }
   DCHECK(IsImageBinSlotAssigned(object));
 }
 
-ImageWriter::Bin ImageWriter::GetImageBin(mirror::Object* object) {
+ImageWriter::Bin ImageWriter::GetImageBin(ObjPtr<mirror::Object> object) {
   DCHECK(object != nullptr);
 
   // The magic happens here. We segregate objects into different bins based
@@ -752,7 +734,7 @@ ImageWriter::Bin ImageWriter::GetImageBin(mirror::Object* object) {
       // Assign strings to their bin before checking dirty objects, because
       // string intern processing expects strings to be in Bin::kString.
       bin = Bin::kString;  // Strings are almost always immutable (except for object header).
-    } else if (dirty_objects_.find(object) != dirty_objects_.end()) {
+    } else if (dirty_objects_.find(object.Ptr()) != dirty_objects_.end()) {
       bin = Bin::kKnownDirty;
     } else if (klass->IsClassClass()) {
       bin = Bin::kClassVerified;
@@ -787,14 +769,14 @@ ImageWriter::Bin ImageWriter::GetImageBin(mirror::Object* object) {
   return bin;
 }
 
-void ImageWriter::AssignImageBinSlot(mirror::Object* object, size_t oat_index, Bin bin) {
+void ImageWriter::AssignImageBinSlot(ObjPtr<mirror::Object> object, size_t oat_index, Bin bin) {
   DCHECK(object != nullptr);
   size_t object_size = object->SizeOf();
 
   // Assign the oat index too.
   if (IsMultiImage()) {
-    DCHECK(oat_index_map_.find(object) == oat_index_map_.end());
-    oat_index_map_.insert(std::make_pair(object, oat_index));
+    DCHECK(oat_index_map_.find(object.Ptr()) == oat_index_map_.end());
+    oat_index_map_.insert(std::make_pair(object.Ptr(), oat_index));
   } else {
     DCHECK(oat_index_map_.empty());
   }
@@ -826,9 +808,11 @@ bool ImageWriter::WillMethodBeDirty(ArtMethod* m) const {
          declaring_class->GetStatus() != ClassStatus::kVisiblyInitialized;
 }
 
-bool ImageWriter::IsImageBinSlotAssigned(mirror::Object* object) const {
+bool ImageWriter::IsImageBinSlotAssigned(ObjPtr<mirror::Object> object) const {
   DCHECK(object != nullptr);
-
+  if (UseCompactObjectHeader()) {
+    return bin_slots_.find(object.Ptr()) != bin_slots_.end();
+  }
   // We always stash the bin slot into a lockword, in the 'forwarding address' state.
   // If it's in some other state, then we haven't yet assigned an image bin slot.
   if (object->GetLockWord(false).GetState() != LockWord::kForwardingAddress) {
@@ -845,12 +829,21 @@ bool ImageWriter::IsImageBinSlotAssigned(mirror::Object* object) const {
   return true;
 }
 
-ImageWriter::BinSlot ImageWriter::GetImageBinSlot(mirror::Object* object, size_t oat_index) const {
+ImageWriter::BinSlot ImageWriter::GetImageBinSlot(ObjPtr<mirror::Object> object,
+                                                  size_t oat_index) const {
   DCHECK(object != nullptr);
   DCHECK(IsImageBinSlotAssigned(object));
 
-  LockWord lock_word = object->GetLockWord(false);
-  size_t offset = lock_word.ForwardingAddress();  // TODO: ForwardingAddress should be uint32_t
+  size_t offset = 0;
+  if (UseCompactObjectHeader()) {
+    auto it = bin_slots_.find(object.Ptr());
+    DCHECK(it != bin_slots_.end());
+    offset = it->second;
+  } else {
+    LockWord lock_word = object->GetLockWord(false);
+    offset = lock_word.ForwardingAddress();  // TODO: ForwardingAddress should be uint32_t
+  }
+
   DCHECK_LE(offset, std::numeric_limits<uint32_t>::max());
 
   BinSlot bin_slot(static_cast<uint32_t>(offset));
@@ -859,20 +852,28 @@ ImageWriter::BinSlot ImageWriter::GetImageBinSlot(mirror::Object* object, size_t
   return bin_slot;
 }
 
-void ImageWriter::UpdateImageBinSlotOffset(mirror::Object* object,
+void ImageWriter::UpdateImageBinSlotOffset(ObjPtr<mirror::Object> object,
                                            size_t oat_index,
                                            size_t new_offset) {
   BinSlot old_bin_slot = GetImageBinSlot(object, oat_index);
   DCHECK_LT(new_offset, GetImageInfo(oat_index).GetBinSlotSize(old_bin_slot.GetBin()));
   BinSlot new_bin_slot(old_bin_slot.GetBin(), new_offset);
-  object->SetLockWord(LockWord::FromForwardingAddress(new_bin_slot.Uint32Value()),
-                      /*as_volatile=*/ false);
-  DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+
+  if (UseCompactObjectHeader()) {
+    auto it = bin_slots_.find(object.Ptr());
+    DCHECK(it != bin_slots_.end());
+    it->second = new_bin_slot.Uint32Value();
+  } else {
+    object->SetLockWord(LockWord::FromForwardingAddress(new_bin_slot.Uint32Value()),
+                        /*as_volatile=*/false);
+    DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+  }
+
   DCHECK(IsImageBinSlotAssigned(object));
 }
 
 bool ImageWriter::AllocMemory() {
-  for (ImageInfo& image_info : image_infos_) {
+  for (auto&& [image_info, oat_index] : ZipCount(image_infos_)) {
     const size_t length = RoundUp(image_info.CreateImageSections().first, kElfSegmentAlignment);
 
     std::string error_msg;
@@ -890,10 +891,11 @@ bool ImageWriter::AllocMemory() {
     // The covered size is rounded up to kCardSize to match the bitmap size expected by Loader::Init
     // at art::gc::space::ImageSpace.
     CHECK_LE(image_info.image_end_, length);
-    image_info.image_bitmap_ = gc::accounting::ContinuousSpaceBitmap::Create("image bitmap",
+    GetImageBitmaps(oat_index).emplace_back(gc::accounting::ContinuousSpaceBitmap::Create(
+        "image bitmap",
         image_info.image_.Begin(),
-        RoundUp(image_info.image_end_, gc::accounting::CardTable::kCardSize));
-    if (!image_info.image_bitmap_.IsValid()) {
+        RoundUp(image_info.image_end_, gc::accounting::CardTable::kCardSize)));
+    if (!GetImageBitmaps(oat_index).back().IsValid()) {
       LOG(ERROR) << "Failed to allocate memory for image bitmap";
       return false;
     }
@@ -913,10 +915,14 @@ class ImageWriter::PruneObjectReferenceVisitor {
 
   ALWAYS_INLINE void VisitRootIfNonNull(
       [[maybe_unused]] mirror::CompressedReference<mirror::Object>* root) const
-      REQUIRES_SHARED(Locks::mutator_lock_) {}
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    LOG(FATAL) << "UNREACHABLE";
+  }
 
   ALWAYS_INLINE void VisitRoot([[maybe_unused]] mirror::CompressedReference<mirror::Object>* root)
-      const REQUIRES_SHARED(Locks::mutator_lock_) {}
+      const REQUIRES_SHARED(Locks::mutator_lock_) {
+    LOG(FATAL) << "UNREACHABLE";
+  }
 
   ALWAYS_INLINE void operator()(ObjPtr<mirror::Object> obj,
                                 MemberOffset offset,
@@ -945,7 +951,8 @@ class ImageWriter::PruneObjectReferenceVisitor {
       visited_->insert(ref);
       *result_ = *result_ ||
           image_writer_->PruneImageClassInternal(klass, early_exit_, visited_);
-      ref->VisitReferences(*this, *this);
+      ref->VisitReferences</*kVisitNativeRoots=*/false, kVerifyNone, kWithReadBarrier>(
+          *this, *this);
       // Clean up before exit for next call of this function.
       auto it = visited_->find(ref);
       DCHECK(it != visited_->end());
@@ -1004,7 +1011,7 @@ bool ImageWriter::PruneImageClassInternal(
   DCHECK(early_exit != nullptr);
   DCHECK(visited != nullptr);
   DCHECK(compiler_options_.IsAppImage() || compiler_options_.IsBootImageExtension());
-  if (klass == nullptr || IsInBootImage(klass.Ptr())) {
+  if (klass == nullptr || IsInBootImage(klass)) {
     return false;
   }
   auto found = prune_class_memo_.find(klass.Ptr());
@@ -1065,7 +1072,8 @@ bool ImageWriter::PruneImageClassInternal(
             // references recursively to decide whether to keep this class.
             bool tmp = false;
             PruneObjectReferenceVisitor visitor(this, &my_early_exit, visited, &tmp);
-            ref->VisitReferences(visitor, visitor);
+            ref->VisitReferences</*kVisitNativeRoots=*/false, kVerifyNone, kWithReadBarrier>(
+                visitor, visitor);
             result = result || tmp;
           }
         }
@@ -1100,7 +1108,7 @@ bool ImageWriter::KeepClass(ObjPtr<mirror::Class> klass) {
   if (klass == nullptr) {
     return false;
   }
-  if (IsInBootImage(klass.Ptr())) {
+  if (IsInBootImage(klass)) {
     // Already in boot image, return true.
     DCHECK(!compiler_options_.IsBootImage());
     return true;
@@ -1138,7 +1146,7 @@ class ImageWriter::PruneClassesVisitor : public ClassVisitor {
         defined_class_count_(0u) { }
 
   bool operator()(ObjPtr<mirror::Class> klass) override REQUIRES_SHARED(Locks::mutator_lock_) {
-    if (!image_writer_->KeepClass(klass.Ptr())) {
+    if (!image_writer_->KeepClass(klass)) {
       classes_to_prune_.insert(klass.Ptr());
       if (klass->GetClassLoader() == class_loader_) {
         ++defined_class_count_;
@@ -1168,6 +1176,11 @@ class ImageWriter::PruneClassesVisitor : public ClassVisitor {
                             ClassTable::TableSlot slot(klass, hash);
                             return class_set.FindWithHash(slot, hash) != class_set.end();
                           }));
+    }
+    if (class_loader_ != nullptr) {
+      // If we are clearing references/gc-roots and want GC to immediately
+      // notice it (thereby collecting the object), then we need to inform it.
+      WriteBarrier::ForEveryFieldWrite(class_loader_);
     }
     return defined_class_count_;
   }
@@ -1242,6 +1255,9 @@ void ImageWriter::PruneNonImageClasses() {
   dchecked_vector<ObjPtr<mirror::DexCache>> dex_caches = FindDexCaches(self);
   for (ObjPtr<mirror::DexCache> dex_cache : dex_caches) {
     dex_cache->ResetNativeArrays();
+    // If we are clearing references/gc-roots and want GC to immediately
+    // notice it (thereby collecting the object), then we need to inform it.
+    WriteBarrier::ForEveryFieldWrite(dex_cache);
   }
 
   // Drop the array class cache in the ClassLinker, as these are roots holding those classes live.
@@ -1663,7 +1679,7 @@ class ImageWriter::LayoutHelper::CollectClassesVisitor {
         dex_files_(image_writer_->compiler_options_.GetDexFilesForOatFile()) {}
 
   bool operator()(ObjPtr<mirror::Class> klass) REQUIRES_SHARED(Locks::mutator_lock_) {
-    if (!image_writer_->IsInBootImage(klass.Ptr())) {
+    if (!image_writer_->IsInBootImage(klass)) {
       ObjPtr<mirror::Class> component_type = klass;
       size_t dimension = 0u;
       while (component_type->IsArrayClass<kVerifyNone>()) {
@@ -1851,7 +1867,7 @@ class ImageWriter::LayoutHelper::CollectStringReferenceVisitor {
         obj->GetFieldObject<mirror::Object, kVerifyNone, kWithoutReadBarrier>(member_offset);
 
     if (image_writer_->IsInternedAppImageStringReference(referred_obj)) {
-      size_t base_offset = image_writer_->GetImageOffset(current_obj_.Ptr(), oat_index_);
+      size_t base_offset = image_writer_->GetImageOffset(current_obj_, oat_index_);
       string_reference_offsets_->emplace_back(base_offset, member_offset.Uint32Value());
     }
   }
@@ -1995,12 +2011,12 @@ void ImageWriter::LayoutHelper::ProcessDexFileObjects(Thread* self) {
     ObjPtr<mirror::Class> klass = entry.first->AsClass();
     size_t oat_index = entry.second;
     image_writer_->RecordNativeRelocations(klass, oat_index);
-    AssignImageBinSlot(klass.Ptr(), oat_index);
+    AssignImageBinSlot(klass, oat_index);
 
     auto method_pointer_array_visitor =
         [&](ObjPtr<mirror::PointerArray> pointer_array) REQUIRES_SHARED(Locks::mutator_lock_) {
           constexpr Bin bin = kBinObjects ? Bin::kInternalClean : Bin::kRegular;
-          AssignImageBinSlot(pointer_array.Ptr(), oat_index, bin);
+          AssignImageBinSlot(pointer_array, oat_index, bin);
           // No need to add to the work queue. The class reference, if not in the boot image
           // (that is, when compiling the primary boot image), is already in the work queue.
         };
@@ -2309,16 +2325,15 @@ void ImageWriter::LayoutHelper::VerifyImageBinSlotsAssigned() {
     for (const auto& entry : class_linker->GetDexCachesData()) {
       const ClassLinker::DexCacheData& data = entry.second;
       auto dex_cache = DecodeWeakGlobalWithoutRB<mirror::DexCache>(vm, self, data.weak_root);
-      if (dex_cache == nullptr ||
-          image_writer_->IsInBootImage(dex_cache.Ptr()) ||
+      if (dex_cache == nullptr || image_writer_->IsInBootImage(dex_cache) ||
           ContainsElement(image_writer_->compiler_options_.GetDexFilesForOatFile(),
                           dex_cache->GetDexFile())) {
         continue;
       }
-      CHECK(!image_writer_->IsImageBinSlotAssigned(dex_cache.Ptr()));
+      CHECK(!image_writer_->IsImageBinSlotAssigned(dex_cache));
       carveout.push_back(dex_cache.Ptr());
       ObjPtr<mirror::String> location = dex_cache->GetLocation<kVerifyNone, kWithoutReadBarrier>();
-      if (!image_writer_->IsImageBinSlotAssigned(location.Ptr())) {
+      if (!image_writer_->IsImageBinSlotAssigned(location)) {
         carveout.push_back(location.Ptr());
       }
     }
@@ -2343,16 +2358,17 @@ void ImageWriter::LayoutHelper::VerifyImageBinSlotsAssigned() {
           ArtField* ref_field = reference_class->FindDeclaredInstanceField(
               "referent", "Ljava/lang/Object;");
           CHECK(ref_field != nullptr);
-          ObjPtr<mirror::Object> ref = ref_field->GetObject<kWithoutReadBarrier>(obj);
+          ObjPtr<mirror::Object> ref =
+              ref_field->GetObject<kWithoutReadBarrier>(reference_class, obj);
           CHECK(ref != nullptr);
-          CHECK(image_writer_->IsImageBinSlotAssigned(ref.Ptr()));
+          CHECK(image_writer_->IsImageBinSlotAssigned(ref));
           ObjPtr<mirror::Class> ref_klass = ref->GetClass<kVerifyNone, kWithoutReadBarrier>();
           CHECK(ref_klass == WellKnownClasses::dalvik_system_DexFile.Get<kWithoutReadBarrier>());
           // Note: The app class loader is used only for checking against the runtime
           // class loader, the dex file cookie is cleared and therefore we do not need
           // to run the finalizer even if we implement app image objects collection.
           ArtField* field = WellKnownClasses::dalvik_system_DexFile_cookie;
-          CHECK(field->GetObject<kWithoutReadBarrier>(ref) == nullptr);
+          CHECK(field->GetObject<kWithoutReadBarrier>(ref_klass, ref) == nullptr);
           return;
         }
         if (klass->IsStringClass()) {
@@ -2533,13 +2549,13 @@ void ImageWriter::LayoutHelper::VisitReferences(ObjPtr<mirror::Object> obj, size
 }
 
 bool ImageWriter::LayoutHelper::TryAssignBinSlot(ObjPtr<mirror::Object> obj, size_t oat_index) {
-  if (obj == nullptr || image_writer_->IsInBootImage(obj.Ptr())) {
+  if (obj == nullptr || image_writer_->IsInBootImage(obj)) {
     // Object is null or already in the image, there is no work to do.
     return false;
   }
   bool assigned = false;
-  if (!image_writer_->IsImageBinSlotAssigned(obj.Ptr())) {
-    AssignImageBinSlot(obj.Ptr(), oat_index);
+  if (!image_writer_->IsImageBinSlotAssigned(obj)) {
+    AssignImageBinSlot(obj, oat_index);
     assigned = true;
   }
   return assigned;
@@ -2548,17 +2564,17 @@ bool ImageWriter::LayoutHelper::TryAssignBinSlot(ObjPtr<mirror::Object> obj, siz
 ImageWriter::Bin ImageWriter::LayoutHelper::AssignImageBinSlot(ObjPtr<mirror::Object> object,
                                                                size_t oat_index) {
   DCHECK(object != nullptr);
-  Bin bin = image_writer_->GetImageBin(object.Ptr());
-  AssignImageBinSlot(object.Ptr(), oat_index, bin);
+  Bin bin = image_writer_->GetImageBin(object);
+  AssignImageBinSlot(object, oat_index, bin);
   return bin;
 }
 
 void ImageWriter::LayoutHelper::AssignImageBinSlot(
     ObjPtr<mirror::Object> object, size_t oat_index, Bin bin) {
   DCHECK(object != nullptr);
-  DCHECK(!image_writer_->IsInBootImage(object.Ptr()));
-  DCHECK(!image_writer_->IsImageBinSlotAssigned(object.Ptr()));
-  image_writer_->AssignImageBinSlot(object.Ptr(), oat_index, bin);
+  DCHECK(!image_writer_->IsInBootImage(object));
+  DCHECK(!image_writer_->IsImageBinSlotAssigned(object));
+  image_writer_->AssignImageBinSlot(object, oat_index, bin);
   bin_objects_[oat_index][enum_cast<size_t>(bin)].push_back(object.Ptr());
 }
 
@@ -2579,20 +2595,20 @@ void ImageWriter::CalculateNewObjectOffsets() {
   image_objects_offset_begin_ = RoundUp(sizeof(ImageHeader), kObjectAlignment);  // 64-bit-alignment
 
   // Write the image runtime methods.
-  image_methods_[ImageHeader::kResolutionMethod] = runtime->GetResolutionMethod();
-  image_methods_[ImageHeader::kImtConflictMethod] = runtime->GetImtConflictMethod();
-  image_methods_[ImageHeader::kImtUnimplementedMethod] = runtime->GetImtUnimplementedMethod();
-  image_methods_[ImageHeader::kSaveAllCalleeSavesMethod] =
+  image_methods_[GlobalImageHeader::kResolutionMethod] = runtime->GetResolutionMethod();
+  image_methods_[GlobalImageHeader::kImtConflictMethod] = runtime->GetImtConflictMethod();
+  image_methods_[GlobalImageHeader::kImtUnimplementedMethod] = runtime->GetImtUnimplementedMethod();
+  image_methods_[GlobalImageHeader::kSaveAllCalleeSavesMethod] =
       runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveAllCalleeSaves);
-  image_methods_[ImageHeader::kSaveRefsOnlyMethod] =
+  image_methods_[GlobalImageHeader::kSaveRefsOnlyMethod] =
       runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsOnly);
-  image_methods_[ImageHeader::kSaveRefsAndArgsMethod] =
+  image_methods_[GlobalImageHeader::kSaveRefsAndArgsMethod] =
       runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs);
-  image_methods_[ImageHeader::kSaveEverythingMethod] =
+  image_methods_[GlobalImageHeader::kSaveEverythingMethod] =
       runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverything);
-  image_methods_[ImageHeader::kSaveEverythingMethodForClinit] =
+  image_methods_[GlobalImageHeader::kSaveEverythingMethodForClinit] =
       runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverythingForClinit);
-  image_methods_[ImageHeader::kSaveEverythingMethodForSuspendCheck] =
+  image_methods_[GlobalImageHeader::kSaveEverythingMethodForSuspendCheck] =
       runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverythingForSuspendCheck);
   // Visit image methods first to have the main runtime methods in the first image.
   for (auto* m : image_methods_) {
@@ -2664,8 +2680,9 @@ void ImageWriter::CalculateNewObjectOffsets() {
 
   // Calculate image offsets.
   size_t image_offset = 0;
-  for (ImageInfo& image_info : image_infos_) {
+  for (auto&& [image_info, oat_index] : ZipCount(image_infos_)) {
     image_info.image_begin_ = global_image_begin_ + image_offset;
+    GetGlobalImageHeader(oat_index).SetImageBegin(PointerToLowMemUInt32(image_info.image_begin_));
     image_info.image_offset_ = image_offset;
     image_info.image_size_ = RoundUp(image_info.CreateImageSections().first, kElfSegmentAlignment);
     // There should be no gaps until the next image.
@@ -2805,36 +2822,62 @@ ImageWriter::ImageInfo::CreateImageSections() const {
       sections[ImageHeader::kSectionMetadata] =
           ImageSection(cur_pos, GetBinSlotSize(Bin::kMetadata));
 
+  /*
+   * Bitmap section.
+   */
+
+  // The GC bitmap section offset is now managed by ProcessMetadata and populated
+  // dynamically by WriteGlobalContainerMetadata. Since we don't have the final
+  // offset available here and it's no longer used from the local header, we
+  // hardcode it to 0.
+  const size_t bitmap_bytes = gc::accounting::ContinuousSpaceBitmap::ComputeBitmapSize(
+      RoundUp(image_end_, gc::accounting::CardTable::kCardSize));
+  sections[ImageHeader::kSectionImageBitmap] = ImageSection(0u, bitmap_bytes);
+
   // Return the number of bytes described by these sections, and the sections
   // themselves.
   return make_pair(metadata_section.End(), std::move(sections));
 }
 
-void ImageWriter::CreateHeader(size_t oat_index, size_t component_count) {
-  ImageInfo& image_info = GetImageInfo(oat_index);
-  const uint8_t* oat_file_begin = image_info.oat_file_begin_;
-  const uint8_t* oat_file_end = oat_file_begin + image_info.oat_loaded_size_;
-  const uint8_t* oat_data_end = image_info.oat_data_begin_ + image_info.oat_size_;
+void ImageWriter::CreateGlobalHeader(size_t oat_index, size_t component_count) {
+  const ImageInfo& image_info = GetImageInfo(oat_index);
 
-  uint32_t image_reservation_size = image_info.image_size_;
-  DCHECK_ALIGNED(image_reservation_size, kElfSegmentAlignment);
-  uint32_t current_component_count = 1u;
+  GlobalImageHeader::ImageType image_type;
+  if (compiler_options_.IsAppImage()) {
+    image_type = GlobalImageHeader::ImageType::kAppImage;
+  } else if (compiler_options_.IsBootImageExtension()) {
+    image_type = GlobalImageHeader::ImageType::kBootImageExtension;
+  } else {
+    DCHECK(compiler_options_.IsBootImage());
+    image_type = GlobalImageHeader::ImageType::kBootImage;
+  }
+  GlobalImageHeader& global_header = GetGlobalImageHeader(oat_index);
+  global_header.SetMagicAndVersion();
+  global_header.SetImageType(image_type);
+
+  global_header.SetBootImageBegin(boot_image_begin_);
+  global_header.SetBootImageSize(boot_image_size_);
+
   if (compiler_options_.IsAppImage()) {
     DCHECK_EQ(oat_index, 0u);
-    DCHECK_EQ(component_count, current_component_count);
+    global_header.SetImageReservationSize(0u);
+    global_header.SetComponentCount(1u);
   } else {
     DCHECK(image_infos_.size() == 1u || image_infos_.size() == component_count)
         << image_infos_.size() << " " << component_count;
     if (oat_index == 0u) {
-      const ImageInfo& last_info = image_infos_.back();
-      const uint8_t* end = last_info.oat_file_begin_ + last_info.oat_loaded_size_;
+      const uint8_t* end = reinterpret_cast<const uint8_t*>(
+          image_container_metadata_->back().global_header.GetOatFileEnd());
       DCHECK_ALIGNED(image_info.image_begin_, kElfSegmentAlignment);
-      image_reservation_size = dchecked_integral_cast<uint32_t>(
+      uint32_t res_size = dchecked_integral_cast<uint32_t>(
           RoundUp(end - image_info.image_begin_, kElfSegmentAlignment));
-      current_component_count = component_count;
+      global_header.SetImageReservationSize(res_size);
+      global_header.SetComponentCount(component_count);
     } else {
-      image_reservation_size = 0u;
-      current_component_count = 0u;
+      // For secondary boot images, image_reservation_size and component_count are set to 0 by
+      // default
+      global_header.SetImageReservationSize(0u);
+      global_header.SetComponentCount(0u);
     }
   }
 
@@ -2846,27 +2889,33 @@ void ImageWriter::CreateHeader(size_t oat_index, size_t component_count) {
         Runtime::Current()->GetHeap()->GetBootImageSpaces();
     DCHECK_EQ(image_spaces.empty(), compiler_options_.IsBootImage());
     for (size_t i = 0u, size = image_spaces.size(); i != size; ) {
-      const ImageHeader& header = image_spaces[i]->GetImageHeader();
+      const GlobalImageHeader& header = image_spaces[i]->GetGlobalImageHeader();
       boot_image_components += header.GetComponentCount();
       boot_image_checksums ^= header.GetImageChecksum();
       DCHECK_LE(header.GetImageSpaceCount(), size - i);
       i += header.GetImageSpaceCount();
     }
+    global_header.SetBootImageComponentCount(boot_image_components);
+    global_header.SetBootImageChecksum(boot_image_checksums);
   }
+
+  if (VLOG_IS_ON(compiler)) {
+    LOG(INFO) << "Creating global header for " << oat_filenames_[oat_index]
+              << " with component_count=" << component_count;
+    LOG(INFO) << "Oat file begin=" << std::hex
+              << reinterpret_cast<uintptr_t>(global_header.GetOatFileBegin())
+              << " Oat data begin=" << reinterpret_cast<uintptr_t>(global_header.GetOatDataBegin())
+              << " Oat data end=" << reinterpret_cast<uintptr_t>(global_header.GetOatDataEnd())
+              << " Oat file end=" << reinterpret_cast<uintptr_t>(global_header.GetOatFileEnd());
+  }
+}
+
+void ImageWriter::CreateHeader(size_t oat_index) {
+  ImageInfo& image_info = GetImageInfo(oat_index);
 
   // Create the image sections.
   auto section_info_pair = image_info.CreateImageSections();
-  const size_t image_end = section_info_pair.first;
   dchecked_vector<ImageSection>& sections = section_info_pair.second;
-
-  // Finally bitmap section.
-  const size_t bitmap_bytes = image_info.image_bitmap_.Size();
-  auto* bitmap_section = &sections[ImageHeader::kSectionImageBitmap];
-  // The offset of the bitmap section should be aligned to kElfSegmentAlignment to enable mapping
-  // the section from file to memory. However the section size doesn't have to be rounded up as it
-  // is located at the end of the file. When mapping file contents to memory, if the last page of
-  // the mapping is only partially filled with data, the rest will be zero-filled.
-  *bitmap_section = ImageSection(RoundUp(image_end, kElfSegmentAlignment), bitmap_bytes);
   if (VLOG_IS_ON(compiler)) {
     LOG(INFO) << "Creating header for " << oat_filenames_[oat_index];
     size_t idx = 0;
@@ -2878,31 +2927,12 @@ void ImageWriter::CreateHeader(size_t oat_index, size_t component_count) {
     LOG(INFO) << "Image roots address=" << std::hex << image_info.image_roots_address_ << std::dec;
     LOG(INFO) << "Image begin=" << std::hex << reinterpret_cast<uintptr_t>(global_image_begin_)
               << " Image offset=" << image_info.image_offset_ << std::dec;
-    LOG(INFO) << "Oat file begin=" << std::hex << reinterpret_cast<uintptr_t>(oat_file_begin)
-              << " Oat data begin=" << reinterpret_cast<uintptr_t>(image_info.oat_data_begin_)
-              << " Oat data end=" << reinterpret_cast<uintptr_t>(oat_data_end)
-              << " Oat file end=" << reinterpret_cast<uintptr_t>(oat_file_end);
   }
 
   // Create the header, leave 0 for data size since we will fill this in as we are writing the
   // image.
   new (image_info.image_.Begin()) ImageHeader(
-      image_reservation_size,
-      current_component_count,
-      PointerToLowMemUInt32(image_info.image_begin_),
-      image_end,
-      sections.data(),
-      image_info.image_roots_address_,
-      image_info.oat_checksum_,
-      PointerToLowMemUInt32(oat_file_begin),
-      PointerToLowMemUInt32(image_info.oat_data_begin_),
-      PointerToLowMemUInt32(oat_data_end),
-      PointerToLowMemUInt32(oat_file_end),
-      boot_image_begin_,
-      boot_image_size_,
-      boot_image_components,
-      boot_image_checksums,
-      target_ptr_size_);
+      image_info.image_size_, sections.data(), image_info.image_roots_address_, target_ptr_size_);
 }
 
 ArtMethod* ImageWriter::GetImageMethodAddress(ArtMethod* method) const {
@@ -3016,9 +3046,11 @@ void ImageWriter::CopyAndFixupNativeData(size_t oat_index) {
         size_t size = src_array->size();
         memcpy(dest_array, src_array, LengthPrefixedArray<ArtField>::ComputeSize(size));
         for (size_t i = 0; i != size; ++i) {
-          CopyAndFixupReference(
-              dest_array->At(i).GetDeclaringClassAddressWithoutBarrier(),
-              src_array->At(i).GetDeclaringClass<kWithoutReadBarrier>());
+          if (src_array->At(i).IsValid()) {
+            CopyAndFixupReference(
+                dest_array->At(i).GetDeclaringClassAddressWithoutBarrier(),
+                src_array->At(i).GetDeclaringClassDeprecated<kWithoutReadBarrier>());
+          }
         }
         break;
       }
@@ -3057,11 +3089,12 @@ void ImageWriter::CopyAndFixupNativeData(size_t oat_index) {
   }
   // Fixup the image method roots.
   auto* image_header = reinterpret_cast<ImageHeader*>(image_info.image_.Begin());
-  for (size_t i = 0; i < ImageHeader::kImageMethodsCount; ++i) {
+  GlobalImageHeader& global_header = GetGlobalImageHeader(oat_index);
+  for (size_t i = 0; i < GlobalImageHeader::kImageMethodsCount; ++i) {
     ArtMethod* method = image_methods_[i];
     CHECK(method != nullptr);
     CopyAndFixupPointer(
-        reinterpret_cast<void**>(&image_header->image_methods_[i]), method, PointerSize::k32);
+        reinterpret_cast<void**>(global_header.GetImageMethodAddress(i)), method, PointerSize::k32);
   }
   FixupRootVisitor root_visitor(this);
 
@@ -3187,7 +3220,7 @@ inline Object* ImageWriter::CopyObject(Object* obj) {
   DCHECK_LT(offset, image_info.image_end_);
   const auto* src = reinterpret_cast<const uint8_t*>(obj);
 
-  bool done = image_info.image_bitmap_.Set(dst);  // Mark the obj as live.
+  bool done = GetImageBitmaps(oat_index).back().Set(dst);  // Mark the obj as live.
   // Check if the object was already copied, unless the caller indicated that it was not.
   if (kCheckIfDone && done) {
     return nullptr;
@@ -3271,8 +3304,8 @@ void ImageWriter::CopyAndFixupObjects() {
         ObjPtr<mirror::Class> klass = slot.Read<kWithoutReadBarrier>();
         DCHECK(klass != nullptr);
         // Do not process boot image classes present in app image class table.
-        DCHECK(!IsInBootImage(klass.Ptr()) || compiler_options_.IsAppImage());
-        if (!IsInBootImage(klass.Ptr())) {
+        DCHECK(!IsInBootImage(klass) || compiler_options_.IsAppImage());
+        if (!IsInBootImage(klass)) {
           // Do not fix up method pointer arrays inherited from superclass. If they are part
           // of the current image, they were or shall be copied when visiting the superclass.
           VisitNewMethodPointerArrays(klass, method_pointer_array_visitor);
@@ -3288,7 +3321,7 @@ void ImageWriter::CopyAndFixupObjects() {
   Runtime::Current()->GetHeap()->VisitObjects(visitor);
 
   // Fill the padding objects since they are required for in order traversal of the image space.
-  for (ImageInfo& image_info : image_infos_) {
+  for (auto&& [image_info, oat_index] : ZipCount(image_infos_)) {
     for (const size_t start_offset : image_info.padding_offsets_) {
       const size_t offset_after_header = start_offset - sizeof(ImageHeader);
       size_t remaining_space =
@@ -3303,12 +3336,11 @@ void ImageWriter::CopyAndFixupObjects() {
       while (dst != end) {
         dst->SetClass<kVerifyNone>(image_object_class);
         dst->SetLockWord<kVerifyNone>(LockWord::Default(), /*as_volatile=*/ false);
-        image_info.image_bitmap_.Set(dst);  // Mark the obj as live.
+        GetImageBitmaps(oat_index).back().Set(dst);  // Mark the obj as live.
         ++dst;
       }
     }
   }
-
   // We no longer need the hashcode map, values have already been copied to target objects.
   saved_hashcode_map_.clear();
 }
@@ -3365,7 +3397,8 @@ T* ImageWriter::NativeLocationInImage(T* obj) {
 
 ArtField* ImageWriter::NativeLocationInImage(ArtField* src_field) {
   // Fields are not individually stored in the native relocation map. Use the field array.
-  ObjPtr<mirror::Class> declaring_class = src_field->GetDeclaringClass<kWithoutReadBarrier>();
+  ObjPtr<mirror::Class> declaring_class =
+      src_field->GetDeclaringClassDeprecated<kWithoutReadBarrier>();
   LengthPrefixedArray<ArtField>* src_fields = declaring_class->GetFieldsPtr();
   DCHECK(src_fields != nullptr);
   LengthPrefixedArray<ArtField>* dst_fields = NativeLocationInImage(src_fields);
@@ -3381,13 +3414,8 @@ class ImageWriter::NativeLocationVisitor {
       : image_writer_(image_writer) {}
 
   template <typename T>
-  T* operator()(T* ptr, void** dest_addr) const REQUIRES_SHARED(Locks::mutator_lock_) {
-    if (ptr != nullptr) {
-      image_writer_->CopyAndFixupPointer(dest_addr, ptr);
-    }
-    // TODO: The caller shall overwrite the value stored by CopyAndFixupPointer()
-    // with the value we return here. We should try to avoid the duplicate work.
-    return image_writer_->NativeLocationInImage(ptr);
+  T* operator()(T* ptr) const REQUIRES_SHARED(Locks::mutator_lock_) {
+    return (ptr != nullptr) ? image_writer_->NativeLocationInImage(ptr) : nullptr;
   }
 
  private:
@@ -3430,6 +3458,10 @@ void ImageWriter::FixupClass(mirror::Class* orig, mirror::Class* copy) {
   // resolved and the class will therefore be re-verified at runtime.
   if (orig->ShouldVerifyAtRuntime()) {
     copy->SetStatusInternal(ClassStatus::kResolved);
+    // Clear the `verifier::FailureKind` from the class flags.
+    static constexpr uint32_t kClearFlags =
+        static_cast<uint32_t>(-1) << mirror::kClassFlagsAOTReVerifyFailureKindShift;
+    copy->AddRemoveClassFlags(/*new_flags=*/ 0u, kClearFlags);
   }
 }
 
@@ -3498,10 +3530,10 @@ const uint8_t* ImageWriter::GetOatAddress(StubType type) const {
     return header.GetOatAddress(type);
   }
   const ImageInfo& primary_image_info = GetImageInfo(0);
-  return GetOatAddressForOffset(primary_image_info.GetStubOffset(type), primary_image_info);
+  return GetOatAddressForOffset(primary_image_info.GetStubOffset(type), /*oat_index=*/0);
 }
 
-const uint8_t* ImageWriter::GetQuickCode(ArtMethod* method, const ImageInfo& image_info) {
+const uint8_t* ImageWriter::GetQuickCode(ArtMethod* method, size_t oat_index) {
   DCHECK(!method->IsResolutionMethod()) << method->PrettyMethod();
   DCHECK_NE(method, Runtime::Current()->GetImtConflictMethod()) << method->PrettyMethod();
   DCHECK(!method->IsImtUnimplementedMethod()) << method->PrettyMethod();
@@ -3516,13 +3548,13 @@ const uint8_t* ImageWriter::GetQuickCode(ArtMethod* method, const ImageInfo& ima
       method->GetEntryPointFromQuickCompiledCodePtrSize(target_ptr_size_);
   const uint8_t* quick_code;
 
-  if (UNLIKELY(IsInBootImage(method->GetDeclaringClass<kWithoutReadBarrier>().Ptr()))) {
+  if (UNLIKELY(IsInBootImage(method->GetDeclaringClass<kWithoutReadBarrier>()))) {
     DCHECK(method->IsCopied());
     // If the code is not in the oat file corresponding to this image (e.g. default methods)
     quick_code = reinterpret_cast<const uint8_t*>(quick_oat_entry_point);
   } else {
     uint32_t quick_oat_code_offset = PointerToLowMemUInt32(quick_oat_entry_point);
-    quick_code = GetOatAddressForOffset(quick_oat_code_offset, image_info);
+    quick_code = GetOatAddressForOffset(quick_oat_code_offset, oat_index);
   }
 
   bool still_needs_clinit_check = method->StillNeedsClinitCheck<kWithoutReadBarrier>();
@@ -3637,8 +3669,7 @@ void ImageWriter::CopyAndFixupMethod(ArtMethod* orig,
     if (UNLIKELY(!orig->IsInvokable())) {
       quick_code = GetOatAddress(StubType::kQuickToInterpreterBridge);
     } else {
-      const ImageInfo& image_info = image_infos_[oat_index];
-      quick_code = GetQuickCode(orig, image_info);
+      quick_code = GetQuickCode(orig, oat_index);
 
       // JNI entrypoint:
       if (orig->IsNative()) {
@@ -3722,12 +3753,12 @@ ImageWriter::Bin ImageWriter::BinTypeForNativeRelocationType(NativeObjectRelocat
   }
 }
 
-size_t ImageWriter::GetOatIndex(mirror::Object* obj) const {
+size_t ImageWriter::GetOatIndex(ObjPtr<mirror::Object> obj) const {
   if (!IsMultiImage()) {
     DCHECK(oat_index_map_.empty());
     return GetDefaultOatIndex();
   }
-  auto it = oat_index_map_.find(obj);
+  auto it = oat_index_map_.find(obj.Ptr());
   DCHECK(it != oat_index_map_.end()) << obj;
   return it->second;
 }
@@ -3768,10 +3799,14 @@ void ImageWriter::UpdateOatFileLayout(size_t oat_index,
   }
 
   ImageInfo& cur_image_info = GetImageInfo(oat_index);
-  cur_image_info.oat_file_begin_ = images_end + cur_image_info.oat_offset_;
-  cur_image_info.oat_loaded_size_ = oat_loaded_size;
-  cur_image_info.oat_data_begin_ = cur_image_info.oat_file_begin_ + oat_data_offset;
-  cur_image_info.oat_size_ = oat_data_size;
+  const uint8_t* oat_file_begin = images_end + cur_image_info.oat_offset_;
+  const uint8_t* oat_data_begin = oat_file_begin + oat_data_offset;
+
+  GlobalImageHeader& global_header = GetGlobalImageHeader(oat_index);
+  global_header.SetOatFileBegin(PointerToLowMemUInt32(oat_file_begin));
+  global_header.SetOatDataBegin(PointerToLowMemUInt32(oat_data_begin));
+  global_header.SetOatDataEnd(PointerToLowMemUInt32(oat_data_begin + oat_data_size));
+  global_header.SetOatFileEnd(PointerToLowMemUInt32(oat_file_begin + oat_loaded_size));
 
   if (compiler_options_.IsAppImage()) {
     CHECK_EQ(oat_filenames_.size(), 1u) << "App image should have no next image.";
@@ -3788,7 +3823,7 @@ void ImageWriter::UpdateOatFileLayout(size_t oat_index,
 
 void ImageWriter::UpdateOatFileHeader(size_t oat_index, const OatHeader& oat_header) {
   ImageInfo& cur_image_info = GetImageInfo(oat_index);
-  cur_image_info.oat_checksum_ = oat_header.GetChecksum();
+  GetGlobalImageHeader(oat_index).SetOatChecksum(oat_header.GetChecksum());
 
   if (oat_index == GetDefaultOatIndex()) {
     // Primary oat file, read the trampolines.
@@ -3815,7 +3850,9 @@ ImageWriter::ImageWriter(const CompilerOptions& compiler_options,
                          const std::vector<std::string>& oat_filenames,
                          const HashMap<const DexFile*, size_t>& dex_file_oat_index_map,
                          jobject class_loader,
-                         const std::vector<std::string>* dirty_image_objects)
+                         const std::vector<std::string>* dirty_image_objects,
+                         std::vector<ImageContainerMetadata>* image_container_metadata,
+                         std::string_view process_name)
     : compiler_options_(compiler_options),
       target_ptr_size_(InstructionSetPointerSize(compiler_options.GetInstructionSet())),
       // If we're compiling a boot image and we have a profile, set methods as being shared
@@ -3823,7 +3860,7 @@ ImageWriter::ImageWriter(const CompilerOptions& compiler_options,
       // to be AOT, and non-important methods to be run in the interpreter.
       mark_memory_shared_methods_(
           CompilerFilter::DependsOnProfile(compiler_options_.GetCompilerFilter()) &&
-              (compiler_options_.IsBootImage() || compiler_options_.IsBootImageExtension())),
+          (compiler_options_.IsBootImage() || compiler_options_.IsBootImageExtension())),
       boot_image_begin_(Runtime::Current()->GetHeap()->GetBootImagesStartAddress()),
       boot_image_size_(Runtime::Current()->GetHeap()->GetBootImagesSize()),
       global_image_begin_(reinterpret_cast<uint8_t*>(image_begin)),
@@ -3839,7 +3876,9 @@ ImageWriter::ImageWriter(const CompilerOptions& compiler_options,
       image_storage_mode_(image_storage_mode),
       oat_filenames_(oat_filenames),
       dex_file_oat_index_map_(dex_file_oat_index_map),
-      dirty_image_objects_(dirty_image_objects) {
+      dirty_image_objects_(dirty_image_objects),
+      image_container_metadata_(image_container_metadata),
+      process_name_(process_name) {
   DCHECK(compiler_options.IsBootImage() ||
          compiler_options.IsBootImageExtension() ||
          compiler_options.IsAppImage());

@@ -113,8 +113,9 @@ static std::unique_ptr<const art::DexFile> MakeSingleDexFile(art::Thread* self,
   }
   uint32_t checksum = reinterpret_cast<const art::DexFile::Header*>(map.Begin())->checksum_;
   std::string map_name = map.GetName();
-  art::ArtDexFileLoader dex_file_loader(std::move(map), map_name);
-  std::unique_ptr<const art::DexFile> dex_file(dex_file_loader.Open(checksum,
+  art::ArtDexFileLoader dex_file_loader(std::move(map));
+  std::unique_ptr<const art::DexFile> dex_file(dex_file_loader.Open(art::DexLocation(map_name),
+                                                                    checksum,
                                                                     /*verify=*/true,
                                                                     /*verify_checksum=*/true,
                                                                     &error_msg));
@@ -247,11 +248,12 @@ struct ClassCallback : public art::ClassLoadCallback {
         return;
       }
 
-      std::unique_ptr<const art::DexFile> dex_file(MakeSingleDexFile(self,
-                                                                     descriptor,
-                                                                     initial_dex_file.GetLocation(),
-                                                                     def.GetDexData().size(),
-                                                                     def.GetDexData().data()));
+      std::unique_ptr<const art::DexFile> dex_file(
+          MakeSingleDexFile(self,
+                            descriptor,
+                            initial_dex_file.GetLocation().ToString(),
+                            def.GetDexData().size(),
+                            def.GetDexData().data()));
       if (dex_file.get() == nullptr) {
         return;
       }
@@ -547,7 +549,8 @@ jvmtiError ClassUtil::GetClassFields(jvmtiEnv* env,
                                      jint* field_count_ptr,
                                      jfieldID** fields_ptr) {
   art::ScopedObjectAccess soa(art::Thread::Current());
-  art::ObjPtr<art::mirror::Class> klass = soa.Decode<art::mirror::Class>(jklass);
+  art::StackHandleScope<1> hs(soa.Self());
+  art::Handle<art::mirror::Class> klass(hs.NewHandle(soa.Decode<art::mirror::Class>(jklass)));
   if (klass == nullptr) {
     return ERR(INVALID_CLASS);
   }
@@ -575,11 +578,13 @@ jvmtiError ClassUtil::GetClassFields(jvmtiEnv* env,
 
   size_t array_idx = 0;
   for (art::ArtField& field : fields) {
-    field_array[array_idx] = art::jni::EncodeArtField(&field);
-    ++array_idx;
+    if (field.IsValid()) {
+      field_array[array_idx] = art::jni::EncodeArtField(klass.Get(), &field);
+      ++array_idx;
+    }
   }
 
-  *field_count_ptr = static_cast<jint>(array_size);
+  *field_count_ptr = static_cast<jint>(array_idx);
   *fields_ptr = field_array;
 
   return ERR(NONE);

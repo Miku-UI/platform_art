@@ -35,6 +35,7 @@
 #include "dex/quick_compiler_callbacks.h"
 #include "dex/test_dex_file_builder.h"
 #include "dex/verification_results.h"
+#include "dex2oat_sigbus_handler.h"
 #include "driver/compiled_method-inl.h"
 #include "driver/compiler_driver.h"
 #include "driver/compiler_options.h"
@@ -62,6 +63,12 @@ namespace linker {
 class OatTest : public CommonCompilerDriverTest {
  protected:
   static const bool kCompile = false;  // DISABLED_ due to the time to compile libcore
+
+  void SetUp() override {
+    CommonCompilerDriverTest::SetUp();
+    // Create and destroy `Dex2oatSigbusHandler` to initialize its `gPid` for `DCHECK()`s.
+    std::make_unique<Dex2oatSigbusHandler>(1);
+  }
 
   void CheckMethod(ArtMethod* method,
                    const OatFile::OatMethod& oat_method,
@@ -115,7 +122,7 @@ class OatTest : public CommonCompilerDriverTest {
     ClearBootImageOption();
     OatWriter oat_writer(*compiler_options_, &timings, /*profile_compilation_info*/nullptr);
     for (const DexFile* dex_file : dex_files) {
-      if (!oat_writer.AddRawDexFileSource(dex_file->GetContainer(),
+      if (!oat_writer.AddRawDexFileSource(dex_file->GetStorage(),
                                           dex_file->Begin(),
                                           dex_file->GetLocation().c_str(),
                                           dex_file->GetLocationChecksum())) {
@@ -167,6 +174,12 @@ class OatTest : public CommonCompilerDriverTest {
                   OatKeyValueStore& key_value_store,
                   bool verify,
                   CopyOption copy) {
+    if (!key_value_store.Contains(OatHeader::kCompilerFilter)) {
+      // The compiler filter is required for the oat file to be valid.
+      key_value_store.Put(OatHeader::kCompilerFilter,
+                          CompilerFilter::NameOfFilter(CompilerFilter::kSpeed));
+    }
+
     std::unique_ptr<ElfWriter> elf_writer = CreateElfWriterQuick(
         compiler_driver_->GetCompilerOptions(),
         oat_file);
@@ -182,6 +195,11 @@ class OatTest : public CommonCompilerDriverTest {
         &opened_dex_files_maps,
         &opened_dex_files)) {
       return false;
+    }
+    std::vector<ScopedDex2oatSigbusHandlerRegion> opened_dex_files_maps_regions;
+    for (const MemMap& map : opened_dex_files_maps) {
+      opened_dex_files_maps_regions.emplace_back(
+          map.Begin(), map.Size(), vdex_file->Fd(), /*offset=*/ 0, vdex_file->GetPath());
     }
 
     Runtime* runtime = Runtime::Current();
@@ -468,7 +486,7 @@ TEST_F(OatTest, WriteRead) {
 
   ASSERT_TRUE(java_lang_dex_file_ != nullptr);
   const DexFile& dex_file = *java_lang_dex_file_;
-  const OatDexFile* oat_dex_file = oat_file->GetOatDexFile(dex_file.GetLocation().c_str());
+  const OatDexFile* oat_dex_file = oat_file->GetOatDexFile(dex_file.GetLocation());
   ASSERT_TRUE(oat_dex_file != nullptr);
   CHECK_EQ(dex_file.GetLocationChecksum(), oat_dex_file->GetDexFileLocationChecksum());
   ScopedObjectAccess soa(Thread::Current());
@@ -571,10 +589,10 @@ TEST_F(OatTest, ChecksumDeterminism) {
 TEST_F(OatTest, OatHeaderSizeCheck) {
   // If this test is failing and you have to update these constants,
   // it is time to update OatHeader::kOatVersion
-  EXPECT_EQ(72U, sizeof(OatHeader));
+  EXPECT_EQ(76U, sizeof(OatHeader));
   EXPECT_EQ(4U, sizeof(OatMethodOffsets));
   EXPECT_EQ(4U, sizeof(OatQuickMethodHeader));
-  EXPECT_EQ(174 * static_cast<size_t>(GetInstructionSetPointerSize(kRuntimeISA)),
+  EXPECT_EQ(171 * static_cast<size_t>(GetInstructionSetPointerSize(kRuntimeISA)),
             sizeof(QuickEntryPoints));
 }
 
@@ -857,14 +875,14 @@ void OatTest::TestZipFileInput(bool verify, CopyOption copy) {
       ASSERT_EQ(0, memcmp(&dex_file1_data->GetHeader(),
                           &opened_dex_file1->GetHeader(),
                           dex_file1_data->GetHeader().file_size_));
-      ASSERT_EQ(DexFileLoader::GetMultiDexLocation(zip_file.GetFilename().c_str(), 0),
+      ASSERT_EQ(DexLocation(zip_file.GetFilename(), 0),
                 opened_dex_file1->GetLocation());
 
       ASSERT_EQ(dex_file2_data->GetHeader().file_size_, opened_dex_file2->GetHeader().file_size_);
       ASSERT_EQ(0, memcmp(&dex_file2_data->GetHeader(),
                           &opened_dex_file2->GetHeader(),
                           dex_file2_data->GetHeader().file_size_));
-      ASSERT_EQ(DexFileLoader::GetMultiDexLocation(zip_file.GetFilename().c_str(), 1),
+      ASSERT_EQ(DexLocation(zip_file.GetFilename(), 1),
                 opened_dex_file2->GetLocation());
     }
   }
@@ -906,14 +924,14 @@ void OatTest::TestZipFileInput(bool verify, CopyOption copy) {
       ASSERT_EQ(0, memcmp(&dex_file1_data->GetHeader(),
                           &opened_dex_file1->GetHeader(),
                           dex_file1_data->GetHeader().file_size_));
-      ASSERT_EQ(DexFileLoader::GetMultiDexLocation(zip_file.GetFilename().c_str(), 0),
+      ASSERT_EQ(DexLocation(zip_file.GetFilename(), 0),
                 opened_dex_file1->GetLocation());
 
       ASSERT_EQ(dex_file2_data->GetHeader().file_size_, opened_dex_file2->GetHeader().file_size_);
       ASSERT_EQ(0, memcmp(&dex_file2_data->GetHeader(),
                           &opened_dex_file2->GetHeader(),
                           dex_file2_data->GetHeader().file_size_));
-      ASSERT_EQ(DexFileLoader::GetMultiDexLocation(zip_file.GetFilename().c_str(), 1),
+      ASSERT_EQ(DexLocation(zip_file.GetFilename(), 1),
                 opened_dex_file2->GetLocation());
     }
   }
@@ -970,7 +988,7 @@ TEST_F(OatTest, AlignmentCheck) {
   // which may result in a "file not found" error.
   ASSERT_TRUE(java_lang_dex_file_ != nullptr);
   const DexFile& dex_file = *java_lang_dex_file_;
-  std::string dex_location = dex_file.GetLocation();
+  std::string dex_location(dex_file.GetLocation().Base());
   std::vector<std::string> filenames = GetLibCoreDexFileNames();
   auto it = std::find_if(
       filenames.cbegin(),
@@ -1013,7 +1031,7 @@ TEST_F(OatTest, AlignmentCheck) {
   }
 
   // Check code alignment.
-  const OatDexFile* oat_dex_file = oat_file->GetOatDexFile(dex_file.GetLocation().c_str());
+  const OatDexFile* oat_dex_file = oat_file->GetOatDexFile(dex_file.GetLocation());
   for (ClassAccessor accessor : dex_file.GetClasses()) {
     const OatFile::OatClass oat_class = oat_dex_file->GetOatClass(accessor.GetClassDefIndex());
     if (oat_class.GetType() == OatClassType::kNoneCompiled) {

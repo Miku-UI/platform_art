@@ -25,6 +25,7 @@
 #include "base/stl_util.h"
 #include "base/systrace.h"
 #include "class_root-inl.h"
+#include "com_android_art_flags.h"
 #include "debugger.h"
 #include "gc/accounting/atomic_stack.h"
 #include "gc/accounting/heap_bitmap-inl.h"
@@ -355,6 +356,12 @@ void ConcurrentCopying::BindBitmaps() {
         space->GetGcRetentionPolicy() == space::kGcRetentionPolicyFullCollect) {
       CHECK(space->IsZygoteSpace() || space->IsImageSpace());
       immune_spaces_.AddSpace(space);
+      if (!young_gen_) {
+        accounting::ModUnionTable* table = heap_->FindModUnionTableFromSpace(space);
+        if (table != nullptr) {
+          table->InvalidateCache();
+        }
+      }
     } else {
       CHECK(!space->IsZygoteSpace());
       CHECK(!space->IsImageSpace());
@@ -590,6 +597,18 @@ class ConcurrentCopying::FlipCallback : public Closure {
         GetClassRoot<mirror::Object, kWithoutReadBarrier>(runtime->GetClassLinker());
     DCHECK(java_lang_Object != nullptr);
     cc->java_lang_Object_ = down_cast<mirror::Class*>(cc->Mark(thread, java_lang_Object.Ptr()));
+    if (com::android::art::flags::load_string_img_rel_ro()) {
+      // Process .data.img.rel.ro roots before resuming mutator threads
+      // to let them read from that section without read barriers.
+      // TODO: Duplicate interns referenced by the .data.img.rel.ro sections are now pointing
+      // outside the associated app image spaces and the `ClassLinker::OatFileRelRoRoots` records
+      // their app image addresses. For those entries that point to evacuated regions, we should
+      // record their app image versions as the forwarding address in order to collect the
+      // non-image copies. Once all such entries are processed and removed, we can make the
+      // `.data.img.rel.ro` read-only again. To keep things clean in the `InternTable`, we should
+      // move associated intern table entries to the intern sets associated with those app images.
+      runtime->GetClassLinker()->VisitOatFileRelRoRoots(concurrent_copying_);
+    }
   }
 
  private:
@@ -759,8 +778,11 @@ void ConcurrentCopying::FlipThreadRoots() {
   ThreadFlipVisitor thread_flip_visitor(this, heap_->use_tlab_);
   FlipCallback flip_callback(this);
 
-  Runtime::Current()->GetThreadList()->FlipThreadRoots(
-      &thread_flip_visitor, &flip_callback, this, GetHeap()->GetGcPauseListener());
+  Runtime::Current()->GetThreadList()->FlipThreadRoots(&thread_flip_visitor,
+                                                       &flip_callback,
+                                                       this,
+                                                       GetHeap()->GetGcPauseListener(),
+                                                       /*in_flip_critical_section=*/true);
 
   is_asserting_to_space_invariant_ = true;
   QuasiAtomic::ThreadFenceForConstructor();  // TODO: Remove?
@@ -932,7 +954,7 @@ class ConcurrentCopying::CaptureRootsForMarkingVisitor : public RootVisitor {
   void VisitRoots(mirror::Object*** roots,
                   size_t count,
                   [[maybe_unused]] const RootInfo& info) override
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
     for (size_t i = 0; i < count; ++i) {
       mirror::Object** root = roots[i];
       mirror::Object* ref = *root;
@@ -945,7 +967,7 @@ class ConcurrentCopying::CaptureRootsForMarkingVisitor : public RootVisitor {
   void VisitRoots(mirror::CompressedReference<mirror::Object>** roots,
                   size_t count,
                   [[maybe_unused]] const RootInfo& info) override
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
     for (size_t i = 0; i < count; ++i) {
       mirror::CompressedReference<mirror::Object>* const root = roots[i];
       if (!root->IsNull()) {
@@ -989,6 +1011,13 @@ class ConcurrentCopying::RevokeThreadLocalMarkStackCheckpoint : public Closure {
     // Disable weak ref access.
     if (disable_weak_ref_access_) {
       thread->SetWeakRefAccessEnabled(false);
+      if (com::android::art::flags::weak_const_string()) {
+        // After disabling weak ref access for all threads and exhausing the mark stack again,
+        // mutators must not be able to reach any unmarked object. Clear the interpreter cache
+        // to remove possible references to unmarked weak interns. Attempts to retrieve them
+        // from the `InternTable` shall block until we enable weak reference access again.
+        thread->GetInterpreterCache()->Clear(thread);
+      }
     }
     // If thread is a running mutator, then act on behalf of the garbage collector.
     // See the code in ThreadList::RunCheckpoint.
@@ -1115,17 +1144,15 @@ class ConcurrentCopying::ComputeLiveBytesAndMarkRefFieldsVisitor {
     }
   }
 
-  void VisitRootIfNonNull(mirror::CompressedReference<mirror::Object>* root) const
-      ALWAYS_INLINE
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+  void VisitRootIfNonNull(mirror::CompressedReference<mirror::Object>* root) const ALWAYS_INLINE
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
     if (!root->IsNull()) {
       VisitRoot(root);
     }
   }
 
-  void VisitRoot(mirror::CompressedReference<mirror::Object>* root) const
-      ALWAYS_INLINE
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+  void VisitRoot(mirror::CompressedReference<mirror::Object>* root) const ALWAYS_INLINE
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
     CheckReference(root->AsMirrorPtr());
   }
 
@@ -1135,7 +1162,7 @@ class ConcurrentCopying::ComputeLiveBytesAndMarkRefFieldsVisitor {
 
  private:
   void CheckReference(mirror::Object* ref) const
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
     if (ref == nullptr) {
       // Nothing to do.
       return;
@@ -1266,11 +1293,13 @@ void ConcurrentCopying::PushOntoLocalMarkStack(mirror::Object* ref) {
 }
 
 void ConcurrentCopying::ProcessMarkStackForMarkingAndComputeLiveBytes() {
+  ReaderMutexLock heap_bitmap_mu(thread_running_gc_, *Locks::heap_bitmap_lock_);
   // Process thread-local mark stack containing thread roots
   ProcessThreadLocalMarkStacks(/* disable_weak_ref_access */ false,
                                /* checkpoint_callback */ nullptr,
                                [this] (mirror::Object* ref)
-                                   REQUIRES_SHARED(Locks::mutator_lock_) {
+                                    REQUIRES_SHARED(Locks::mutator_lock_,
+                                                    Locks::heap_bitmap_lock_) {
                                  AddLiveBytesAndScanRef(ref);
                                });
   {
@@ -1390,7 +1419,7 @@ void ConcurrentCopying::MarkingPhase() {
       if (table != nullptr) {
         table->VisitObjects(ImmuneSpaceCaptureRefsVisitor::Callback, &visitor);
       } else {
-        WriterMutexLock rmu(Thread::Current(), *Locks::heap_bitmap_lock_);
+        WriterMutexLock rmu(self, *Locks::heap_bitmap_lock_);
         card_table->Scan<false>(
             live_bitmap,
             space->Begin(),
@@ -1404,12 +1433,14 @@ void ConcurrentCopying::MarkingPhase() {
   {
     TimingLogger::ScopedTiming split2("VisitConcurrentRoots", GetTimings());
     CaptureRootsForMarkingVisitor visitor(this, self);
+    ReaderMutexLock rmu(self, *Locks::heap_bitmap_lock_);
     Runtime::Current()->VisitConcurrentRoots(&visitor, kVisitRootFlagAllRoots);
   }
   {
     // TODO: don't visit the transaction roots if it's not active.
     TimingLogger::ScopedTiming split2("VisitNonThreadRoots", GetTimings());
     CaptureRootsForMarkingVisitor visitor(this, self);
+    ReaderMutexLock rmu(self, *Locks::heap_bitmap_lock_);
     Runtime::Current()->VisitNonThreadRoots(&visitor);
   }
   // Capture thread roots
@@ -1462,7 +1493,7 @@ void ConcurrentCopying::CopyingPhase() {
       LOG(INFO) << "GC ScanCardsForSpace";
     }
     TimingLogger::ScopedTiming split2("ScanCardsForSpace", GetTimings());
-    WriterMutexLock rmu(Thread::Current(), *Locks::heap_bitmap_lock_);
+    WriterMutexLock rmu(self, *Locks::heap_bitmap_lock_);
     CHECK(!done_scanning_.load(std::memory_order_relaxed));
     if (kIsDebugBuild) {
       // Leave some time for mutators to race ahead to try and find races between the GC card
@@ -1562,7 +1593,7 @@ void ConcurrentCopying::CopyingPhase() {
       if (kUseBakerReadBarrier && kGrayDirtyImmuneObjects && table != nullptr) {
         table->VisitObjects(ImmuneSpaceScanObjVisitor::Callback, &visitor);
       } else {
-        WriterMutexLock rmu(Thread::Current(), *Locks::heap_bitmap_lock_);
+        WriterMutexLock rmu(self, *Locks::heap_bitmap_lock_);
         card_table->Scan<false>(
             live_bitmap,
             space->Begin(),
@@ -1585,7 +1616,7 @@ void ConcurrentCopying::CopyingPhase() {
     // Make sure no mutators are in the middle of marking an immune object before un-graying
     // (blackening) immune objects.
     IssueEmptyCheckpoint();
-    MutexLock mu(Thread::Current(), immune_gray_stack_lock_);
+    MutexLock mu(self, immune_gray_stack_lock_);
     if (kVerboseMode) {
       LOG(INFO) << "immune gray stack size=" << immune_gray_stack_.size();
     }
@@ -1600,6 +1631,7 @@ void ConcurrentCopying::CopyingPhase() {
 
   {
     TimingLogger::ScopedTiming split2("VisitConcurrentRoots", GetTimings());
+    WriterMutexLock rmu(self, *Locks::heap_bitmap_lock_);
     Runtime::Current()->VisitConcurrentRoots(this, kVisitRootFlagAllRoots);
   }
   {
@@ -1730,7 +1762,9 @@ class ConcurrentCopying::DisableMarkingCheckpoint : public Closure {
            thread->IsSuspended() ||
            thread->GetState() == ThreadState::kWaitingPerformingGc)
         << thread->GetState() << " thread " << thread << " self " << self;
-    thread->GetInterpreterCache()->Clear(thread);
+    if (!com::android::art::flags::weak_const_string()) {
+      thread->GetInterpreterCache()->Clear(thread);
+    }
     // Disable the thread-local is_gc_marking flag.
     // Note a thread that has just started right before this checkpoint may have already this flag
     // set to false, which is ok.
@@ -2069,10 +2103,12 @@ void ConcurrentCopying::RevokeThreadLocalMarkStacks(bool disable_weak_ref_access
                                                     Closure* checkpoint_callback) {
   Thread* self = Thread::Current();
   Locks::mutator_lock_->AssertSharedHeld(self);
+  Locks::heap_bitmap_lock_->AssertSharedHeld(self);
   ThreadList* thread_list = Runtime::Current()->GetThreadList();
   RevokeThreadLocalMarkStackCheckpoint check_point(this, disable_weak_ref_access);
   if (disable_weak_ref_access) {
     // We're the only thread that could possibly ask for exclusive access here.
+    Locks::heap_bitmap_lock_->SharedUnlock(self);
     Locks::mutator_lock_->SharedUnlock(self);
     {
       ScopedPause pause(this);
@@ -2083,6 +2119,7 @@ void ConcurrentCopying::RevokeThreadLocalMarkStacks(bool disable_weak_ref_access
       }
     }
     Locks::mutator_lock_->SharedLock(self);
+    Locks::heap_bitmap_lock_->SharedLock(self);
   } else {
     gc_barrier_->Init(self, 0);
     size_t barrier_count = thread_list->RunCheckpoint(&check_point, checkpoint_callback);
@@ -2091,12 +2128,14 @@ void ConcurrentCopying::RevokeThreadLocalMarkStacks(bool disable_weak_ref_access
     if (barrier_count == 0) {
       return;
     }
+    Locks::heap_bitmap_lock_->SharedUnlock(self);
     Locks::mutator_lock_->SharedUnlock(self);
     {
       ScopedThreadStateChange tsc(self, ThreadState::kWaitingForCheckPointsToRun);
       gc_barrier_->Increment(self, barrier_count);
     }
     Locks::mutator_lock_->SharedLock(self);
+    Locks::heap_bitmap_lock_->SharedLock(self);
   }
 }
 
@@ -2136,12 +2175,15 @@ bool ConcurrentCopying::ProcessMarkStackOnce() {
   MarkStackMode mark_stack_mode = mark_stack_mode_.load(std::memory_order_acquire);
   if (mark_stack_mode == kMarkStackModeThreadLocal) {
     // Process the thread-local mark stacks and the GC mark stack.
-    count += ProcessThreadLocalMarkStacks(/* disable_weak_ref_access= */ false,
-                                          /* checkpoint_callback= */ nullptr,
-                                          [this] (mirror::Object* ref)
-                                              REQUIRES_SHARED(Locks::mutator_lock_) {
-                                            ProcessMarkStackRef(ref);
-                                          });
+    {
+      ReaderMutexLock heap_bitmap_mu(self, *Locks::heap_bitmap_lock_);
+      count += ProcessThreadLocalMarkStacks(/* disable_weak_ref_access= */ false,
+                                            /* checkpoint_callback= */ nullptr,
+                                            [this] (mirror::Object* ref)
+                                                REQUIRES_SHARED(Locks::mutator_lock_) {
+                                              ProcessMarkStackRef(ref);
+                                            });
+    }
     while (!gc_mark_stack_->IsEmpty()) {
       mirror::Object* to_ref = gc_mark_stack_->PopBack();
       ProcessMarkStackRef(to_ref);
@@ -2424,12 +2466,14 @@ void ConcurrentCopying::SwitchToSharedMarkStackMode() {
   DisableWeakRefAccessCallback dwrac(this);
   // Process the thread local mark stacks one last time after switching to the shared mark stack
   // mode and disable weak ref accesses.
-  ProcessThreadLocalMarkStacks(/* disable_weak_ref_access= */ true,
-                               &dwrac,
-                               [this] (mirror::Object* ref)
-                                   REQUIRES_SHARED(Locks::mutator_lock_) {
-                                 ProcessMarkStackRef(ref);
-                               });
+  {
+    ReaderMutexLock heap_bitmap_mu(self, *Locks::heap_bitmap_lock_);
+    ProcessThreadLocalMarkStacks(/* disable_weak_ref_access= */ true,
+                                 &dwrac,
+                                 [this](mirror::Object* ref) REQUIRES_SHARED(Locks::mutator_lock_) {
+                                   ProcessMarkStackRef(ref);
+                                 });
+  }
   if (kVerboseMode) {
     LOG(INFO) << "Switched to shared mark stack mode and disabled weak ref access";
   }
@@ -2456,6 +2500,7 @@ void ConcurrentCopying::CheckEmptyMarkStack() {
   MarkStackMode mark_stack_mode = mark_stack_mode_.load(std::memory_order_acquire);
   if (mark_stack_mode == kMarkStackModeThreadLocal) {
     // Thread-local mark stack mode.
+    ReaderMutexLock heap_bitmap_mu(self, *Locks::heap_bitmap_lock_);
     RevokeThreadLocalMarkStacks(false, nullptr);
     MutexLock mu(thread_running_gc_, mark_stack_lock_);
     if (!revoked_mark_stacks_.empty()) {
@@ -2677,6 +2722,18 @@ void ConcurrentCopying::ReclaimPhase() {
   // access the object classes in the from space for dead objects.
   {
     WriterMutexLock mu(self, *Locks::heap_bitmap_lock_);
+    for (space::ContinuousSpace* space : immune_spaces_.GetSpaces()) {
+      DCHECK(space->IsImageSpace() || space->IsZygoteSpace());
+      accounting::ModUnionTable* table = heap_->FindModUnionTableFromSpace(space);
+      if (table != nullptr) {
+        if (kUseBakerReadBarrier && kFilterModUnionCards) {
+          // If we are filtering cards, which calls UpdateAndMarkReferences, then
+          // we also need to update cached references.
+          table->FilterCards();
+          table->UpdateCachedReferences(this);
+        }
+      }
+    }
     Sweep(/* swap_bitmaps= */ false);
     SwapBitmaps();
     heap_->UnBindBitmaps();
@@ -2836,6 +2893,7 @@ void ConcurrentCopying::AssertToSpaceInvariant(mirror::Object* obj,
         }
         // Remove memory protection from the region space and log debugging information.
         region_space_->Unprotect();
+        ReaderMutexLock mu(Thread::Current(), *Locks::heap_bitmap_lock_);
         LOG(FATAL_WITHOUT_ABORT) << DumpHeapReference(obj, offset, ref);
         if (obj != nullptr) {
           LogFromSpaceRefHolder(obj, offset);
@@ -2946,8 +3004,9 @@ void ConcurrentCopying::AssertToSpaceInvariant(GcRootSource* gc_root_source,
           // No info.
         } else if (gc_root_source->HasArtField()) {
           ArtField* field = gc_root_source->GetArtField();
-          LOG(FATAL_WITHOUT_ABORT) << "gc root in field " << field << " "
-                                   << ArtField::PrettyField(field);
+          LOG(FATAL_WITHOUT_ABORT)
+              << "gc root in field " << field << " "
+              << ArtField::PrettyField(field, field->GetDeclaringClassDeprecated());
           RootPrinter root_printer;
           field->VisitRoots(root_printer);
         } else if (gc_root_source->HasArtMethod()) {
@@ -3698,18 +3757,7 @@ void ConcurrentCopying::FinishPhase() {
       WriterMutexLock mu2(self, *Locks::heap_bitmap_lock_);
       heap_->ClearMarkedObjects(should_eagerly_release_memory);
     }
-    if (kUseBakerReadBarrier && kFilterModUnionCards) {
-      TimingLogger::ScopedTiming split("FilterModUnionCards", GetTimings());
-      ReaderMutexLock mu2(self, *Locks::heap_bitmap_lock_);
-      for (space::ContinuousSpace* space : immune_spaces_.GetSpaces()) {
-        DCHECK(space->IsImageSpace() || space->IsZygoteSpace());
-        accounting::ModUnionTable* table = heap_->FindModUnionTableFromSpace(space);
-        // Filter out cards that don't need to be set.
-        if (table != nullptr) {
-          table->FilterCards();
-        }
-      }
-    }
+
     if (kUseBakerReadBarrier) {
       TimingLogger::ScopedTiming split("EmptyRBMarkBitStack", GetTimings());
       DCHECK(rb_mark_bit_stack_ != nullptr);
@@ -3768,7 +3816,7 @@ void ConcurrentCopying::DelayReferenceReferent(ObjPtr<mirror::Class> klass,
 
 void ConcurrentCopying::ProcessReferences(Thread* self) {
   // We don't really need to lock the heap bitmap lock as we use CAS to mark in bitmaps.
-  WriterMutexLock mu(self, *Locks::heap_bitmap_lock_);
+  ReaderMutexLock mu(self, *Locks::heap_bitmap_lock_);
   GetHeap()->GetReferenceProcessor()->ProcessReferences(self, GetTimings());
 }
 

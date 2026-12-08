@@ -27,49 +27,26 @@ import re
 import subprocess
 import sys
 import zipfile
-import knownfailures
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from fcntl import lockf, LOCK_EX, LOCK_NB
-from importlib.machinery import SourceFileLoader
+import importlib.util
 from os import environ, getcwd
 from os.path import relpath
 from pathlib import Path
-from shutil import copytree, rmtree
+from shutil import copytree, move, rmtree, which
 from subprocess import STDOUT, PIPE, run
-from tempfile import TemporaryDirectory, NamedTemporaryFile
-from typing import Dict, List, Union, Set, Optional, Any
+from tempfile import TemporaryDirectory
+from typing import Dict, List, Union, Optional, Any
 from multiprocessing import cpu_count
+import threading
+import traceback
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-from globals import BOOTCLASSPATH
-
-USE_RBE = 100  # Percentage of tests that can use RBE (between 0 and 100)
-
+_fork_lock = threading.Lock()
 lock_file = None  # Keep alive as long as this process is alive.
-
-RBE_COMPARE = False  # Debugging: Check that RBE and local output are identical.
-
-RBE_D8_DISABLED_FOR = {
-  "952-invoke-custom",        # b/228312861: RBE uses wrong inputs.
-  "979-const-method-handle",  # b/228312861: RBE uses wrong inputs.
-}
-
-TRADEFED_VARIANTS = [
-    ["--baseline"],
-    ["--interpreter"],
-    ["--interp-ac"],
-    ["--jit", "--debuggable"],
-    ["--jit"],
-    ["--optimizing", "--debuggable"],
-    ["--optimizing"],
-    ["--speed-profile"],
-]
-
-TRADEFED_CTS_TESTS = {
-    "048-reflect-v8",
-    "018-stack-overflow",
-}
 
 # Debug option. Report commands that are taking a lot of user CPU time.
 REPORT_SLOW_COMMANDS = False
@@ -81,15 +58,20 @@ class BuildTestContext:
     self.systemmodule = args.systemmodule.absolute()
     self.test_name = test_dir.name
     self.test_dir = test_dir.absolute()
-    self.mode = args.mode
-    self.jvm = (self.mode == "jvm")
-    self.host = (self.mode == "host")
-    self.target = (self.mode == "target")
-    assert self.jvm or self.host or self.target
+    self.modes = {"host", "target", "jvm"}
+    self.is_forked_child = False
 
-    self.java_home = Path(os.environ.get("JAVA_HOME")).absolute()
-    self.java_path = self.java_home / "bin/java"
-    self.javac_path = self.java_home / "bin/javac"
+    java_home_env = os.environ.get("JAVA_HOME")
+    if java_home_env and (Path(java_home_env) / "bin" / "javac").exists():
+      self.java_home = Path(java_home_env).absolute()
+      self.java_path = self.java_home / "bin/java"
+      self.javac_path = self.java_home / "bin/javac"
+    else:
+      self.java_home = None
+      java_which = which("java")
+      javac_which = which("javac")
+      self.java_path = Path(java_which).absolute() if java_which else Path("java")
+      self.javac_path = Path(javac_which).absolute() if javac_which else Path("javac")
     self.javac_args = "-g -Xlint:-options"
 
     # Helper functions to execute tools.
@@ -98,24 +80,25 @@ class BuildTestContext:
     self.jasmin = functools.partial(self.run, args.jasmin.absolute())
     self.javac = functools.partial(self.run, self.javac_path)
     self.smali_path = args.smali.absolute()
-    self.rbe_rewrapper = args.rewrapper.absolute()
     self.smali = functools.partial(self.run, args.smali.absolute())
     self.soong_zip = functools.partial(self.run, args.soong_zip.absolute())
     self.zipalign = functools.partial(self.run, args.zipalign.absolute())
     if args.hiddenapi:
       self.hiddenapi = functools.partial(self.run, args.hiddenapi.absolute())
 
-    # RBE wrapper for some of the tools.
-    if "RBE_server_address" in os.environ and USE_RBE > (hash(self.test_name) % 100):
-      self.rbe_exec_root = os.environ.get("RBE_exec_root")
-
-      # TODO(b/307932183) Regression: RBE produces wrong output for D8 in ART
-      disable_d8 = any((self.test_dir / n).exists() for n in ["classes", "src2", "src-art"])
-
-      if self.test_name not in RBE_D8_DISABLED_FOR and not disable_d8:
-        self.d8 = functools.partial(self.rbe_d8, args.d8.absolute())
-      self.javac = functools.partial(self.rbe_javac, self.javac_path)
-      self.smali = functools.partial(self.rbe_smali, args.smali.absolute())
+    bin_dir = self.test_dir.parent.parent / "bin"
+    path_entries = [str(bin_dir)]
+    path_tools = self.android_build_top / "prebuilts/build-tools/path/linux-x86"
+    if path_tools.exists():
+      path_entries.append(str(path_tools))
+    bin_tools = self.android_build_top / "prebuilts/build-tools/linux-x86/bin"
+    if bin_tools.exists():
+      path_entries.append(str(bin_tools))
+    if args.d8:
+      path_entries.append(str(args.d8.parent.absolute()))
+    if self.java_home:
+      path_entries.append(str(self.java_home / "bin"))
+    path_entries.append(os.environ["PATH"])
 
     # Minimal environment needed for bash commands that we execute.
     self.bash_env = {
@@ -124,13 +107,48 @@ class BuildTestContext:
       "JAVA": self.java_path,
       "JAVAC": self.javac_path,
       "JAVAC_ARGS": self.javac_args,
-      "JAVA_HOME": self.java_home,
-      "PATH": os.environ["PATH"],
+      "PATH": ":".join(path_entries),
+      "PYTHON": sys.executable,
+      "PYTHON3": sys.executable,
       "PYTHONDONTWRITEBYTECODE": "1",
       "SMALI": args.smali.absolute(),
       "SOONG_ZIP": args.soong_zip.absolute(),
       "TEST_NAME": self.test_name,
     }
+    if self.java_home:
+      self.bash_env["JAVA_HOME"] = self.java_home
+
+  def check_mode(self, target_mode: str) -> bool:
+    if target_mode not in self.modes:
+      return False
+    if self.modes == {target_mode}:
+      return True
+
+    # We need to specialize (fork)!
+    with _fork_lock:
+      sys.stdout.flush()
+      new_dir = self.test_dir.parent.parent / target_mode / self.test_name
+      assert not new_dir.exists(), new_dir
+      copytree(self.test_dir, new_dir)
+      pid = os.fork()
+      if pid == 0:
+        self.test_dir = new_dir
+        self.modes = {target_mode}
+        self.is_forked_child = True
+        return True
+      else:
+        self.modes = self.modes - {target_mode}
+        _, status = os.waitpid(pid, 0)
+        if status != 0:
+          raise Exception(f"Child process (pid {pid}) exited with non-zero status {status}")
+        return False
+
+  def is_jvm(self):
+    return self.check_mode("jvm")
+  def is_host(self):
+    return self.check_mode("host")
+  def is_target(self):
+    return self.check_mode("target")
 
   def bash(self, cmd):
     return subprocess.run(cmd,
@@ -148,8 +166,6 @@ class BuildTestContext:
       cmd += ["/bin/bash"]
     cmd += [executable]
     cmd += args
-    env = self.bash_env
-    env.update({k: v for k, v in os.environ.items() if k.startswith("RBE_")})
     # Make paths relative as otherwise we could create too long command line.
     for i, arg in enumerate(cmd):
       if isinstance(arg, pathlib.Path):
@@ -179,77 +195,23 @@ class BuildTestContext:
                       p.returncode, " ".join(map(str, cmd)), p.stdout))
     return p
 
-  def rbe_wrap(self, args, inputs: Set[pathlib.Path]=None):
-    with NamedTemporaryFile(mode="w+t") as input_list:
-      inputs = inputs or set()
-      for i in inputs:
-        assert i.exists(), i
-      for i, arg in enumerate(args):
-        if isinstance(arg, pathlib.Path):
-          assert arg.absolute(), arg
-          inputs.add(arg)
-        elif isinstance(arg, list):
-          assert all(p.absolute() for p in arg), arg
-          inputs.update(arg)
-      input_list.writelines([relpath(i, self.rbe_exec_root)+"\n" for i in inputs])
-      input_list.flush()
-      dbg_args = ["-compare", "-num_local_reruns=1", "-num_remote_reruns=1"] if RBE_COMPARE else []
-      return self.run(self.rbe_rewrapper, [
-        "--platform=" + os.environ["RBE_platform"],
-        "--input_list_paths=" + input_list.name,
-      ] + dbg_args + args)
+  def build(self):
+    try:
+      self._do_build()
+    except Exception:
+      if self.is_forked_child:
+        traceback.print_exc()
+        os._exit(1)
+      raise
+    if self.is_forked_child:
+      os._exit(0)
 
-  def rbe_javac(self, javac_path:Path, args):
-    output = relpath(Path(args[args.index("-d") + 1]), self.rbe_exec_root)
-    return self.rbe_wrap(["--output_directories", output, javac_path] + args)
-
-  def rbe_d8(self, d8_path:Path, args):
-    inputs = set([d8_path.parent.parent / "framework/d8.jar"])
-    output = relpath(Path(args[args.index("--output") + 1]), self.rbe_exec_root)
-    return self.rbe_wrap([
-      "--output_files" if output.endswith(".jar") else "--output_directories", output,
-      "--toolchain_inputs=prebuilts/jdk/jdk21/linux-x86/bin/java",
-      d8_path] + args, inputs)
-
-  def rbe_smali(self, smali_path:Path, args):
-    # The output of smali is non-deterministic, so create wrapper script,
-    # which runs D8 on the output to normalize it.
-    api = args[args.index("--api") + 1]
-    output = Path(args[args.index("--output") + 1])
-    wrapper = output.with_suffix(".sh")
-    wrapper.write_text('''
-      set -e
-      {smali} $@
-      mkdir dex_normalize
-      {d8} --min-api {api} --output dex_normalize {output}
-      cp dex_normalize/classes.dex {output}
-      rm -rf dex_normalize
-    '''.strip().format(
-      smali=relpath(self.smali_path, self.test_dir),
-      d8=relpath(self.d8_path, self.test_dir),
-      api=api,
-      output=relpath(output, self.test_dir),
-    ))
-
-    inputs = set([
-      wrapper,
-      self.smali_path,
-      self.smali_path.parent.parent / "framework/android-smali.jar",
-      self.d8_path,
-      self.d8_path.parent.parent / "framework/d8.jar",
-    ])
-    res = self.rbe_wrap([
-      "--output_files", relpath(output, self.rbe_exec_root),
-      "--toolchain_inputs=prebuilts/jdk/jdk21/linux-x86/bin/java",
-      "/bin/bash", wrapper] + args, inputs)
-    wrapper.unlink()
-    return res
-
-  def build(self) -> None:
+  def _do_build(self):
     script = self.test_dir / "build.py"
     if script.exists():
-      module = SourceFileLoader("build_" + self.test_name,
-                                str(script)).load_module()
+      spec = importlib.util.spec_from_file_location("build_" + self.test_name, script)
+      module = importlib.util.module_from_spec(spec)
+      spec.loader.exec_module(module)
       module.build(self)
     else:
       self.default_build()
@@ -282,9 +244,9 @@ class BuildTestContext:
         path = pathlib.Path(filename)
         return path if path.is_absolute() else (self.test_dir / path)
 
-    need_dex = (self.host or self.target) if need_dex is None else need_dex
+    need_dex = (not self.is_jvm()) if need_dex is None else need_dex
 
-    if self.jvm:
+    if self.is_jvm():
       # No desugaring on jvm because it supports the latest functionality.
       use_desugar = False
 
@@ -315,13 +277,13 @@ class BuildTestContext:
           tmp_file = Path(tmp_dir) / "aligned.zip"
           self.zipalign(["-f", str(zip_align_bytes), zip_target, tmp_file])
           # replace original zip target with our temp file.
-          tmp_file.rename(zip_target)
+          move(tmp_file, zip_target)
 
 
     def make_jasmin(dst_dir: Path, src_dir: Path) -> Optional[Path]:
       if not use_jasmin or not src_dir.exists():
         return None  # No sources to compile.
-      dst_dir.mkdir()
+      dst_dir.mkdir(exist_ok=True)
       self.jasmin(["-d", dst_dir] + sorted(src_dir.glob("**/*.j")))
       return dst_dir
 
@@ -340,15 +302,13 @@ class BuildTestContext:
       args = self.javac_args.split(" ") + javac_args
       args += ["-implicit:none", "-encoding", "utf8", "-d", dst_dir]
       args += ["-source", javac_source_arg, "-target", javac_target_arg]
-      if not self.jvm:
-        # Use the bootclasspath/system module that contains libcore classes
-        if float(javac_target_arg) < 17.0:
-          args += ["-bootclasspath", self.bootclasspath]
-        else:
-          module_zip = Path(self.systemmodule)
-          module_dir = module_zip.parent / module_zip.stem
-          zipfile.ZipFile(module_zip, "r").extractall(module_dir)
-          args += ["--system", module_dir]
+      # Use the bootclasspath/system module that contains libcore classes across all modes
+      if float(javac_target_arg) < 17.0:
+        args += ["-bootclasspath", self.bootclasspath]
+      else:
+        module_zip = Path(self.systemmodule)
+        module_dir = module_zip.parent / module_zip.stem
+        args += ["--system", module_dir]
       if javac_classpath:
         args += ["-classpath", javac_classpath]
       for src_dir in src_dirs:
@@ -381,7 +341,7 @@ class BuildTestContext:
       dst_dex = Path(src_dir.name + ".dex")
       with TemporaryDirectory() as tmp_dir:
         zipfile.ZipFile(dst_jar, "r").extractall(tmp_dir)
-        (Path(tmp_dir) / "classes.dex").rename(dst_dex)
+        move(Path(tmp_dir) / "classes.dex", dst_dex)
 
     # Merge all the dex files.
     # Skip non-existing files, but at least 1 file must exist.
@@ -436,7 +396,7 @@ class BuildTestContext:
     # used by the other src-* sources we compile here but everything needed to
     # compile the other src-* sources should be present in src/ (and jasmin*/).
     extra_srcs = ["src-multidex", "src-aotex", "src-bcpex", "src-ex"]
-    replacement_srcs = ["src2", "src-ex2"] + ([] if self.jvm else ["src-art"])
+    replacement_srcs = ["src2", "src-ex2"] + ([] if self.is_jvm() else ["src-art"])
     if (Path("src").exists() and
         any(Path(p).exists() for p in extra_srcs + replacement_srcs)):
       make_java(Path("classes-tmp-all"), Path("src"), *map(Path, extra_srcs))
@@ -456,7 +416,7 @@ class BuildTestContext:
 
     make_java(Path("classes"), Path("src"))
 
-    if not self.jvm:
+    if not self.is_jvm():
       # Do not attempt to build src-art directories on jvm,
       # since it would fail without libcore.
       make_java(Path("classes"), Path("src-art"))
@@ -534,7 +494,7 @@ class BuildTestContext:
         make_hiddenapi(Path("classes.dex"))
 
     # Clean up intermediate files.
-    if self.target or self.host:
+    if not self.is_jvm():
       for f in self.test_dir.glob("**/*.class"):
         f.unlink()
     if delete_srcs and "-checker-" not in self.test_name:
@@ -549,166 +509,13 @@ class BuildTestContext:
       else:
         zip(Path(self.test_name + ".jar"), Path("classes.dex"))
 
-# Create bash script that compiles the boot image on device.
-# This is currently only used for eng-prod testing (which is different
-# to the local and LUCI code paths that use buildbot-sync.sh script).
-def create_setup_script(bitness, isa):
-  assert bitness in {32, 64}
-  out = "/data/local/tmp/art/apex/art_boot_images"
-  jar = BOOTCLASSPATH
-  cmd = [
-    f"/apex/com.android.art/bin/{'dex2oat64' if bitness == 64 else 'dex2oat32'}",
-    "--runtime-arg", f"-Xbootclasspath:{':'.join(jar)}",
-    "--runtime-arg", f"-Xbootclasspath-locations:{':'.join(jar)}",
-  ] + [f"--dex-file={j}" for j in jar] + [f"--dex-location={j}" for j in jar] + [
-    f"--instruction-set={isa}",
-    "--base=0x70000000",
-    "--compiler-filter=speed-profile",
-    "--profile-file=/apex/com.android.art/etc/boot-image.prof",
-    "--avoid-storing-invocation",
-    "--generate-debug-info",
-    "--generate-build-id",
-    "--image-format=lz4hc",
-    "--strip",
-    "--android-root=out/empty",
-    f"--image={out}/{isa}/boot.art",
-    f"--oat-file={out}/{isa}/boot.oat",
-  ]
-  return [
-    "su root setenforce 0",
-    f"rm -rf {out}/{isa}",
-    f"mkdir -p {out}/{isa}",
-    " ".join(cmd),
-  ]
-
-# Create bash scripts that can fully execute the run tests.
-# This can be used in CI to execute the tests without running `testrunner.py`.
-# This takes into account any custom behaviour defined in per-test `run.py`.
-# We generate distinct scripts for all of the pre-defined variants.
-def create_ci_runner_scripts(out, mode, test_names, bitness, isa, root, tags) -> List[Dict[str, Any]]:
-  assert bitness in {32, 64}
-  DEVICE_DIR = Path("/data/local/tmp/art")
-  out.mkdir(parents=True, exist_ok=True)
-  old_files = set(Path(out).glob("*/*.sh"))
-
-  if root:
-    # Very simple wrapper to isolate the test execution.
-    # It is not full/proper chroot, and uses simpler solution for now.
-    # It runs in 'unshare' to make the mount points independent for this process
-    # (which applies only to this process, so there is no unmount needed later).
-    wrapper1 = out / f"wrapper1.{isa}.sh"
-    wrapper1.write_text("\n".join([
-      "#!/bin/sh",
-      "set -e",
-      f"su root unshare --mount sh {DEVICE_DIR}/wrapper2.{isa}.sh $@",
-    ]))
-
-    # Inner wrapper - keep most of the file system as-is and bind-mount only the ART apex.
-    wrapper2 = out / f"wrapper2.{isa}.sh"
-    wrapper2.write_text("\n".join([
-      "#!/bin/sh",
-      "set -e",
-      f"mount --bind {DEVICE_DIR}/apex/com.android.art /apex/com.android.art",
-      "sh $@",
-    ]))
-    wrap = ["sh", f"{DEVICE_DIR}/{wrapper1.name}"]
-  else:
-    # All tests need signal_dumper to handle timeouts and backtraces.
-    wrapper = out / f"wrapper.{isa}.sh"
-    wrapper.write_text("\n".join([
-      "#!/bin/sh",
-      "set -e",
-      F"export PATH=$PATH:{DEVICE_DIR}/apex/com.android.art/bin",
-      "sh $@",
-    ]))
-    wrap = ["sh", f"{DEVICE_DIR}/{wrapper.name}"]
-
-  setup = out / f"setup.{isa}.sh"
-  setup_script = [
-    "#!/bin/sh",
-    "set -e",
-  ] + create_setup_script(bitness, isa)
-  setup.write_text("\n".join(setup_script))
-
-  skip = knownfailures.TRADEFED
-  if not root:
-    skip = skip | knownfailures.TRADEFED_NO_ROOT
-  test_names = list(set(test_names) - skip)
-  if not test_names:
-    return {}
-
-  python = sys.executable
-  script = 'art/test/testrunner/testrunner.py'
-  envs = {
-    "ANDROID_BUILD_TOP": str(Path(getcwd()).absolute()),
-    "ART_TEST_RUN_FROM_SOONG": "true",
-    "TARGET_ARCH": isa,
-    "TMPDIR": Path(getcwd()) / "tmp",
-  }
-  for variant in TRADEFED_VARIANTS:
-    args = [
-      f"--run-test-option=--create-runner={out}",
-      f"-j={cpu_count()}",
-      f"--{mode}",
-      f"--{bitness}",
-    ] + variant
-    if root:
-      args += ["--debug"]
-    else:
-      args += ["--ndebug"]
-    run([python, script] + args + test_names, env=envs, check=True)
-
-  prefix = f"run-test-{isa}" + ("-root" if root else "-no-root")
-
-  def make_setup() -> Dict[str, Any]:
-    name = f"{prefix}.setup#compile-boot-image"
-    cmds: List[Dict[str, Any]] = []
-    cmds.append({"kind": "push", "args": ["../apex/com.android.art", f"{DEVICE_DIR}/apex/com.android.art"]})
-    if root:
-      cmds.append({"kind": "push", "args": [f"{wrapper1.name}", f"{DEVICE_DIR}/{wrapper1.name}"]})
-      cmds.append({"kind": "push", "args": [f"{wrapper2.name}", f"{DEVICE_DIR}/{wrapper2.name}"]})
-    else:
-      cmds.append({"kind": "push", "args": [f"{wrapper.name}", f"{DEVICE_DIR}/{wrapper.name}"]})
-    cmds.append({"kind": "shell", "args": [f"chmod +x {DEVICE_DIR}/apex/com.android.art/bin/*"]})
-    cmds.append({"kind": "push", "args": [f"{setup.name}", f"{DEVICE_DIR}/{setup.name}"]})
-    cmds.append({"kind": "shell", "args": ["rm", "-rf", f"{DEVICE_DIR}/test"]})
-    cmds.append({"kind": "shell", "args": wrap + [f"{DEVICE_DIR}/{setup.name}"]})
-    return {"name": name, "tags": tags, "cmds": cmds}
-
-  setup = make_setup()
-  tests: List[Dict[str, Any]] = [setup]
-  for runner in sorted(set(Path(out).glob("*/*.sh")) - old_files):
-    test_name = runner.parent.name
-    m = re.search("FULL_TEST_NAME=(.*)", runner.read_text())
-    assert m, f"Can not find full test name of {test_name}"
-    full_name = f"{prefix}.{test_name}#{m.group(1).replace(test_name, "")}"
-    extra_tags: List[str] = []
-    if test_name in TRADEFED_CTS_TESTS:
-      extra_tags += ["cts", "mcts"]
-
-    test_hash = runner.stem
-    target_dir = f"{DEVICE_DIR}/test/{test_hash}"
-    tests.append({
-      "name": full_name,
-      "tags": tags + extra_tags,
-      "deps": [setup["name"]],
-      "cmds": [
-        {"kind": "push", "args": [f"../{mode}/{test_name}", f"{target_dir}"]},
-        {"kind": "push", "args": [str(runner.relative_to(out)), f"{target_dir}/run.sh"]},
-        {"kind": "shell", "args": wrap + [f"{target_dir}/run.sh"]},
-      ],
-    })
-  return tests
-
 # If we build just individual shard, we want to split the work among all the cores,
 # but if the build system builds all shards, we don't want to overload the machine.
 # We don't know which situation we are in, so as simple work-around, we use a lock
 # file to allow only one shard to use multiprocessing at the same time.
-def use_multiprocessing(mode: str) -> bool:
-  if "RBE_server_address" in os.environ:
-    return True
+def use_multiprocessing() -> bool:
   global lock_file
-  lock_path = Path(environ["TMPDIR"]) / ("art-test-run-test-build-py-" + mode)
+  lock_path = Path("/tmp/art-test-run-test-build-py-all.lock")
   lock_file = open(lock_path, "w")
   try:
     lockf(lock_file, LOCK_EX | LOCK_NB)
@@ -719,14 +526,12 @@ def use_multiprocessing(mode: str) -> bool:
 
 def main() -> None:
   parser = ArgumentParser(description=__doc__)
-  parser.add_argument("--out", type=Path, help="Final zip file")
-  parser.add_argument("--mode", choices=["host", "jvm", "target"])
+  parser.add_argument("--out", type=Path, required=True)
   parser.add_argument("--bootclasspath", type=Path)
   parser.add_argument("--systemmodule", type=Path)
   parser.add_argument("--d8", type=Path)
   parser.add_argument("--hiddenapi", type=Path)
   parser.add_argument("--jasmin", type=Path)
-  parser.add_argument("--rewrapper", type=Path)
   parser.add_argument("--smali", type=Path)
   parser.add_argument("--soong_zip", type=Path)
   parser.add_argument("--zipalign", type=Path)
@@ -736,6 +541,13 @@ def main() -> None:
 
   android_build_top = Path(getcwd()).absolute()
   ziproot = args.out.absolute().parent / "zip"
+  bin_dir = ziproot / "bin"
+  bin_dir.mkdir(parents=True, exist_ok=True)
+  for name in ["python", "python3"]:
+    link = bin_dir / name
+    if not link.exists():
+      link.symlink_to(sys.executable)
+
   test_dir_regex = re.compile(args.test_dir_regex) if args.test_dir_regex else re.compile(".*")
   srcdirs = set(s.parents[-4].absolute() for s in args.srcs if test_dir_regex.search(str(s)))
 
@@ -744,11 +556,17 @@ def main() -> None:
   def filter_by_hiddenapi(srcdir: Path) -> bool:
     return (args.hiddenapi != None) == ("hiddenapi" in srcdir.name)
 
+  if args.systemmodule and args.systemmodule.exists():
+    module_zip = args.systemmodule.absolute()
+    module_dir = module_zip.parent / module_zip.stem
+    if not (module_dir / "lib" / "modules").exists():
+      zipfile.ZipFile(module_zip, "r").extractall(module_dir)
+
   # Initialize the test objects.
   # We need to do this before we change the working directory below.
   tests: List[BuildTestContext] = []
   for srcdir in filter(filter_by_hiddenapi, srcdirs):
-    dstdir = ziproot / args.mode / srcdir.name
+    dstdir = ziproot / "all" / srcdir.name
     copytree(srcdir, dstdir)
     tests.append(BuildTestContext(args, android_build_top, dstdir))
 
@@ -757,7 +575,8 @@ def main() -> None:
   with TemporaryDirectory("-do-not-use-cwd") as invalid_tmpdir:
     os.chdir(invalid_tmpdir)
     os.chmod(invalid_tmpdir, 0)
-    with ThreadPoolExecutor(cpu_count() if use_multiprocessing(args.mode) else 1) as pool:
+    max_workers = min(16, cpu_count()) if use_multiprocessing() else 1
+    with ThreadPoolExecutor(max_workers) as pool:
       jobs = {ctx.test_name: pool.submit(ctx.build) for ctx in tests}
       for test_name, job in jobs.items():
         try:
@@ -765,30 +584,20 @@ def main() -> None:
         except Exception as e:
           raise Exception("Failed to build " + test_name) from e
 
-  if args.mode == "target":
-    os.chdir(android_build_top)
-    test_names = [ctx.test_name for ctx in tests]
-    out = ziproot / "runner"
-    dst = out / args.out.with_suffix(".tests.json").name
-    tests: List[Dict[str, Any]] = []
-    for bitness, isa, adb_tags in [
-        (32, "arm", ["armeabi-v7a"]),
-        (64, "arm64", ["arm64-v8a"]),
-        (32, "x86", ["x86"]),
-        (64, "x86_64", ["x86_64"]),
-      ]:
-      for root, root_tags in [
-        (True, ["root"]),
-        (False, ["no-root"]),
-      ]:
-        tags = adb_tags + root_tags
-        tests += create_ci_runner_scripts(out, args.mode, test_names, bitness, isa, root, tags)
-    dst.write_text(json.dumps(tests, indent=2))
-
+  os.chdir(android_build_top)
+  test_names = [ctx.test_name for ctx in tests]
+  for mode in ["host", "target", "jvm"]:
+    (ziproot / mode).mkdir(parents=True, exist_ok=True)
+    for test_name in test_names:
+      mode_dir = ziproot / mode / test_name
+      if not mode_dir.exists():
+        copytree(ziproot / "all" / test_name, mode_dir)
   # Create the final zip file which contains the content of the temporary directory.
   soong_zip = android_build_top / args.soong_zip
-  zip_file = android_build_top / args.out
-  run([soong_zip, "-L", "0", "-o", zip_file, "-C", ziproot, "-D", ziproot], check=True)
+  dirs = ["host", "target", "jvm"]
+  dir_args = [arg for d in dirs for arg in ("-D", ziproot / d)]
+  run([soong_zip, "-L", "0", "-o", android_build_top / args.out, "-C", ziproot, *dir_args], check=True)
+  rmtree(ziproot, ignore_errors=True)
 
 if __name__ == "__main__":
   main()

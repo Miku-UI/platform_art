@@ -129,6 +129,16 @@ class OatFileAssistant {
     //
     // This is a primary comparator.
     kCustomTargetIsWorseThanCurrent = 5,
+    // Compares the optionality of the app image. Prefer an optional app image, and generate one
+    // if recompiling. Only relevant for profile-based compilation.
+    //
+    // This is a secondary comparator.
+    kComparingAppImageOptionality = 6,
+    // Compares the optionality of the app image. Prefer a (default) required app image, and
+    // generate one if recompiling. Only relevant for profile-based compilation.
+    //
+    // This is a secondary comparator.
+    kComparingAppImageOptionalityReversed = 7,
   };
 
   // Represents the conditions where dexopt should be performed.
@@ -277,7 +287,7 @@ class OatFileAssistant {
   // After this call, no other methods of the OatFileAssistant should be
   // called, because access to the loaded oat file has been taken away from
   // the OatFileAssistant object.
-  std::unique_ptr<OatFile> GetBestOatFile();
+  EXPORT std::unique_ptr<OatFile> GetBestOatFile();
 
   // Computes the optimization status of the given dex file. The result is returned via output
   // parameters.

@@ -149,22 +149,6 @@ TEST_F(ArtToolsTest, EscapeGlob) {
   verify_escape(scratch_path_ + "/[a-z[a-z]][a-z].txt");
 }
 
-TEST_F(ArtToolsTest, PathStartsWith) {
-  EXPECT_TRUE(PathStartsWith("/a/b", "/a"));
-  EXPECT_TRUE(PathStartsWith("/a/b", "/a/"));
-
-  EXPECT_FALSE(PathStartsWith("/a/c", "/a/b"));
-  EXPECT_FALSE(PathStartsWith("/ab", "/a"));
-
-  EXPECT_TRUE(PathStartsWith("/a", "/a"));
-  EXPECT_TRUE(PathStartsWith("/a/", "/a"));
-  EXPECT_TRUE(PathStartsWith("/a", "/a/"));
-
-  EXPECT_TRUE(PathStartsWith("/a", "/"));
-  EXPECT_TRUE(PathStartsWith("/", "/"));
-  EXPECT_FALSE(PathStartsWith("/", "/a"));
-}
-
 class ArtToolsEnsureNoProcessInDirTest : public ArtToolsTest {
  protected:
   void SetUp() override {
@@ -232,7 +216,7 @@ TEST_F(ArtToolsEnsureNoProcessInDirTest, TimesOut) {
   NanoSleep(100'000'000);  // Wait for child processes to exec.
 
   Result<void> result = EnsureNoProcessInDir(related_dir_, /*timeout_ms=*/200, /*try_kill=*/false);
-  EXPECT_FALSE(result.ok());
+  EXPECT_FALSE(result.has_value());
   EXPECT_EQ(result.error().message(), "Some process(es) are still running after 200ms");
 
   // The process should not have exited.

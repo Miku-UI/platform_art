@@ -30,6 +30,7 @@ cc_defaults {
         "artd.cc",
         "file_utils.cc",
         "path_utils.cc",
+        "secure_compilation.cc",
     ],
     header_libs: [
         "art_cmdlineparser_headers",
@@ -44,6 +45,7 @@ cc_defaults {
     static_libs: [
         "artd-aidl-ndk",
         "libfstab",
+        "libcom_android_compos_ffi_cpp_wrapper",
     ],
     target: {
         android: {
@@ -85,6 +87,7 @@ art_cc_defaults {
         "artd_test.cc",
         "file_utils_test.cc",
         "path_utils_test.cc",
+        "secure_compilation_test.cc",
     ],
     device_common_data: [
         ":art-gtest-jars-Main",

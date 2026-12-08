@@ -122,6 +122,90 @@ class DivZeroCheckSlowPathX86_64 : public SlowPathCodeX86_64 {
   DISALLOW_COPY_AND_ASSIGN(DivZeroCheckSlowPathX86_64);
 };
 
+class SharedInvokeInterfaceSlowPathX86_64 : public SlowPathCodeX86_64 {
+ public:
+  // Since this is a deduplicated slow path, any invoke of the deduplicated ones is fine to pass to
+  // the constructor.
+  explicit SharedInvokeInterfaceSlowPathX86_64(HInvokeInterface* invoke)
+      : SlowPathCodeX86_64(invoke) {}
+
+  void EmitNativeCode(CodeGenerator* codegen) override {
+    CodeGeneratorX86_64* x86_64_codegen = down_cast<CodeGeneratorX86_64*>(codegen);
+    __ Bind(GetEntryLabel());
+    // Adjust CFA for this code to account for the pushed return address.
+    __ cfi().AdjustCFAOffset(kX86_64WordSize);
+    x86_64_codegen->GenerateInvokeInterfaceCall(instruction_->AsInvokeInterface(),
+                                                /*branch_with_call=*/ false);
+    __ cfi().AdjustCFAOffset(-static_cast<int>(kX86_64WordSize));
+  }
+
+  static void CheckTempConstraints(HInvokeInterface* invoke) {
+    if (!kIsDebugBuild) {
+      return;
+    }
+
+    // The first temp is the method register.
+    CpuRegister temp = invoke->GetLocations()->GetTemp(0).AsCoreRegister<CpuRegister>();
+    DCHECK(Location::CoreRegister(temp.AsRegister())
+               .Equals(InvokeDexCallingConventionVisitorX86_64().GetMethodLocation()))
+        << Location::CoreRegister(temp.AsRegister()) << " vs "
+        << InvokeDexCallingConventionVisitorX86_64().GetMethodLocation();
+
+    if (invoke->GetHiddenArgumentLoadKind() != MethodLoadKind::kRecursive) {
+      CpuRegister hidden_reg = invoke->GetLocations()->GetTemp(1).AsCoreRegister<CpuRegister>();
+      DCHECK(Location::CoreRegister(hidden_reg.AsRegister()).Equals(Location::CoreRegister(RAX)))
+          << Location::CoreRegister(hidden_reg.AsRegister()) << " vs "
+          << Location::CoreRegister(RAX);
+    }
+  }
+
+  const char* GetDescription() const override { return "SharedInvokeInterfaceSlowPathX86_64"; }
+
+ private:
+  DISALLOW_COPY_AND_ASSIGN(SharedInvokeInterfaceSlowPathX86_64);
+};
+
+class SharedInvokeBssStaticOrDirectSlowPathX86_64 : public SlowPathCodeX86_64 {
+ public:
+  explicit SharedInvokeBssStaticOrDirectSlowPathX86_64(HInvokeStaticOrDirect* invoke)
+      : SlowPathCodeX86_64(invoke) {}
+
+  void EmitNativeCode(CodeGenerator* codegen) override {
+    CodeGeneratorX86_64* x86_64_codegen = down_cast<CodeGeneratorX86_64*>(codegen);
+    __ Bind(GetEntryLabel());
+    // Adjust CFA for this code to account for the pushed return address.
+    __ cfi().AdjustCFAOffset(kX86_64WordSize);
+
+    HInvokeStaticOrDirect* invoke = instruction_->AsInvokeStaticOrDirect();
+    Location method_loc = InvokeDexCallingConventionVisitorX86_64().GetMethodLocation();
+    x86_64_codegen->LoadMethod(invoke->GetMethodLoadKind(), method_loc, invoke);
+
+    __ jmp(
+        Address(method_loc.AsCoreRegister<CpuRegister>(),
+                ArtMethod::EntryPointFromQuickCompiledCodeOffset(kX86_64PointerSize).SizeValue()));
+
+    __ cfi().AdjustCFAOffset(-static_cast<int>(kX86_64WordSize));
+  }
+
+  static void CheckTempConstraints(HInvokeStaticOrDirect* invoke) {
+    if (!kIsDebugBuild) {
+      return;
+    }
+    CpuRegister temp = invoke->GetLocations()->GetTemp(0).AsCoreRegister<CpuRegister>();
+    DCHECK(Location::CoreRegister(temp.AsRegister())
+               .Equals(InvokeDexCallingConventionVisitorX86_64().GetMethodLocation()))
+        << Location::CoreRegister(temp.AsRegister()) << " vs "
+        << InvokeDexCallingConventionVisitorX86_64().GetMethodLocation();
+  }
+
+  const char* GetDescription() const override {
+    return "SharedInvokeBssStaticOrDirectSlowPathX86_64";
+  }
+
+ private:
+  DISALLOW_COPY_AND_ASSIGN(SharedInvokeBssStaticOrDirectSlowPathX86_64);
+};
+
 class DivRemMinusOneSlowPathX86_64 : public SlowPathCodeX86_64 {
  public:
   DivRemMinusOneSlowPathX86_64(HInstruction* at, Register reg, DataType::Type type, bool is_div)
@@ -260,7 +344,7 @@ class BoundsCheckSlowPathX86_64 : public SlowPathCodeX86_64 {
         x86_64_codegen->Move(index_arg, index_loc);
         __ movl(length_arg.AsCoreRegister<CpuRegister>(), CpuRegister(TMP));
       }
-      if (mirror::kUseStringCompression && array_length->IsStringLength()) {
+      if (array_length->IsStringLength()) {
         __ shrl(length_arg.AsCoreRegister<CpuRegister>(), Immediate(1));
       }
     } else {
@@ -1092,21 +1176,22 @@ class CompileOptimizedSlowPathX86_64 : public SlowPathCodeX86_64 {
 
 class ConstantTableX86_64 : public SlowPathCodeX86_64 {
  public:
-  explicit ConstantTableX86_64(HLoadConstantTableEntry* load)
-      : SlowPathCodeX86_64(load) {}
+  ConstantTableX86_64(HInstruction* instruction,
+                      DataType::Type data_type,
+                      ArrayRef<const uint8_t> data)
+      : SlowPathCodeX86_64(instruction), data_type_(data_type), data_(data) {}
 
   void EmitNativeCode(CodeGenerator* codegen) override {
     CodeGeneratorX86_64* x86_64_codegen = down_cast<CodeGeneratorX86_64*>(codegen);
-    HLoadConstantTableEntry* load = down_cast<HLoadConstantTableEntry*>(instruction_);
-    size_t entry_size = DataType::Size(load->GetType());
+    size_t entry_size = DataType::Size(data_type_);
     DCHECK(IsPowerOfTwo(entry_size));
     AssemblerBuffer* buffer = x86_64_codegen->GetAssembler()->GetBuffer();
 
     // Align data, bind the data start and emit the data.
     buffer->Resize(RoundUp(buffer->Size(), entry_size));
     __ Bind(GetEntryLabel());
-    buffer->Resize(buffer->Size() + entry_size * load->GetNumEntries());
-    CodeGenerator::CopyConstantTableData(load, buffer->contents() + GetEntryLabel()->Position());
+    buffer->Resize(buffer->Size() + data_.size());
+    memcpy(buffer->contents() + GetEntryLabel()->Position(), data_.data(), data_.size());
 
     // Update LEA offset.
     int32_t lea_offset = GetEntryLabel()->Position() - lea_end_label_.Position();
@@ -1120,6 +1205,8 @@ class ConstantTableX86_64 : public SlowPathCodeX86_64 {
   }
 
  private:
+  const DataType::Type data_type_;
+  const ArrayRef<const uint8_t> data_;
   Label lea_end_label_;
 };
 
@@ -1191,7 +1278,7 @@ void CodeGeneratorX86_64::LoadMethod(MethodLoadKind load_kind, Location temp, HI
       break;
     }
     case MethodLoadKind::kAppImageRelRo: {
-      DCHECK(GetCompilerOptions().IsAppImage());
+      DCHECK(GetCompilerOptions().IsRequiredAppImage());
       __ movl(temp.AsCoreRegister<CpuRegister>(),
               Address::Absolute(CodeGeneratorX86_64::kPlaceholder32BitOffset, /* no_rip= */ false));
       RecordAppImageMethodPatch(invoke);
@@ -1548,9 +1635,9 @@ void CodeGeneratorX86_64::EmitLinkerPatches(ArenaVector<linker::LinkerPatch>* li
     DCHECK(boot_image_type_patches_.empty());
     DCHECK(boot_image_string_patches_.empty());
   }
-  DCHECK_IMPLIES(!GetCompilerOptions().IsAppImage(), app_image_method_patches_.empty());
-  DCHECK_IMPLIES(!GetCompilerOptions().IsAppImage(), app_image_type_patches_.empty());
-  DCHECK_IMPLIES(!GetCompilerOptions().IsAppImage(), app_image_string_patches_.empty());
+  DCHECK_IMPLIES(!GetCompilerOptions().IsRequiredAppImage(), app_image_method_patches_.empty());
+  DCHECK_IMPLIES(!GetCompilerOptions().IsRequiredAppImage(), app_image_type_patches_.empty());
+  DCHECK_IMPLIES(!GetCompilerOptions().IsRequiredAppImage(), app_image_string_patches_.empty());
   if (GetCompilerOptions().IsBootImage()) {
     EmitPcRelativeLinkerPatches<NoDexFileAdapter<linker::LinkerPatch::IntrinsicReferencePatch>>(
         boot_image_other_patches_, linker_patches);
@@ -1684,6 +1771,113 @@ static constexpr bool kIsIntrinsicUnimplemented[] = {
 #undef IS_UNIMPLEMENTED
 };
 
+// Generate a binary operation which fuses the `binop` and a HInstanceFieldGet/HStaticFieldGet for
+// its second operand.
+// See `GenerateBinOpInt32()` for details.
+static void GenerateFusedBinOp(HBinaryOperation* binop,
+                               CodeGeneratorX86_64* codegen,
+                               auto out,
+                               auto&& emit) {
+  HInstruction* field_get = binop->InputAt(1);
+  DCHECK(field_get->IsInstanceFieldGet() || field_get->IsStaticFieldGet());
+  DCHECK(field_get->IsEmittedAtUseSite());
+  uint32_t offset =
+      field_get->IsInstanceFieldGet()
+          ? field_get->AsInstanceFieldGet()->GetFieldInfo().GetFieldOffset().Uint32Value()
+          : field_get->AsStaticFieldGet()->GetFieldInfo().GetFieldOffset().Uint32Value();
+  CpuRegister base = field_get->GetLocations()->InAt(0).AsCoreRegister<CpuRegister>();
+  emit(out, Address(base, dchecked_integral_cast<int32_t>(offset)));
+  codegen->MaybeRecordImplicitNullCheck(field_get);
+}
+
+// Generate a 32-bit integer binary operation on the output register of `binop`.
+// The caller must ensure that the first operand is present in the output register. The second
+// operand, based on the second input of `binop`, can have different types and it shall be
+// passed to the template `emit` which must accept `CpuRegister`, `Immediate` and `Address`.
+static void GenerateBinOpInt32(HBinaryOperation* binop, CodeGeneratorX86_64* codegen, auto&& emit) {
+  DCHECK_EQ(binop->GetResultType(), DataType::Type::kInt32);
+  CpuRegister out = binop->GetLocations()->Out().AsCoreRegister<CpuRegister>();
+  Location second = binop->GetLocations()->InAt(1);
+  if (second.IsCoreRegister()) {
+    emit(out, second.AsCoreRegister<CpuRegister>());
+  } else if (second.IsConstant()) {
+    emit(out, Immediate(second.GetConstant()->AsIntConstant()->GetValue()));
+  } else if (second.IsInvalid()) {
+    GenerateFusedBinOp(binop, codegen, out, emit);
+  } else {
+    emit(out, Address(CpuRegister(RSP), second.GetStackIndex()));
+  }
+}
+
+// Generate a 64-bit integer binary operation on the output register of `binop`.
+// See `GenerateBinOpInt32()` for details.
+static void GenerateBinOpInt64(HBinaryOperation* binop, CodeGeneratorX86_64* codegen, auto&& emit) {
+  DCHECK_EQ(binop->GetResultType(), DataType::Type::kInt64);
+  CpuRegister out = binop->GetLocations()->Out().AsCoreRegister<CpuRegister>();
+  Location second = binop->GetLocations()->InAt(1);
+  if (second.IsConstant()) {
+    int64_t value = second.GetConstant()->AsLongConstant()->GetValue();
+    if (IsInt<32>(value)) {
+      emit(out, Immediate(static_cast<int32_t>(value)));
+    } else {
+      emit(out, codegen->LiteralInt64Address(value));
+    }
+  } else if (second.IsDoubleStackSlot()) {
+    emit(out, Address(CpuRegister(RSP), second.GetStackIndex()));
+  } else if (second.IsInvalid()) {
+    GenerateFusedBinOp(binop, codegen, out, emit);
+  } else {
+    emit(out, second.AsCoreRegister<CpuRegister>());
+  }
+}
+
+// Generate a 32-bit FP binary operation on the output register of `binop`.
+// See `GenerateBinOpInt32()` for details.
+static void GenerateBinOpFloat32(
+    HBinaryOperation* binop, CodeGeneratorX86_64* codegen, auto&& emit) {
+  DCHECK_EQ(binop->GetResultType(), DataType::Type::kFloat32);
+  XmmRegister out = binop->GetLocations()->Out().AsFpuRegister<XmmRegister>();
+  Location second = binop->GetLocations()->InAt(1);
+  if (second.IsConstant()) {
+    emit(out, codegen->LiteralFloatAddress(second.GetConstant()->AsFloatConstant()->GetValue()));
+  } else if (second.IsStackSlot()) {
+    emit(out, Address(CpuRegister(RSP), second.GetStackIndex()));
+  } else if (second.IsInvalid()) {
+    GenerateFusedBinOp(binop, codegen, out, emit);
+  } else {
+    emit(out, second.AsFpuRegister<XmmRegister>());
+  }
+}
+
+// Generate a 64-bit FP binary operation on the output register of `binop`.
+// See `GenerateBinOpInt32()` for details.
+static void GenerateBinOpFloat64(
+    HBinaryOperation* binop, CodeGeneratorX86_64* codegen, auto&& emit) {
+  DCHECK_EQ(binop->GetResultType(), DataType::Type::kFloat64);
+  XmmRegister out = binop->GetLocations()->Out().AsFpuRegister<XmmRegister>();
+  Location second = binop->GetLocations()->InAt(1);
+  if (second.IsConstant()) {
+    emit(out, codegen->LiteralDoubleAddress(second.GetConstant()->AsDoubleConstant()->GetValue()));
+  } else if (second.IsDoubleStackSlot()) {
+    emit(out, Address(CpuRegister(RSP), second.GetStackIndex()));
+  } else if (second.IsInvalid()) {
+    GenerateFusedBinOp(binop, codegen, out, emit);
+  } else {
+    emit(out, second.AsFpuRegister<XmmRegister>());
+  }
+}
+
+static void GenerateBitwiseBinOp(
+    HBinaryOperation* binop, CodeGeneratorX86_64* codegen, auto&& emit32, auto&& emit64) {
+  DCHECK(binop->GetLocations()->Out().Equals(binop->GetLocations()->InAt(0)));
+  if (binop->GetResultType() == DataType::Type::kInt32) {
+    GenerateBinOpInt32(binop, codegen, emit32);
+  } else {
+    DCHECK_EQ(binop->GetResultType(), DataType::Type::kInt64);
+    GenerateBinOpInt64(binop, codegen, emit64);
+  }
+}
+
 }  // namespace detail
 
 // Use a fake return address register to mimic Quick.
@@ -1701,7 +1895,6 @@ CodeGeneratorX86_64::CodeGeneratorX86_64(HGraph* graph,
                     ArrayRef<const bool>(detail::kIsIntrinsicUnimplemented)),
       block_labels_(nullptr),
       location_builder_(graph, this),
-      instruction_visitor_(graph, this),
       move_resolver_(graph->GetAllocator(), this),
       assembler_(graph->GetAllocator(),
                  compiler_options.GetInstructionSetFeatures()->AsX86_64InstructionSetFeatures()),
@@ -2758,15 +2951,7 @@ void LocationsBuilderX86_64::VisitEqual(HEqual* comp) {
   HandleCondition(comp);
 }
 
-void InstructionCodeGeneratorX86_64::VisitEqual(HEqual* comp) {
-  HandleCondition(comp);
-}
-
 void LocationsBuilderX86_64::VisitNotEqual(HNotEqual* comp) {
-  HandleCondition(comp);
-}
-
-void InstructionCodeGeneratorX86_64::VisitNotEqual(HNotEqual* comp) {
   HandleCondition(comp);
 }
 
@@ -2774,15 +2959,7 @@ void LocationsBuilderX86_64::VisitLessThan(HLessThan* comp) {
   HandleCondition(comp);
 }
 
-void InstructionCodeGeneratorX86_64::VisitLessThan(HLessThan* comp) {
-  HandleCondition(comp);
-}
-
 void LocationsBuilderX86_64::VisitLessThanOrEqual(HLessThanOrEqual* comp) {
-  HandleCondition(comp);
-}
-
-void InstructionCodeGeneratorX86_64::VisitLessThanOrEqual(HLessThanOrEqual* comp) {
   HandleCondition(comp);
 }
 
@@ -2790,15 +2967,7 @@ void LocationsBuilderX86_64::VisitGreaterThan(HGreaterThan* comp) {
   HandleCondition(comp);
 }
 
-void InstructionCodeGeneratorX86_64::VisitGreaterThan(HGreaterThan* comp) {
-  HandleCondition(comp);
-}
-
 void LocationsBuilderX86_64::VisitGreaterThanOrEqual(HGreaterThanOrEqual* comp) {
-  HandleCondition(comp);
-}
-
-void InstructionCodeGeneratorX86_64::VisitGreaterThanOrEqual(HGreaterThanOrEqual* comp) {
   HandleCondition(comp);
 }
 
@@ -2806,15 +2975,7 @@ void LocationsBuilderX86_64::VisitBelow(HBelow* comp) {
   HandleCondition(comp);
 }
 
-void InstructionCodeGeneratorX86_64::VisitBelow(HBelow* comp) {
-  HandleCondition(comp);
-}
-
 void LocationsBuilderX86_64::VisitBelowOrEqual(HBelowOrEqual* comp) {
-  HandleCondition(comp);
-}
-
-void InstructionCodeGeneratorX86_64::VisitBelowOrEqual(HBelowOrEqual* comp) {
   HandleCondition(comp);
 }
 
@@ -2822,15 +2983,7 @@ void LocationsBuilderX86_64::VisitAbove(HAbove* comp) {
   HandleCondition(comp);
 }
 
-void InstructionCodeGeneratorX86_64::VisitAbove(HAbove* comp) {
-  HandleCondition(comp);
-}
-
 void LocationsBuilderX86_64::VisitAboveOrEqual(HAboveOrEqual* comp) {
-  HandleCondition(comp);
-}
-
-void InstructionCodeGeneratorX86_64::VisitAboveOrEqual(HAboveOrEqual* comp) {
   HandleCondition(comp);
 }
 
@@ -3239,9 +3392,24 @@ void InstructionCodeGeneratorX86_64::VisitInvokeStaticOrDirect(HInvokeStaticOrDi
     return;
   }
 
-  LocationSummary* locations = invoke->GetLocations();
-  codegen_->GenerateStaticOrDirectCall(
-      invoke, locations->HasTemps() ? locations->GetTemp(0) : Location::NoLocation());
+  if (invoke->NeedsSharedSlowPath()) {
+    DCHECK(invoke->GetCodePtrLocation() == CodePtrLocation::kCallArtMethod)
+        << invoke->GetCodePtrLocation();
+    DCHECK(invoke->GetMethodLoadKind() == MethodLoadKind::kBssEntry ||
+           invoke->GetMethodLoadKind() == MethodLoadKind::kBootImageRelRo ||
+           invoke->GetMethodLoadKind() == MethodLoadKind::kAppImageRelRo ||
+           invoke->GetMethodLoadKind() == MethodLoadKind::kBootImageLinkTimePcRelative)
+        << invoke->GetMethodLoadKind();
+    SharedInvokeBssStaticOrDirectSlowPathX86_64* slow_path =
+        codegen_->GetInvokeStaticSlowPath<SharedInvokeBssStaticOrDirectSlowPathX86_64>(invoke);
+    SharedInvokeBssStaticOrDirectSlowPathX86_64::CheckTempConstraints(invoke);
+    __ call(slow_path->GetEntryLabel());
+    codegen_->RecordPcInfo(invoke);
+  } else {
+    LocationSummary* locations = invoke->GetLocations();
+    codegen_->GenerateStaticOrDirectCall(
+        invoke, locations->HasTemps() ? locations->GetTemp(0) : Location::NoLocation());
+  }
 }
 
 void LocationsBuilderX86_64::HandleInvoke(HInvoke* invoke) {
@@ -3304,6 +3472,43 @@ void CodeGeneratorX86_64::MaybeGenerateInlineCacheCheck(HInstruction* instructio
   }
 }
 
+void CodeGeneratorX86_64::GenerateInvokeInterfaceCall(HInvokeInterface* invoke,
+                                                      bool branch_with_call) {
+  const MethodLoadKind kind = invoke->GetHiddenArgumentLoadKind();
+  const bool is_runtime_call = kind == MethodLoadKind::kRuntimeCall;
+  LocationSummary* locations = invoke->GetLocations();
+
+  CpuRegister method_reg = locations->GetTemp(0).AsCoreRegister<CpuRegister>();
+  if (kind != MethodLoadKind::kRecursive && !is_runtime_call) {
+    Location hidden_reg = locations->GetTemp(1);
+    // Set the hidden argument. This is safe to do this here, as RAX
+    // won't be modified thereafter, before the `call` or `jmp` instruction.
+    // We also do it after MaybeGenerateInlineCache that may use RAX.
+    DCHECK_EQ(RAX, hidden_reg.AsCoreRegister<Register>());
+    LoadMethod(kind, hidden_reg, invoke);
+  }
+
+  // Load IMT base
+  __ movq(method_reg,
+          Address(method_reg, mirror::Class::ImtPtrOffset(kX86_64PointerSize).Uint32Value()));
+  // Load ArtMethod* from IMT
+  uint32_t method_offset =
+      static_cast<uint32_t>(ImTable::OffsetOfElement(invoke->GetImtIndex(), kX86_64PointerSize));
+  __ movq(method_reg, Address(method_reg, method_offset));
+
+  if (is_runtime_call) {
+    CpuRegister hidden_reg = locations->GetTemp(1).AsCoreRegister<CpuRegister>();
+    __ movq(hidden_reg, method_reg);
+  }
+
+  size_t offset = ArtMethod::EntryPointFromQuickCompiledCodeOffset(kX86_64PointerSize).SizeValue();
+  if (branch_with_call) {
+    __ call(Address(method_reg, offset));
+  } else {
+    __ jmp(Address(method_reg, offset));
+  }
+}
+
 void InstructionCodeGeneratorX86_64::VisitInvokeInterface(HInvokeInterface* invoke) {
   // TODO: b/18116999, our IMTs can miss an IncompatibleClassChangeError.
   LocationSummary* locations = invoke->GetLocations();
@@ -3331,34 +3536,14 @@ void InstructionCodeGeneratorX86_64::VisitInvokeInterface(HInvokeInterface* invo
 
   codegen_->MaybeGenerateInlineCacheCheck(invoke, temp);
 
-  if (invoke->GetHiddenArgumentLoadKind() != MethodLoadKind::kRecursive &&
-      invoke->GetHiddenArgumentLoadKind() != MethodLoadKind::kRuntimeCall) {
-    Location hidden_reg = locations->GetTemp(1);
-    // Set the hidden argument. This is safe to do this here, as RAX
-    // won't be modified thereafter, before the `call` instruction.
-    // We also do it after MaybeGenerateInlineCache that may use RAX.
-    DCHECK_EQ(RAX, hidden_reg.AsCoreRegister<Register>());
-    codegen_->LoadMethod(invoke->GetHiddenArgumentLoadKind(), hidden_reg, invoke);
+  if (invoke->NeedsSharedSlowPath()) {
+    SharedInvokeInterfaceSlowPathX86_64* slow_path =
+        codegen_->GetInvokeInterfaceSlowPath<SharedInvokeInterfaceSlowPathX86_64>(invoke);
+    SharedInvokeInterfaceSlowPathX86_64::CheckTempConstraints(invoke);
+    __ call(slow_path->GetEntryLabel());
+  } else {
+    codegen_->GenerateInvokeInterfaceCall(invoke, /*branch_with_call=*/ true);
   }
-
-  // temp = temp->GetAddressOfIMT()
-  __ movq(temp,
-      Address(temp, mirror::Class::ImtPtrOffset(kX86_64PointerSize).Uint32Value()));
-  // temp = temp->GetImtEntryAt(method_offset);
-  uint32_t method_offset = static_cast<uint32_t>(ImTable::OffsetOfElement(
-      invoke->GetImtIndex(), kX86_64PointerSize));
-  // temp = temp->GetImtEntryAt(method_offset);
-  __ movq(temp, Address(temp, method_offset));
-  if (invoke->GetHiddenArgumentLoadKind() == MethodLoadKind::kRuntimeCall) {
-    // We pass the method from the IMT in case of a conflict. This will ensure
-    // we go into the runtime to resolve the actual method.
-    Location hidden_reg = locations->GetTemp(1);
-    __ movq(hidden_reg.AsCoreRegister<CpuRegister>(), temp);
-  }
-  // call temp->GetEntryPoint();
-  __ call(Address(
-      temp, ArtMethod::EntryPointFromQuickCompiledCodeOffset(kX86_64PointerSize).SizeValue()));
-
   DCHECK(!codegen_->IsLeafMethod());
   codegen_->RecordPcInfo(invoke);
 }
@@ -3924,25 +4109,24 @@ void InstructionCodeGeneratorX86_64::VisitTypeConversion(HTypeConversion* conver
 void LocationsBuilderX86_64::VisitAdd(HAdd* add) {
   LocationSummary* locations = LocationSummary::CreateNoCall(allocator_, add);
   switch (add->GetResultType()) {
-    case DataType::Type::kInt32: {
-      locations->SetInAt(0, Location::RequiresCoreRegister());
-      locations->SetInAt(1, Location::RegisterOrConstant(add->InputAt(1)));
-      locations->SetOut(Location::RequiresCoreRegister(), Location::kNoOutputOverlap);
-      break;
-    }
-
+    case DataType::Type::kInt32:
     case DataType::Type::kInt64: {
       locations->SetInAt(0, Location::RequiresCoreRegister());
-      // We can use a leaq or addq if the constant can fit in an immediate.
-      locations->SetInAt(1, Location::RegisterOrInt32Constant(add->InputAt(1)));
-      locations->SetOut(Location::RequiresCoreRegister(), Location::kNoOutputOverlap);
+      if (add->InputAt(1)->IsEmittedAtUseSite()) {
+        locations->SetOut(Location::SameAsFirstInput());
+      } else {
+        locations->SetInAt(1, Location::Any());
+        locations->SetOut(Location::RequiresCoreRegister(), Location::kNoOutputOverlap);
+      }
       break;
     }
 
     case DataType::Type::kFloat64:
     case DataType::Type::kFloat32: {
       locations->SetInAt(0, Location::RequiresFpuRegister());
-      locations->SetInAt(1, Location::Any());
+      if (!add->InputAt(1)->IsEmittedAtUseSite()) {
+        locations->SetInAt(1, Location::Any());
+      }
       locations->SetOut(Location::SameAsFirstInput());
       break;
     }
@@ -3960,92 +4144,73 @@ void InstructionCodeGeneratorX86_64::VisitAdd(HAdd* add) {
 
   switch (add->GetResultType()) {
     case DataType::Type::kInt32: {
-      if (second.IsCoreRegister()) {
-        if (out.AsCoreRegister<Register>() == first.AsCoreRegister<Register>()) {
-          __ addl(out.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-        } else if (out.AsCoreRegister<Register>() == second.AsCoreRegister<Register>()) {
-          __ addl(out.AsCoreRegister<CpuRegister>(), first.AsCoreRegister<CpuRegister>());
-        } else {
+      if (out.Equals(second)) {
+        __ addl(out.AsCoreRegister<CpuRegister>(), first.AsCoreRegister<CpuRegister>());
+      } else if (out.AsCoreRegister<Register>() != first.AsCoreRegister<Register>() &&
+                 (second.IsCoreRegister() || second.IsConstant())) {
+        if (second.IsCoreRegister()) {
           __ leal(out.AsCoreRegister<CpuRegister>(),
                   Address(first.AsCoreRegister<CpuRegister>(),
                           second.AsCoreRegister<CpuRegister>(),
                           TIMES_1,
                           0));
-        }
-      } else if (second.IsConstant()) {
-        if (out.AsCoreRegister<Register>() == first.AsCoreRegister<Register>()) {
-          __ addl(out.AsCoreRegister<CpuRegister>(),
-                  Immediate(second.GetConstant()->AsIntConstant()->GetValue()));
         } else {
+          DCHECK(second.IsConstant());
           __ leal(out.AsCoreRegister<CpuRegister>(),
                   Address(first.AsCoreRegister<CpuRegister>(),
                           second.GetConstant()->AsIntConstant()->GetValue()));
         }
       } else {
-        DCHECK(first.Equals(locations->Out()));
-        __ addl(first.AsCoreRegister<CpuRegister>(),
-                Address(CpuRegister(RSP), second.GetStackIndex()));
+        if (out.AsCoreRegister<Register>() != first.AsCoreRegister<Register>()) {
+          __ movl(out.AsCoreRegister<CpuRegister>(), first.AsCoreRegister<CpuRegister>());
+        }
+        detail::GenerateBinOpInt32(
+            add, codegen_, [&](CpuRegister lhs, auto&& rhs) { __ addl(lhs, rhs); });
       }
       break;
     }
 
     case DataType::Type::kInt64: {
-      if (second.IsCoreRegister()) {
-        if (out.AsCoreRegister<Register>() == first.AsCoreRegister<Register>()) {
-          __ addq(out.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-        } else if (out.AsCoreRegister<Register>() == second.AsCoreRegister<Register>()) {
-          __ addq(out.AsCoreRegister<CpuRegister>(), first.AsCoreRegister<CpuRegister>());
-        } else {
+      if (out.Equals(second)) {
+        __ addq(out.AsCoreRegister<CpuRegister>(), first.AsCoreRegister<CpuRegister>());
+      } else if (out.AsCoreRegister<Register>() != first.AsCoreRegister<Register>() &&
+                 (second.IsCoreRegister() ||
+                  (second.IsConstant() &&
+                   IsInt<32>(second.GetConstant()->AsLongConstant()->GetValue())))) {
+        if (second.IsCoreRegister()) {
           __ leaq(out.AsCoreRegister<CpuRegister>(),
                   Address(first.AsCoreRegister<CpuRegister>(),
                           second.AsCoreRegister<CpuRegister>(),
                           TIMES_1,
                           0));
-        }
-      } else {
-        DCHECK(second.IsConstant());
-        int64_t value = second.GetConstant()->AsLongConstant()->GetValue();
-        int32_t int32_value = Low32Bits(value);
-        DCHECK_EQ(int32_value, value);
-        if (out.AsCoreRegister<Register>() == first.AsCoreRegister<Register>()) {
-          __ addq(out.AsCoreRegister<CpuRegister>(), Immediate(int32_value));
         } else {
-          __ leaq(out.AsCoreRegister<CpuRegister>(), Address(
-              first.AsCoreRegister<CpuRegister>(), int32_value));
+          DCHECK(second.IsConstant());
+          __ leaq(out.AsCoreRegister<CpuRegister>(),
+                  Address(first.AsCoreRegister<CpuRegister>(),
+                          dchecked_integral_cast<int32_t>(
+                              second.GetConstant()->AsLongConstant()->GetValue())));
         }
+      } else {
+        if (out.AsCoreRegister<Register>() != first.AsCoreRegister<Register>()) {
+          __ movq(out.AsCoreRegister<CpuRegister>(), first.AsCoreRegister<CpuRegister>());
+        }
+        detail::GenerateBinOpInt64(
+            add, codegen_, [&](CpuRegister lhs, auto&& rhs) { __ addq(lhs, rhs); });
       }
       break;
     }
 
-    case DataType::Type::kFloat32: {
-      if (second.IsFpuRegister()) {
-        __ addss(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ addss(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralFloatAddress(
-                     second.GetConstant()->AsFloatConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsStackSlot());
-        __ addss(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kFloat32:
+      DCHECK(first.Equals(out));
+      detail::GenerateBinOpFloat32(
+          add, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ addss(lhs, rhs); });
       break;
-    }
 
-    case DataType::Type::kFloat64: {
-      if (second.IsFpuRegister()) {
-        __ addsd(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ addsd(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralDoubleAddress(
-                     second.GetConstant()->AsDoubleConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsDoubleStackSlot());
-        __ addsd(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kFloat64:
+      DCHECK(first.Equals(out));
+      detail::GenerateBinOpFloat64(
+          add, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ addsd(lhs, rhs); });
       break;
-    }
 
     default:
       LOG(FATAL) << "Unexpected add type " << add->GetResultType();
@@ -4055,22 +4220,21 @@ void InstructionCodeGeneratorX86_64::VisitAdd(HAdd* add) {
 void LocationsBuilderX86_64::VisitSub(HSub* sub) {
   LocationSummary* locations = LocationSummary::CreateNoCall(allocator_, sub);
   switch (sub->GetResultType()) {
-    case DataType::Type::kInt32: {
-      locations->SetInAt(0, Location::RequiresCoreRegister());
-      locations->SetInAt(1, Location::Any());
-      locations->SetOut(Location::SameAsFirstInput());
-      break;
-    }
+    case DataType::Type::kInt32:
     case DataType::Type::kInt64: {
       locations->SetInAt(0, Location::RequiresCoreRegister());
-      locations->SetInAt(1, Location::RegisterOrInt32Constant(sub->InputAt(1)));
+      if (!sub->InputAt(1)->IsEmittedAtUseSite()) {
+        locations->SetInAt(1, Location::Any());
+      }
       locations->SetOut(Location::SameAsFirstInput());
       break;
     }
     case DataType::Type::kFloat32:
     case DataType::Type::kFloat64: {
       locations->SetInAt(0, Location::RequiresFpuRegister());
-      locations->SetInAt(1, Location::Any());
+      if (!sub->InputAt(1)->IsEmittedAtUseSite()) {
+        locations->SetInAt(1, Location::Any());
+      }
       locations->SetOut(Location::SameAsFirstInput());
       break;
     }
@@ -4082,61 +4246,27 @@ void LocationsBuilderX86_64::VisitSub(HSub* sub) {
 void InstructionCodeGeneratorX86_64::VisitSub(HSub* sub) {
   LocationSummary* locations = sub->GetLocations();
   Location first = locations->InAt(0);
-  Location second = locations->InAt(1);
   DCHECK(first.Equals(locations->Out()));
   switch (sub->GetResultType()) {
-    case DataType::Type::kInt32: {
-      if (second.IsCoreRegister()) {
-        __ subl(first.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-      } else if (second.IsConstant()) {
-        Immediate imm(second.GetConstant()->AsIntConstant()->GetValue());
-        __ subl(first.AsCoreRegister<CpuRegister>(), imm);
-      } else {
-        __ subl(first.AsCoreRegister<CpuRegister>(),
-                Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kInt32:
+      detail::GenerateBinOpInt32(
+          sub, codegen_, [&](CpuRegister lhs, auto&& rhs) { __ subl(lhs, rhs); });
       break;
-    }
-    case DataType::Type::kInt64: {
-      if (second.IsConstant()) {
-        int64_t value = second.GetConstant()->AsLongConstant()->GetValue();
-        DCHECK(IsInt<32>(value));
-        __ subq(first.AsCoreRegister<CpuRegister>(), Immediate(static_cast<int32_t>(value)));
-      } else {
-        __ subq(first.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-      }
-      break;
-    }
 
-    case DataType::Type::kFloat32: {
-      if (second.IsFpuRegister()) {
-        __ subss(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ subss(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralFloatAddress(
-                     second.GetConstant()->AsFloatConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsStackSlot());
-        __ subss(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kInt64:
+      detail::GenerateBinOpInt64(
+          sub, codegen_, [&](CpuRegister lhs, auto&& rhs) { __ subq(lhs, rhs); });
       break;
-    }
 
-    case DataType::Type::kFloat64: {
-      if (second.IsFpuRegister()) {
-        __ subsd(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ subsd(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralDoubleAddress(
-                     second.GetConstant()->AsDoubleConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsDoubleStackSlot());
-        __ subsd(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kFloat32:
+      detail::GenerateBinOpFloat32(
+          sub, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ subss(lhs, rhs); });
       break;
-    }
+
+    case DataType::Type::kFloat64:
+      detail::GenerateBinOpFloat64(
+          sub, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ subsd(lhs, rhs); });
+      break;
 
     default:
       LOG(FATAL) << "Unexpected sub type " << sub->GetResultType();
@@ -4229,37 +4359,17 @@ void InstructionCodeGeneratorX86_64::VisitMul(HMul* mul) {
       break;
     }
 
-    case DataType::Type::kFloat32: {
+    case DataType::Type::kFloat32:
       DCHECK(first.Equals(out));
-      if (second.IsFpuRegister()) {
-        __ mulss(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ mulss(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralFloatAddress(
-                     second.GetConstant()->AsFloatConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsStackSlot());
-        __ mulss(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+      detail::GenerateBinOpFloat32(
+          mul, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ mulss(lhs, rhs); });
       break;
-    }
 
-    case DataType::Type::kFloat64: {
+    case DataType::Type::kFloat64:
       DCHECK(first.Equals(out));
-      if (second.IsFpuRegister()) {
-        __ mulsd(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ mulsd(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralDoubleAddress(
-                     second.GetConstant()->AsDoubleConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsDoubleStackSlot());
-        __ mulsd(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+      detail::GenerateBinOpFloat64(
+          mul, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ mulsd(lhs, rhs); });
       break;
-    }
 
     default:
       LOG(FATAL) << "Unexpected mul type " << mul->GetResultType();
@@ -4678,11 +4788,6 @@ void LocationsBuilderX86_64::VisitDiv(HDiv* div) {
 }
 
 void InstructionCodeGeneratorX86_64::VisitDiv(HDiv* div) {
-  LocationSummary* locations = div->GetLocations();
-  Location first = locations->InAt(0);
-  Location second = locations->InAt(1);
-  DCHECK(first.Equals(locations->Out()));
-
   DataType::Type type = div->GetResultType();
   switch (type) {
     case DataType::Type::kInt32:
@@ -4691,38 +4796,20 @@ void InstructionCodeGeneratorX86_64::VisitDiv(HDiv* div) {
       break;
     }
 
-    case DataType::Type::kFloat32: {
-      if (second.IsFpuRegister()) {
-        __ divss(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ divss(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralFloatAddress(
-                     second.GetConstant()->AsFloatConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsStackSlot());
-        __ divss(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kFloat32:
+      DCHECK(div->GetLocations()->Out().Equals(div->GetLocations()->InAt(0)));
+      detail::GenerateBinOpFloat32(
+          div, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ divss(lhs, rhs); });
       break;
-    }
 
-    case DataType::Type::kFloat64: {
-      if (second.IsFpuRegister()) {
-        __ divsd(first.AsFpuRegister<XmmRegister>(), second.AsFpuRegister<XmmRegister>());
-      } else if (second.IsConstant()) {
-        __ divsd(first.AsFpuRegister<XmmRegister>(),
-                 codegen_->LiteralDoubleAddress(
-                     second.GetConstant()->AsDoubleConstant()->GetValue()));
-      } else {
-        DCHECK(second.IsDoubleStackSlot());
-        __ divsd(first.AsFpuRegister<XmmRegister>(),
-                 Address(CpuRegister(RSP), second.GetStackIndex()));
-      }
+    case DataType::Type::kFloat64:
+      DCHECK(div->GetLocations()->Out().Equals(div->GetLocations()->InAt(0)));
+      detail::GenerateBinOpFloat64(
+          div, codegen_, [&](XmmRegister lhs, auto&& rhs) { __ divsd(lhs, rhs); });
       break;
-    }
 
     default:
-      LOG(FATAL) << "Unexpected div type " << div->GetResultType();
+      LOG(FATAL) << "Unexpected div type " << type;
   }
 }
 
@@ -5216,15 +5303,7 @@ void LocationsBuilderX86_64::VisitRol(HRol* rol) {
   HandleRotate(rol);
 }
 
-void InstructionCodeGeneratorX86_64::VisitRol(HRol* rol) {
-  HandleRotate(rol);
-}
-
 void LocationsBuilderX86_64::VisitRor(HRor* ror) {
-  HandleRotate(ror);
-}
-
-void InstructionCodeGeneratorX86_64::VisitRor(HRor* ror) {
   HandleRotate(ror);
 }
 
@@ -5232,23 +5311,11 @@ void LocationsBuilderX86_64::VisitShl(HShl* shl) {
   HandleShift(shl);
 }
 
-void InstructionCodeGeneratorX86_64::VisitShl(HShl* shl) {
-  HandleShift(shl);
-}
-
 void LocationsBuilderX86_64::VisitShr(HShr* shr) {
   HandleShift(shr);
 }
 
-void InstructionCodeGeneratorX86_64::VisitShr(HShr* shr) {
-  HandleShift(shr);
-}
-
 void LocationsBuilderX86_64::VisitUShr(HUShr* ushr) {
-  HandleShift(ushr);
-}
-
-void InstructionCodeGeneratorX86_64::VisitUShr(HUShr* ushr) {
   HandleShift(ushr);
 }
 
@@ -5423,6 +5490,11 @@ void LocationsBuilderX86_64::HandleFieldGet(HInstruction* instruction) {
   }
   // receiver_input
   locations->SetInAt(0, Location::RequiresCoreRegister());
+
+  if (instruction->IsEmittedAtUseSite()) {
+    return;
+  }
+
   if (DataType::IsFloatingPointType(instruction->GetType())) {
     locations->SetOut(Location::RequiresFpuRegister());
   } else {
@@ -5439,6 +5511,10 @@ void LocationsBuilderX86_64::HandleFieldGet(HInstruction* instruction) {
 void InstructionCodeGeneratorX86_64::HandleFieldGet(HInstruction* instruction,
                                                     const FieldInfo& field_info) {
   DCHECK(instruction->IsInstanceFieldGet() || instruction->IsStaticFieldGet());
+
+  if (instruction->IsEmittedAtUseSite()) {
+    return;
+  }
 
   LocationSummary* locations = instruction->GetLocations();
   Location base_loc = locations->InAt(0);
@@ -5515,13 +5591,11 @@ void LocationsBuilderX86_64::HandleFieldSet(HInstruction* instruction,
       check_gc_card ||
       (kPoisonHeapReferences && field_type == DataType::Type::kReference)) {
     // Temporary registers for the write barrier / reference poisoning.
-    locations->AddRegisterTemps(2);
+    locations->AddCoreRegisterTemps(2);
   }
 }
 
-void InstructionCodeGeneratorX86_64::Bswap(Location value,
-                                           DataType::Type type,
-                                           CpuRegister* temp) {
+void CodeGeneratorX86_64::Bswap(Location value, DataType::Type type, CpuRegister* temp) {
   switch (type) {
     case DataType::Type::kInt16:
       // This should sign-extend, even if reimplemented with an XCHG of 8-bit registers.
@@ -5561,22 +5635,22 @@ void InstructionCodeGeneratorX86_64::Bswap(Location value,
   }
 }
 
-void InstructionCodeGeneratorX86_64::HandleFieldSet(HInstruction* instruction,
-                                                    uint32_t value_index,
-                                                    uint32_t extra_temp_index,
-                                                    DataType::Type field_type,
-                                                    Address field_addr,
-                                                    CpuRegister base,
-                                                    bool is_volatile,
-                                                    bool is_atomic,
-                                                    bool value_can_be_null,
-                                                    bool byte_swap,
-                                                    WriteBarrierKind write_barrier_kind) {
+void CodeGeneratorX86_64::HandleFieldSet(HInstruction* instruction,
+                                         uint32_t value_index,
+                                         uint32_t extra_temp_index,
+                                         DataType::Type field_type,
+                                         Address field_addr,
+                                         CpuRegister base,
+                                         bool is_volatile,
+                                         bool is_atomic,
+                                         bool value_can_be_null,
+                                         bool byte_swap,
+                                         WriteBarrierKind write_barrier_kind) {
   LocationSummary* locations = instruction->GetLocations();
   Location value = locations->InAt(value_index);
 
   if (is_volatile) {
-    codegen_->GenerateMemoryBarrier(MemBarrierKind::kAnyStore);
+    GenerateMemoryBarrier(MemBarrierKind::kAnyStore);
   }
 
   bool maybe_record_implicit_null_check_done = false;
@@ -5625,7 +5699,7 @@ void InstructionCodeGeneratorX86_64::HandleFieldSet(HInstruction* instruction,
           __ movq(field_addr, temp);
         } else {
           Address field_addr2 = Address::displace(field_addr, sizeof(int32_t));
-          codegen_->MoveInt64ToAddress(field_addr, field_addr2, v, instruction);
+          MoveInt64ToAddress(field_addr, field_addr2, v, instruction);
         }
         maybe_record_implicit_null_check_done = true;
         break;
@@ -5686,11 +5760,11 @@ void InstructionCodeGeneratorX86_64::HandleFieldSet(HInstruction* instruction,
   }
 
   if (!maybe_record_implicit_null_check_done) {
-    codegen_->MaybeRecordImplicitNullCheck(instruction);
+    MaybeRecordImplicitNullCheck(instruction);
   }
 
   bool needs_write_barrier =
-      codegen_->StoreNeedsWriteBarrier(field_type, instruction->InputAt(1), write_barrier_kind);
+      StoreNeedsWriteBarrier(field_type, instruction->InputAt(1), write_barrier_kind);
   if (needs_write_barrier) {
     if (value.IsConstant()) {
       DCHECK(value.GetConstant()->IsNullConstant());
@@ -5698,30 +5772,29 @@ void InstructionCodeGeneratorX86_64::HandleFieldSet(HInstruction* instruction,
         DCHECK_NE(extra_temp_index, 0u);
         CpuRegister temp = locations->GetTemp(0).AsCoreRegister<CpuRegister>();
         CpuRegister card = locations->GetTemp(extra_temp_index).AsCoreRegister<CpuRegister>();
-        codegen_->MarkGCCard(temp, card, base);
+        MarkGCCard(temp, card, base);
       }
     } else {
       DCHECK_NE(extra_temp_index, 0u);
       CpuRegister temp = locations->GetTemp(0).AsCoreRegister<CpuRegister>();
       CpuRegister card = locations->GetTemp(extra_temp_index).AsCoreRegister<CpuRegister>();
-      codegen_->MaybeMarkGCCard(
+      MaybeMarkGCCard(
           temp,
           card,
           base,
           value.AsCoreRegister<CpuRegister>(),
           value_can_be_null && write_barrier_kind == WriteBarrierKind::kEmitNotBeingReliedOn);
     }
-  } else if (codegen_->ShouldCheckGCCard(
-                 field_type, instruction->InputAt(value_index), write_barrier_kind)) {
+  } else if (ShouldCheckGCCard(field_type, instruction->InputAt(value_index), write_barrier_kind)) {
     DCHECK_NE(extra_temp_index, 0u);
     DCHECK(value.IsCoreRegister());
     CpuRegister temp = locations->GetTemp(0).AsCoreRegister<CpuRegister>();
     CpuRegister card = locations->GetTemp(extra_temp_index).AsCoreRegister<CpuRegister>();
-    codegen_->CheckGCCardIsValid(temp, card, base);
+    CheckGCCardIsValid(temp, card, base);
   }
 
   if (is_volatile) {
-    codegen_->GenerateMemoryBarrier(MemBarrierKind::kAnyAny);
+    GenerateMemoryBarrier(MemBarrierKind::kAnyAny);
   }
 }
 
@@ -5737,17 +5810,17 @@ void InstructionCodeGeneratorX86_64::HandleFieldSet(HInstruction* instruction,
   DataType::Type field_type = field_info.GetFieldType();
   uint32_t offset = field_info.GetFieldOffset().Uint32Value();
 
-  HandleFieldSet(instruction,
-                 /*value_index=*/ 1,
-                 /*extra_temp_index=*/ 1,
-                 field_type,
-                 Address(base, offset),
-                 base,
-                 is_volatile,
-                 /*is_atomic=*/ false,
-                 value_can_be_null,
-                 /*byte_swap=*/ false,
-                 write_barrier_kind);
+  codegen_->HandleFieldSet(instruction,
+                           /*value_index=*/ 1,
+                           /*extra_temp_index=*/ 1,
+                           field_type,
+                           Address(base, offset),
+                           base,
+                           is_volatile,
+                           /*is_atomic=*/ false,
+                           value_can_be_null,
+                           /*byte_swap=*/ false,
+                           write_barrier_kind);
 }
 
 void LocationsBuilderX86_64::VisitInstanceFieldSet(HInstanceFieldSet* instruction) {
@@ -5966,9 +6039,7 @@ void InstructionCodeGeneratorX86_64::VisitArrayGet(HArrayGet* instruction) {
       }
     }
   } else {
-    if (type == DataType::Type::kUint16
-        && mirror::kUseStringCompression
-        && instruction->IsStringCharAt()) {
+    if (type == DataType::Type::kUint16 && instruction->IsStringCharAt()) {
       // Branch cases into compressed and uncompressed for each index's type.
       CpuRegister out = out_loc.AsCoreRegister<CpuRegister>();
       uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
@@ -6287,7 +6358,7 @@ void InstructionCodeGeneratorX86_64::VisitArrayLength(HArrayLength* instruction)
   __ movl(out, Address(obj, offset));
   codegen_->MaybeRecordImplicitNullCheck(instruction);
   // Mask out most significant bit in case the array is String's array of char.
-  if (mirror::kUseStringCompression && instruction->IsStringLength()) {
+  if (instruction->IsStringLength()) {
     __ shrl(out, Immediate(1));
   }
 }
@@ -6340,7 +6411,7 @@ void InstructionCodeGeneratorX86_64::VisitBoundsCheck(HBoundsCheck* instruction)
       uint32_t len_offset = CodeGenerator::GetArrayLengthOffset(array_length->AsArrayLength());
       Location array_loc = array_length->GetLocations()->InAt(0);
       Address array_len(array_loc.AsCoreRegister<CpuRegister>(), len_offset);
-      if (mirror::kUseStringCompression && instruction->IsStringCharAt()) {
+      if (instruction->IsStringCharAt()) {
         // TODO: if index_loc.IsConstant(), compare twice the index (to compensate for
         // the string compression flag) with the in-memory length and avoid the temporary.
         CpuRegister length_reg = CpuRegister(TMP);
@@ -6926,7 +6997,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadClass(HLoadClass* cls) NO_THREAD_S
       DCHECK(!cls->MustGenerateClinitCheck());
       // /* GcRoot<mirror::Class> */ out = current_method->declaring_class_
       CpuRegister current_method = locations->InAt(0).AsCoreRegister<CpuRegister>();
-      GenerateGcRootFieldLoad(
+      codegen_->GenerateGcRootFieldLoad(
           cls,
           out_loc,
           Address(current_method, ArtMethod::DeclaringClassOffset().Int32Value()),
@@ -6950,7 +7021,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadClass(HLoadClass* cls) NO_THREAD_S
       break;
     }
     case HLoadClass::LoadKind::kAppImageRelRo: {
-      DCHECK(codegen_->GetCompilerOptions().IsAppImage());
+      DCHECK(codegen_->GetCompilerOptions().IsRequiredAppImage());
       DCHECK_EQ(read_barrier_option, kWithoutReadBarrier);
       __ movl(out,
               Address::Absolute(CodeGeneratorX86_64::kPlaceholder32BitOffset, /* no_rip= */ false));
@@ -6964,7 +7035,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadClass(HLoadClass* cls) NO_THREAD_S
                                           /* no_rip= */ false);
       Label* fixup_label = codegen_->NewTypeBssEntryPatch(cls);
       // /* GcRoot<mirror::Class> */ out = *address  /* PC-relative */
-      GenerateGcRootFieldLoad(cls, out_loc, address, fixup_label, read_barrier_option);
+      codegen_->GenerateGcRootFieldLoad(cls, out_loc, address, fixup_label, read_barrier_option);
       // No need for memory fence, thanks to the x86-64 memory model.
       generate_null_check = true;
       break;
@@ -6982,7 +7053,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadClass(HLoadClass* cls) NO_THREAD_S
       Label* fixup_label =
           codegen_->NewJitRootClassPatch(cls->GetDexFile(), cls->GetTypeIndex(), cls->GetClass());
       // /* GcRoot<mirror::Class> */ out = *address
-      GenerateGcRootFieldLoad(cls, out_loc, address, fixup_label, read_barrier_option);
+      codegen_->GenerateGcRootFieldLoad(cls, out_loc, address, fixup_label, read_barrier_option);
       break;
     }
     default:
@@ -7068,7 +7139,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadMethodType(HLoadMethodType* load) 
                                           /* no_rip= */ false);
       Label* fixup_label = codegen_->NewMethodTypeBssEntryPatch(load);
       // /* GcRoot<mirror::MethodType> */ out = *address  /* PC-relative */
-      GenerateGcRootFieldLoad(
+      codegen_->GenerateGcRootFieldLoad(
           load, out_loc, address, fixup_label, codegen_->GetCompilerReadBarrierOption());
       // No need for memory fence, thanks to the x86-64 memory model.
       SlowPathCodeX86_64* slow_path =
@@ -7086,7 +7157,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadMethodType(HLoadMethodType* load) 
       DCHECK(method_type != nullptr);
       Label* fixup_label = codegen_->NewJitRootMethodTypePatch(
           load->GetDexFile(), load->GetProtoIndex(), method_type);
-      GenerateGcRootFieldLoad(
+      codegen_->GenerateGcRootFieldLoad(
           load, out_loc, address, fixup_label, codegen_->GetCompilerReadBarrierOption());
       return;
     }
@@ -7177,7 +7248,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadString(HLoadString* load) NO_THREA
       return;
     }
     case HLoadString::LoadKind::kAppImageRelRo: {
-      DCHECK(codegen_->GetCompilerOptions().IsAppImage());
+      DCHECK(codegen_->GetCompilerOptions().IsRequiredAppImage());
       __ movl(out,
               Address::Absolute(CodeGeneratorX86_64::kPlaceholder32BitOffset, /* no_rip= */ false));
       codegen_->RecordAppImageStringPatch(load);
@@ -7188,7 +7259,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadString(HLoadString* load) NO_THREA
                                           /* no_rip= */ false);
       Label* fixup_label = codegen_->NewStringBssEntryPatch(load);
       // /* GcRoot<mirror::Class> */ out = *address  /* PC-relative */
-      GenerateGcRootFieldLoad(
+      codegen_->GenerateGcRootFieldLoad(
           load, out_loc, address, fixup_label, codegen_->GetCompilerReadBarrierOption());
       // No need for memory fence, thanks to the x86-64 memory model.
       SlowPathCodeX86_64* slow_path =
@@ -7211,7 +7282,7 @@ void InstructionCodeGeneratorX86_64::VisitLoadString(HLoadString* load) NO_THREA
       Label* fixup_label = codegen_->NewJitRootStringPatch(
           load->GetDexFile(), load->GetStringIndex(), load->GetString());
       // /* GcRoot<mirror::String> */ out = *address
-      GenerateGcRootFieldLoad(
+      codegen_->GenerateGcRootFieldLoad(
           load, out_loc, address, fixup_label, codegen_->GetCompilerReadBarrierOption());
       return;
     }
@@ -7322,7 +7393,7 @@ void LocationsBuilderX86_64::VisitInstanceOf(HInstanceOf* instruction) {
   }
   // Note that TypeCheckSlowPathX86_64 uses this "out" register too.
   locations->SetOut(Location::RequiresCoreRegister());
-  locations->AddRegisterTemps(
+  locations->AddCoreRegisterTemps(
       NumberOfInstanceOfTemps(codegen_->EmitReadBarrier(), type_check_kind));
 }
 
@@ -7658,7 +7729,8 @@ void LocationsBuilderX86_64::VisitCheckCast(HCheckCast* instruction) {
   } else {
     locations->SetInAt(1, Location::Any());
   }
-  locations->AddRegisterTemps(NumberOfCheckCastTemps(codegen_->EmitReadBarrier(), type_check_kind));
+  locations->AddCoreRegisterTemps(
+      NumberOfCheckCastTemps(codegen_->EmitReadBarrier(), type_check_kind));
 }
 
 void InstructionCodeGeneratorX86_64::VisitCheckCast(HCheckCast* instruction) {
@@ -7985,114 +8057,36 @@ void LocationsBuilderX86_64::VisitAnd(HAnd* instruction) { HandleBitwiseOperatio
 void LocationsBuilderX86_64::VisitOr(HOr* instruction) { HandleBitwiseOperation(instruction); }
 void LocationsBuilderX86_64::VisitXor(HXor* instruction) { HandleBitwiseOperation(instruction); }
 
-void LocationsBuilderX86_64::HandleBitwiseOperation(HBinaryOperation* instruction) {
-  LocationSummary* locations = LocationSummary::CreateNoCall(allocator_, instruction);
-  DCHECK(instruction->GetResultType() == DataType::Type::kInt32
-         || instruction->GetResultType() == DataType::Type::kInt64);
+void LocationsBuilderX86_64::HandleBitwiseOperation(HBinaryOperation* binop) {
+  LocationSummary* locations = LocationSummary::CreateNoCall(allocator_, binop);
+  DCHECK(binop->GetResultType() == DataType::Type::kInt32 ||
+         binop->GetResultType() == DataType::Type::kInt64);
   locations->SetInAt(0, Location::RequiresCoreRegister());
-  locations->SetInAt(1, Location::Any());
+  if (!binop->InputAt(1)->IsEmittedAtUseSite()) {
+    locations->SetInAt(1, Location::Any());
+  }
   locations->SetOut(Location::SameAsFirstInput());
 }
 
 void InstructionCodeGeneratorX86_64::VisitAnd(HAnd* instruction) {
-  HandleBitwiseOperation(instruction);
+  detail::GenerateBitwiseBinOp(instruction,
+                               codegen_,
+                               [&](CpuRegister lhs, auto&& rhs) { __ andl(lhs, rhs); },
+                               [&](CpuRegister lhs, auto&& rhs) { __ andq(lhs, rhs); });
 }
 
 void InstructionCodeGeneratorX86_64::VisitOr(HOr* instruction) {
-  HandleBitwiseOperation(instruction);
+  detail::GenerateBitwiseBinOp(instruction,
+                               codegen_,
+                               [&](CpuRegister lhs, auto&& rhs) { __ orl(lhs, rhs); },
+                               [&](CpuRegister lhs, auto&& rhs) { __ orq(lhs, rhs); });
 }
 
 void InstructionCodeGeneratorX86_64::VisitXor(HXor* instruction) {
-  HandleBitwiseOperation(instruction);
-}
-
-void InstructionCodeGeneratorX86_64::HandleBitwiseOperation(HBinaryOperation* instruction) {
-  LocationSummary* locations = instruction->GetLocations();
-  Location first = locations->InAt(0);
-  Location second = locations->InAt(1);
-  DCHECK(first.Equals(locations->Out()));
-
-  if (instruction->GetResultType() == DataType::Type::kInt32) {
-    if (second.IsCoreRegister()) {
-      if (instruction->IsAnd()) {
-        __ andl(first.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-      } else if (instruction->IsOr()) {
-        __ orl(first.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-      } else {
-        DCHECK(instruction->IsXor());
-        __ xorl(first.AsCoreRegister<CpuRegister>(), second.AsCoreRegister<CpuRegister>());
-      }
-    } else if (second.IsConstant()) {
-      Immediate imm(second.GetConstant()->AsIntConstant()->GetValue());
-      if (instruction->IsAnd()) {
-        __ andl(first.AsCoreRegister<CpuRegister>(), imm);
-      } else if (instruction->IsOr()) {
-        __ orl(first.AsCoreRegister<CpuRegister>(), imm);
-      } else {
-        DCHECK(instruction->IsXor());
-        __ xorl(first.AsCoreRegister<CpuRegister>(), imm);
-      }
-    } else {
-      Address address(CpuRegister(RSP), second.GetStackIndex());
-      if (instruction->IsAnd()) {
-        __ andl(first.AsCoreRegister<CpuRegister>(), address);
-      } else if (instruction->IsOr()) {
-        __ orl(first.AsCoreRegister<CpuRegister>(), address);
-      } else {
-        DCHECK(instruction->IsXor());
-        __ xorl(first.AsCoreRegister<CpuRegister>(), address);
-      }
-    }
-  } else {
-    DCHECK_EQ(instruction->GetResultType(), DataType::Type::kInt64);
-    CpuRegister first_reg = first.AsCoreRegister<CpuRegister>();
-    bool second_is_constant = false;
-    int64_t value = 0;
-    if (second.IsConstant()) {
-      second_is_constant = true;
-      value = second.GetConstant()->AsLongConstant()->GetValue();
-    }
-    bool is_int32_value = IsInt<32>(value);
-
-    if (instruction->IsAnd()) {
-      if (second_is_constant) {
-        if (is_int32_value) {
-          __ andq(first_reg, Immediate(static_cast<int32_t>(value)));
-        } else {
-          __ andq(first_reg, codegen_->LiteralInt64Address(value));
-        }
-      } else if (second.IsDoubleStackSlot()) {
-        __ andq(first_reg, Address(CpuRegister(RSP), second.GetStackIndex()));
-      } else {
-        __ andq(first_reg, second.AsCoreRegister<CpuRegister>());
-      }
-    } else if (instruction->IsOr()) {
-      if (second_is_constant) {
-        if (is_int32_value) {
-          __ orq(first_reg, Immediate(static_cast<int32_t>(value)));
-        } else {
-          __ orq(first_reg, codegen_->LiteralInt64Address(value));
-        }
-      } else if (second.IsDoubleStackSlot()) {
-        __ orq(first_reg, Address(CpuRegister(RSP), second.GetStackIndex()));
-      } else {
-        __ orq(first_reg, second.AsCoreRegister<CpuRegister>());
-      }
-    } else {
-      DCHECK(instruction->IsXor());
-      if (second_is_constant) {
-        if (is_int32_value) {
-          __ xorq(first_reg, Immediate(static_cast<int32_t>(value)));
-        } else {
-          __ xorq(first_reg, codegen_->LiteralInt64Address(value));
-        }
-      } else if (second.IsDoubleStackSlot()) {
-        __ xorq(first_reg, Address(CpuRegister(RSP), second.GetStackIndex()));
-      } else {
-        __ xorq(first_reg, second.AsCoreRegister<CpuRegister>());
-      }
-    }
-  }
+  detail::GenerateBitwiseBinOp(instruction,
+                               codegen_,
+                               [&](CpuRegister lhs, auto&& rhs) { __ xorl(lhs, rhs); },
+                               [&](CpuRegister lhs, auto&& rhs) { __ xorq(lhs, rhs); });
 }
 
 void InstructionCodeGeneratorX86_64::GenerateReferenceLoadOneRegister(
@@ -8157,7 +8151,7 @@ void InstructionCodeGeneratorX86_64::GenerateReferenceLoadTwoRegisters(
   }
 }
 
-void InstructionCodeGeneratorX86_64::GenerateGcRootFieldLoad(
+void CodeGeneratorX86_64::GenerateGcRootFieldLoad(
     HInstruction* instruction,
     Location root,
     const Address& address,
@@ -8165,7 +8159,7 @@ void InstructionCodeGeneratorX86_64::GenerateGcRootFieldLoad(
     ReadBarrierOption read_barrier_option) {
   CpuRegister root_reg = root.AsCoreRegister<CpuRegister>();
   if (read_barrier_option == kWithReadBarrier) {
-    DCHECK(codegen_->EmitReadBarrier());
+    DCHECK(EmitReadBarrier());
     if (kUseBakerReadBarrier) {
       // Fast path implementation of art::ReadBarrier::BarrierForRoot when
       // Baker's read barrier are used:
@@ -8190,10 +8184,9 @@ void InstructionCodeGeneratorX86_64::GenerateGcRootFieldLoad(
                     "have different sizes.");
 
       // Slow path marking the GC root `root`.
-      SlowPathCodeX86_64* slow_path =
-          new (codegen_->GetScopedAllocator()) ReadBarrierMarkSlowPathX86_64(
-              instruction, root, /* unpoison_ref_before_marking= */ false);
-      codegen_->AddSlowPath(slow_path);
+      SlowPathCodeX86_64* slow_path = new (GetScopedAllocator()) ReadBarrierMarkSlowPathX86_64(
+          instruction, root, /* unpoison_ref_before_marking= */ false);
+      AddSlowPath(slow_path);
 
       // Test the `Thread::Current()->pReadBarrierMarkReg ## root.reg()` entrypoint.
       const int32_t entry_point_offset =
@@ -8211,7 +8204,7 @@ void InstructionCodeGeneratorX86_64::GenerateGcRootFieldLoad(
         __ Bind(fixup_label);
       }
       // /* mirror::Object* */ root = root->Read()
-      codegen_->GenerateReadBarrierForRootSlow(instruction, root, root);
+      GenerateReadBarrierForRootSlow(instruction, root, root);
     }
   } else {
     // Plain GC root load with no read barrier.
@@ -8413,7 +8406,7 @@ void InstructionCodeGeneratorX86_64::VisitBoundType([[maybe_unused]] HBoundType*
 void LocationsBuilderX86_64::VisitPackedSwitch(HPackedSwitch* switch_instr) {
   LocationSummary* locations = LocationSummary::CreateNoCall(allocator_, switch_instr);
   locations->SetInAt(0, Location::RequiresCoreRegister());
-  locations->AddRegisterTemps(2);
+  locations->AddCoreRegisterTemps(2);
 }
 
 void InstructionCodeGeneratorX86_64::VisitPackedSwitch(HPackedSwitch* switch_instr) {
@@ -8511,7 +8504,8 @@ void InstructionCodeGeneratorX86_64::VisitLoadConstantTableEntry(HLoadConstantTa
   LocationSummary* locations = load->GetLocations();
   CpuRegister index = locations->InAt(0).AsCoreRegister<CpuRegister>();
 
-  ConstantTableX86_64* data = new (codegen_->GetScopedAllocator()) ConstantTableX86_64(load);
+  ConstantTableX86_64* data = new (codegen_->GetScopedAllocator()) ConstantTableX86_64(
+      load, load->GetType(), load->GetData());
   codegen_->AddSlowPath(data);
 
   __ leaq(CpuRegister(TMP),
@@ -8711,6 +8705,11 @@ class JumpTableRIPFixup : public RIPFixup {
  private:
   const HPackedSwitch* switch_instr_;
 };
+
+void CodeGeneratorX86_64::EmitInstructions() {
+  InstructionCodeGeneratorX86_64 instruction_visitor(GetGraph(), this);
+  DoEmitInstructions(&instruction_visitor);
+}
 
 void CodeGeneratorX86_64::Finalize() {
   // Generate the constant area if needed.

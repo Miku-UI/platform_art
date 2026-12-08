@@ -16,6 +16,7 @@
 
 package com.android.server.art;
 
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.os.Build;
 import android.os.RemoteException;
@@ -24,7 +25,6 @@ import android.util.Pair;
 
 import androidx.annotation.RequiresApi;
 
-import com.android.art.rw.flags.Flags;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.server.LocalManagerRegistry;
 import com.android.server.art.DexUseManagerLocal.CheckedSecondaryDexInfo;
@@ -52,9 +52,8 @@ import java.util.stream.Collectors;
 
 /**
  * A helper class to handle dump.
- *
- * @hide
  */
+@Hide
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public class DumpHelper {
     @NonNull private final Injector mInjector;
@@ -77,12 +76,10 @@ public class DumpHelper {
                 .sorted(Comparator.comparing(PackageState::getPackageName))
                 .forEach(pkgState -> dumpPackage(pw, snapshot, pkgState));
         var ipw = new IndentingPrintWriter(pw);
-        if (Flags.hybridPreRebootDexopt()) {
-            ipw.printf("\nPackage Usage Scores:\n");
-            ipw.increaseIndent();
-            dumpPackageScores(ipw, snapshot);
-            ipw.decreaseIndent();
-        }
+        ipw.printf("\nPackage Usage Scores:\n");
+        ipw.increaseIndent();
+        dumpPackageScores(ipw, snapshot);
+        ipw.decreaseIndent();
         ipw.printf("\nCurrent GC: %s\n", ArtJni.getGarbageCollector());
     }
 
@@ -209,6 +206,10 @@ public class DumpHelper {
                     fileStatus.isPrimaryAbi() ? " [primary-abi]" : "");
             ipw.increaseIndent();
             ipw.printf("[location is %s]\n", fileStatus.getLocationDebugString());
+            String imageLocation = fileStatus.getImageLocationDebugString();
+            if (!imageLocation.isEmpty() && !imageLocation.equals("none")) {
+                ipw.printf("[image location is %s]\n", imageLocation);
+            }
             ipw.decreaseIndent();
         }
     }

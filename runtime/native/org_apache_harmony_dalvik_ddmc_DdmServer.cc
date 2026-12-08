@@ -38,8 +38,13 @@ static void DdmServer_nativeSendChunk(JNIEnv* env, jclass, jint type,
   Runtime::Current()->GetRuntimeCallbacks()->DdmPublishChunk(static_cast<uint32_t>(type), chunk);
 }
 
+static jboolean DdmServer_isDdmDisabled([[maybe_unused]] JNIEnv* env, jclass) {
+  return Dbg::IsDdmDisabled();
+}
+
 static JNINativeMethod gMethods[] = {
-  FAST_NATIVE_METHOD(DdmServer, nativeSendChunk, "(I[BII)V"),
+    FAST_NATIVE_METHOD(DdmServer, nativeSendChunk, "(I[BII)V"),
+    NATIVE_METHOD(DdmServer, isDdmDisabled, "()Z"),
 };
 
 void register_org_apache_harmony_dalvik_ddmc_DdmServer(JNIEnv* env) {

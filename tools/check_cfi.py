@@ -39,12 +39,16 @@ IGNORE : Dict[str, List[str]] = {
     "art_quick_generic_jni_trampoline": ["arm", "i386", "x86_64"],
     # Starts with non-zero offset at the start of the method.
     "art_quick_throw_null_pointer_exception_from_signal": ARCHES,
+    "art_quick_throw_array_bounds_from_signal": ARCHES,
+    "art_quick_throw_string_bounds_from_signal": ARCHES,
+    "art_quick_throw_class_cast_from_signal": ARCHES,
+    "art_quick_deoptimize_from_signal": ARCHES,
     # Pops stack without static control flow past the opcode.
     "nterp_op_return": ["arm", "i386", "x86_64", "riscv64"],
-    "nterp0_op_return": ["aarch64"],
-    "nterp1_op_return": ["aarch64"],
-    "nterp2_op_return": ["aarch64"],
-    "nterp3_op_return": ["aarch64"],
+    "nterp0_op_return": ["arm", "aarch64"],
+    "nterp1_op_return": ["arm", "aarch64"],
+    "nterp2_op_return": ["arm", "aarch64"],
+    "nterp3_op_return": ["arm", "aarch64"],
 }
 
 SP = {"arm": "SP", "aarch64": "WSP", "i386": "ESP", "x86_64": "RSP", "riscv64": "X2"}
@@ -87,6 +91,7 @@ def get_inst_semantics(arch: str) -> List[Any]:
 @dataclass(frozen=True)
 class Error(Exception):
   address: int
+  symbol: str
   message: str
 
 def get_arch(lib: pathlib.Path) -> str:
@@ -113,7 +118,7 @@ def get_src(lib: pathlib.Path) -> List[Source]:
                         check=True)
 
   section_re = re.compile("^debug_line\[0x[0-9a-f]+\]$", re.MULTILINE)
-  filename_re = re.compile('file_names\[ *(\d)+\]:\n\s*name: "(.*)"', re.MULTILINE)
+  filename_re = re.compile('file_names\[ *(\d+)\]:\n\s*name: "(.*)"', re.MULTILINE)
   line_re = re.compile('0x([0-9a-f]{16}) +(\d+) +\d+ +(\d+)'  # pc, line, column, file
                        ' +\d+ +\d +(.*)')                     # isa, discriminator, flag
 
@@ -123,6 +128,24 @@ def get_src(lib: pathlib.Path) -> List[Source]:
     if not any(f.endswith(".S") for f in files.values()):
       continue
     lines = line_re.findall(section)
+    # The linker can eliminate unused code (enabled with -Wl,--gc-sections).
+    # However, it does not remove debug information corresponding to the eliminated code.
+    # As a result, we may end up with obsolete debug line information. This is a known
+    # issue discussed in:
+    # https://discourse.llvm.org/t/lld-how-to-get-rid-of-debug-info-of-sections-deleted-by-garbage-collector/49817
+    #
+    # In such cases, the debug line table starts at address 0 (normally, it should contain
+    # a valid VMA within an executable section), for example:
+    #
+    #     Address            Line   Column File   ISA Discriminator OpIndex Flags
+    # ------------------ ------ ------ ------ --- ------------- ------- -------------
+    # 0x0000000000000000     30      0      1   0             0       0  is_stmt
+    # 0x0000000000000008     41      0      1   0             0       0  is_stmt
+    # ...
+    #
+    # Therefore, check the address of the first row and skip processing if it is 0.
+    if lines and int(lines[0][0], 16) == 0:
+      continue
     results.extend([Source(int(a, 16), files[fn], l, fg) for a, l, fn, fg in lines])
   return sorted(filter(lambda line: "end_sequence" not in line.flag, results))
 
@@ -176,14 +199,14 @@ def get_asm(lib: pathlib.Path) -> List[Asm]:
       results.append(Asm(int(sym[1], 16), sym[2], section))
   return sorted(results)
 
-Inst = collections.namedtuple("Inst", ["pc", "inst"])
+Inst = collections.namedtuple("Inst", ["pc", "inst", "sym"])
 
 def get_instructions(asm: Asm) -> List[Inst]:
   """ Extract individual instructions from disassembled code block """
 
   data = re.sub(r"[ \t]+", " ", asm.data)
   inst_re = re.compile(r"([0-9a-f]+): +(?:[0-9a-f]{2} +)*(.*)")
-  return [Inst(int(pc, 16), inst) for pc, inst in inst_re.findall(data)]
+  return [Inst(int(pc, 16), inst, asm.name) for pc, inst in inst_re.findall(data)]
 
 # PC -> CFA offset (stack size at given PC; None if it not just trivial SP+<integer>)
 CfaOffsets = Dict[int, Optional[int]]
@@ -197,12 +220,12 @@ def get_dwarf_cfa_offsets(insts: List[Inst], fde: Fde) -> CfaOffsets:
   cfa = collections.deque([(int(a, 0), int(o or "0") if r == sp else None) for a, r, o in m])
   if all(offset is None for add, offset in cfa):
     # This would create result that never checks anything.
-    raise Error(insts[0].pc, "No trivial CFA offsets. Add function to IGNORE list?")
+    raise Error(insts[0].pc, insts[0].sym, "No trivial CFA offsets. Add function to IGNORE list?")
 
   # Create map from instruction PCs to corresponding CFA offsets.
   offset: Optional[int] = INITIAL_OFFSET.get(arch, 0)
   result: CfaOffsets = {}
-  for pc, inst in insts:
+  for pc, inst, _ in insts:
     while cfa and cfa[0][0] <= pc:
       offset = cfa.popleft()[1]
     result[pc] = offset
@@ -214,7 +237,7 @@ def get_inferred_cfa_offsets(insts: List[Inst]) -> CfaOffsets:
   rexprs = get_inst_semantics(arch)
   offset: Optional[int] = INITIAL_OFFSET.get(arch, 0)
   result: CfaOffsets = {}
-  for pc, inst in insts:
+  for pc, inst, sym in insts:
     # Set current offset for PC, unless branch already set it.
     offset = result.setdefault(pc, offset)
 
@@ -227,8 +250,8 @@ def get_inferred_cfa_offsets(insts: List[Inst]) -> CfaOffsets:
           new_pc = adjust_pc(m)
           if insts[0].pc <= new_pc <= insts[-1].pc:
             if new_pc in result and result[new_pc] != new_offset:
-              raise Error(pc, "Inconsistent branch (old={} new={})"
-                              .format(result[new_pc], new_offset))
+              raise Error(pc, sym, "Inconsistent branch (old={} new={})"
+                                   .format(result[new_pc], new_offset))
             result[new_pc] = new_offset
         else:
           offset = new_offset
@@ -241,15 +264,16 @@ def check_fde(fde: Fde, insts: List[Inst], srcs) -> None:
   dwarf_cfa_offsets = get_dwarf_cfa_offsets(insts, fde)
   inferred_cfa_offsets = get_inferred_cfa_offsets(insts)
 
-  for pc, inst in insts:
+  for pc, inst, sym in insts:
     if dwarf_cfa_offsets[pc] is not None and dwarf_cfa_offsets[pc] != inferred_cfa_offsets[pc]:
       if pc in srcs:  # Only report if it maps to source code (not padding or literals).
         for inst2 in insts:
-          print("0x{:08x} [{}]: dwarf={} inferred={} {}".format(
-                    inst2.pc, srcs.get(inst2.pc, ""),
-                    str(dwarf_cfa_offsets[inst2.pc]), str(inferred_cfa_offsets[inst2.pc]),
-                    inst2.inst.strip()))
-        raise Error(pc, "DWARF offset does not match inferred offset")
+          if inst2.sym == sym:
+            print("0x{:08x} [{}]: dwarf={} inferred={} {}".format(
+                      inst2.pc, srcs.get(inst2.pc, ""),
+                      str(dwarf_cfa_offsets[inst2.pc]), str(inferred_cfa_offsets[inst2.pc]),
+                      inst2.inst.strip()))
+        raise Error(pc, sym, "DWARF offset does not match inferred offset")
 
 def check_lib(lib: pathlib.Path) -> int:
   global arch
@@ -268,7 +292,7 @@ def check_lib(lib: pathlib.Path) -> int:
       continue  # Ignore if it is not hand-written assembly.
 
     # Assembly instructions (one FDE can cover several assembly chunks).
-    all_insts, name = [], ""
+    all_insts = []
     while asms and asms[0].pc < fde.end:
       asm = asms.popleft()
       if asm.pc < fde.pc:
@@ -278,7 +302,6 @@ def check_lib(lib: pathlib.Path) -> int:
         seen.update([inst.pc for inst in insts])
         continue
       all_insts.extend(insts)
-      name = name or asm.name
     if not all_insts:
       continue  # No assembly
 
@@ -287,7 +310,7 @@ def check_lib(lib: pathlib.Path) -> int:
       check_fde(fde, all_insts, srcs)
     except Error as e:
       print("0x{:08x} [{}]: ERROR in {}: {}\n"
-            .format(e.address, srcs.get(e.address, ""), name, e.message))
+            .format(e.address, srcs.get(e.address, ""), e.symbol, e.message))
       fail += 1
     seen.update([inst.pc for inst in all_insts])
   for pc in sorted(set(srcs.keys()) - seen):

@@ -359,9 +359,9 @@ static bool OpenDexFilesBase64(const char* base64,
   // read dex file(s)
   static constexpr bool kVerifyChecksum = true;
   std::vector<std::unique_ptr<const DexFile>> tmp;
-  DexFileLoader dex_file_loader(dex_bytes->data(), dex_bytes->size(), location);
-  bool success =
-      dex_file_loader.Open(/* verify= */ true, kVerifyChecksum, error_code, error_msg, dex_files);
+  DexFileLoader dex_file_loader(dex_bytes->data(), dex_bytes->size());
+  bool success = dex_file_loader.Open(
+      location, /* verify= */ true, kVerifyChecksum, error_code, error_msg, dex_files);
   return success;
 }
 
@@ -388,8 +388,9 @@ static std::unique_ptr<const DexFile> OpenDexFileInMemoryBase64(const char* base
   DecodeDexFile(base64, dex_bytes);
 
   std::string error_message;
-  DexFileLoader dex_file_loader(dex_bytes->data(), dex_bytes->size(), location);
-  std::unique_ptr<const DexFile> dex_file(dex_file_loader.Open(location_checksum,
+  DexFileLoader dex_file_loader(dex_bytes->data(), dex_bytes->size());
+  std::unique_ptr<const DexFile> dex_file(dex_file_loader.Open(DexLocation(location),
+                                                               location_checksum,
                                                                /* oat_dex_file= */ nullptr,
                                                                /* verify= */ true,
                                                                /* verify_checksum= */ true,
@@ -494,9 +495,9 @@ TEST_F(DexFileLoaderTest, Version42Rejected) {
   DexFileLoaderErrorCode error_code;
   std::string error_msg;
   std::vector<std::unique_ptr<const DexFile>> dex_files;
-  DexFileLoader dex_file_loader(dex_bytes.data(), dex_bytes.size(), kLocationString);
+  DexFileLoader dex_file_loader(dex_bytes.data(), dex_bytes.size());
   ASSERT_FALSE(dex_file_loader.Open(
-      /* verify= */ true, kVerifyChecksum, &error_code, &error_msg, &dex_files));
+      kLocationString, /* verify= */ true, kVerifyChecksum, &error_code, &error_msg, &dex_files));
 }
 
 TEST_F(DexFileLoaderTest, ContainerDex) {
@@ -531,9 +532,9 @@ TEST_F(DexFileLoaderTest, ZeroLengthDexRejected) {
   DexFileLoaderErrorCode error_code;
   std::string error_msg;
   std::vector<std::unique_ptr<const DexFile>> dex_files;
-  DexFileLoader dex_file_loader(dex_bytes.data(), dex_bytes.size(), kLocationString);
+  DexFileLoader dex_file_loader(dex_bytes.data(), dex_bytes.size());
   ASSERT_FALSE(dex_file_loader.Open(
-      /* verify= */ true, kVerifyChecksum, &error_code, &error_msg, &dex_files));
+      kLocationString, /* verify= */ true, kVerifyChecksum, &error_code, &error_msg, &dex_files));
 }
 
 TEST_F(DexFileLoaderTest, GetMultiDexZipEntryName) {
@@ -546,27 +547,27 @@ TEST_F(DexFileLoaderTest, GetMultiDexZipEntryName) {
 TEST_F(DexFileLoaderTest, GetMultiDexLocation) {
   std::string dex_location_str = "/system/app/framework.jar";
   const char* dex_location = dex_location_str.c_str();
-  ASSERT_EQ("/system/app/framework.jar", DexFileLoader::GetMultiDexLocation(dex_location, 0));
-  ASSERT_EQ("/system/app/framework.jar!classes2.dex",
-            DexFileLoader::GetMultiDexLocation(dex_location, 1));
-  ASSERT_EQ("/system/app/framework.jar!classes101.dex",
-            DexFileLoader::GetMultiDexLocation(dex_location, 100));
+  ASSERT_EQ("/system/app/framework.jar", DexLocation(dex_location, 0).ToString());
+  ASSERT_EQ("/system/app/framework.jar!1",
+            DexLocation(dex_location, 1).ToString());
+  ASSERT_EQ("/system/app/framework.jar!100",
+            DexLocation(dex_location, 100).ToString());
 }
 
 TEST(DexFileUtilsTest, GetBaseLocationAndMultiDexSuffix) {
-  EXPECT_EQ("/foo/bar/baz.jar", DexFileLoader::GetBaseLocation("/foo/bar/baz.jar"));
-  EXPECT_EQ("/foo/bar/baz.jar", DexFileLoader::GetBaseLocation("/foo/bar/baz.jar!classes.dex"));
-  EXPECT_EQ("/foo/bar/baz.jar", DexFileLoader::GetBaseLocation("/foo/bar/baz.jar!classes2.dex"));
-  EXPECT_EQ("/foo/bar/baz.jar", DexFileLoader::GetBaseLocation("/foo/bar/baz.jar!classes8.dex"));
-  EXPECT_EQ("/foo/bar/baz.jar", DexFileLoader::GetBaseLocation("/foo/bar/baz.jar!0"));
-  EXPECT_EQ("/foo/bar/baz.jar", DexFileLoader::GetBaseLocation("/foo/bar/baz.jar!1"));
-  EXPECT_EQ(0u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar").second);
-  EXPECT_EQ(0u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar!classes.dex").second);
-  EXPECT_EQ(1u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar!classes2.dex").second);
-  EXPECT_EQ(7u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar!classes8.dex").second);
-  EXPECT_EQ(0u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar!0").second);
-  EXPECT_EQ(1u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar!1").second);
-  EXPECT_EQ(10u, DexFileLoader::SplitMultiDexLocation("/foo/bar/baz.jar!10").second);
+  EXPECT_EQ("/foo/bar/baz.jar", DexLocation("/foo/bar/baz.jar").Base());
+  EXPECT_EQ("/foo/bar/baz.jar", DexLocation("/foo/bar/baz.jar!classes.dex").Base());
+  EXPECT_EQ("/foo/bar/baz.jar", DexLocation("/foo/bar/baz.jar!classes2.dex").Base());
+  EXPECT_EQ("/foo/bar/baz.jar", DexLocation("/foo/bar/baz.jar!classes8.dex").Base());
+  EXPECT_EQ("/foo/bar/baz.jar", DexLocation("/foo/bar/baz.jar!0").Base());
+  EXPECT_EQ("/foo/bar/baz.jar", DexLocation("/foo/bar/baz.jar!1").Base());
+  EXPECT_EQ(0u, DexLocation("/foo/bar/baz.jar").Index());
+  EXPECT_EQ(0u, DexLocation("/foo/bar/baz.jar!classes.dex").Index());
+  EXPECT_EQ(1u, DexLocation("/foo/bar/baz.jar!classes2.dex").Index());
+  EXPECT_EQ(7u, DexLocation("/foo/bar/baz.jar!classes8.dex").Index());
+  EXPECT_EQ(0u, DexLocation("/foo/bar/baz.jar!0").Index());
+  EXPECT_EQ(1u, DexLocation("/foo/bar/baz.jar!1").Index());
+  EXPECT_EQ(10u, DexLocation("/foo/bar/baz.jar!10").Index());
 }
 
 TEST_F(DexFileLoaderTest, ZipOpenClassesPresent) {

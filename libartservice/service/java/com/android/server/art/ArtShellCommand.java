@@ -18,6 +18,7 @@ package com.android.server.art;
 
 import static com.android.art.rw.flags.Flags.pmCompileVerboseLogging;
 
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.os.Binder;
@@ -26,6 +27,7 @@ import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.os.ParcelFileDescriptor.AutoCloseInputStream;
 import android.os.Process;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -34,7 +36,6 @@ import android.system.StructStat;
 
 import androidx.annotation.RequiresApi;
 
-import com.android.art.rw.flags.Flags;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.modules.utils.BasicShellCommandHandler;
@@ -97,9 +98,8 @@ import java.util.function.Function;
 
 /**
  * This class handles ART shell commands.
- *
- * @hide
  */
+@Hide
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public final class ArtShellCommand extends BasicShellCommandHandler {
     /** The default location for profile dumps. */
@@ -232,6 +232,7 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
         boolean verbose = false;
         boolean forceMergeProfile = false;
         boolean forceCompilerFilter = false;
+        boolean forceAppImageOptional = false;
         String verboseLogTags = null;
 
         String opt;
@@ -304,6 +305,9 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
                 case "--force-merge-profile":
                     forceMergeProfile = true;
                     break;
+                case "--force-app-image-optional":
+                    forceAppImageOptional = true;
+                    break;
                 default:
                     pw.println("Error: Unknown option: " + opt);
                     return 1;
@@ -342,6 +346,10 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
         if (forceCompilerFilter) {
             paramsBuilder.setFlags(
                     ArtFlags.FLAG_FORCE_COMPILER_FILTER, ArtFlags.FLAG_FORCE_COMPILER_FILTER);
+        }
+        if (forceAppImageOptional) {
+            paramsBuilder.setFlags(
+                    ArtFlags.FLAG_FORCE_APP_IMAGE_OPTIONAL, ArtFlags.FLAG_FORCE_APP_IMAGE_OPTIONAL);
         }
         if (splitArg != null) {
             if (scopeFlags != 0) {
@@ -580,12 +588,17 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
             @NonNull PrintWriter pw, @NonNull PackageManagerLocal.FilteredSnapshot snapshot)
             throws SnapshotProfileException {
         boolean dumpClassesAndMethods = false;
+        boolean includeCachedProcesses = false;
 
         String opt;
         while ((opt = getNextOption()) != null) {
             switch (opt) {
                 case "--dump-classes-and-methods": {
                     dumpClassesAndMethods = true;
+                    break;
+                }
+                case "--include-cached-processes": {
+                    includeCachedProcesses = true;
                     break;
                 }
                 default:
@@ -605,10 +618,11 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
             // from being impacted by this behavior.
             pw.println("Waiting for app processes to flush profiles...");
             pw.flush();
-            long startTimeMs = System.currentTimeMillis();
-            if (mInjector.getArtManagerLocal().flushProfiles(snapshot, packageName)) {
+            long startTimeMs = SystemClock.elapsedRealtime();
+            if (mInjector.getArtManagerLocal().flushProfiles(
+                        snapshot, packageName, includeCachedProcesses)) {
                 pw.printf("App processes flushed profiles in %dms\n",
-                        System.currentTimeMillis() - startTimeMs);
+                        SystemClock.elapsedRealtime() - startTimeMs);
             } else {
                 pw.println("Timed out while waiting for app processes to flush profiles");
             }
@@ -925,7 +939,7 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
         pw.flush();
 
         Thread progressThread = null;
-        if (progressCallback != null && Flags.hybridPreRebootDexopt()) {
+        if (progressCallback != null) {
             progressThread = new Thread(() -> {
                 while (true) {
                     Float progress = job.getProgress();
@@ -1055,7 +1069,8 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
     public static void printHelp(@NonNull PrintWriter pw) {
         pw.println("compile [-r COMPILATION_REASON] [-m COMPILER_FILTER] [-p PRIORITY] [-f]");
         pw.println("    [--primary-dex] [--secondary-dex] [--include-dependencies] [--full]");
-        pw.println("    [--split SPLIT_NAME] [--reset] [--force-merge-profile] [-v[:LOG_TAGS]]");
+        pw.println("    [--split SPLIT_NAME] [--reset] [--force-merge-profile]");
+        pw.println("    [--force-app-image-optional] [-v[:LOG_TAGS]]");
         pw.println("    [-a | PACKAGE_NAME]");
         pw.println("  Dexopt a package or all packages.");
         pw.println("  Options:");
@@ -1098,6 +1113,8 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
         pw.println("       https://cs.android.com/search?q=s:^art::LogVerbosity$%20f:^art/libartbase/base/logging.h");
         pw.println("    --force-merge-profile Force merge profiles even if the difference between");
         pw.println("       before and after the merge is not significant.");
+        pw.println("    --force-app-image-optional Forces generation of app images that are");
+        pw.println("       purely optional at runtime. Only used with profile-based compilation.");
         pw.println("  Scope options:");
         pw.println("    --primary-dex Dexopt primary dex files only (all APKs that are installed");
         pw.println("      as part of the package, including the base APK and all other split");
@@ -1166,7 +1183,8 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
         pw.println("      If not specified, the command snapshots the profile of the base APK,");
         pw.println("      and the output filename is 'PACKAGE_NAME.prof'");
         pw.println();
-        pw.println("dump-profiles [--dump-classes-and-methods] PACKAGE_NAME");
+        pw.println("dump-profiles [--dump-classes-and-methods] [--include-cached-processes] "
+                + "PACKAGE_NAME");
         pw.println("  Dump the profiles of the given app in text format and save the outputs to");
         pw.println("  '" + PROFILE_DEBUG_LOCATION + "'.");
         pw.println("  The profile of the base APK is dumped to 'PACKAGE_NAME-primary.prof.txt'");
@@ -1365,9 +1383,15 @@ public final class ArtShellCommand extends BasicShellCommandHandler {
 
     @NonNull
     private String dexoptResultStatusToSimpleString(@DexoptResultStatus int status) {
-        return (status == DexoptResult.DEXOPT_SKIPPED || status == DexoptResult.DEXOPT_PERFORMED)
-                ? "Success"
-                : "Failure";
+        if (status == DexoptResult.DEXOPT_FAILED) {
+            return "Failure";
+        } else if (status == DexoptResult.DEXOPT_CANCELLED) {
+            return "Cancelled";
+        } else if (status == DexoptResult.DEXOPT_SKIPPED && pmCompileVerboseLogging()) {
+            return "Skipped";
+        } else {
+            return "Success";
+        }
     }
 
     private void printDexoptResult(@NonNull PrintWriter pw, @NonNull DexoptResult result,

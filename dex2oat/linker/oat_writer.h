@@ -88,6 +88,8 @@ class OatKeyValueStore {
   // `bool`.
   void Put(const std::string& k, const char* v) { Put(k, std::string(v)); }
 
+  bool Contains(const std::string& k) const { return map_.find(k) != map_.end(); }
+
  private:
   SafeMap<std::string, std::string> map_;
 
@@ -167,7 +169,7 @@ class OatWriter {
       File&& dex_file_fd,
       const char* location);
   // Add dex file source from raw memory.
-  bool AddRawDexFileSource(const std::shared_ptr<DexFileContainer>& container,
+  bool AddRawDexFileSource(const std::shared_ptr<DexStorage>& storage,
                            const uint8_t* dex_file_begin,
                            const char* location,
                            uint32_t location_checksum);

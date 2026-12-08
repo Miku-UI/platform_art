@@ -39,26 +39,36 @@ template<typename RT> class ReflectiveHandle;
 namespace jni {
 
 class ScopedEnableSuspendAllJniIdQueries;
+
 class JniIdManager {
  public:
+  static constexpr size_t kNumFlagBits = 2;
+  static constexpr uintptr_t kFlagMask = (1u << kNumFlagBits) - 1;
+
   template <typename T,
             typename = typename std::enable_if<std::is_same_v<T, jmethodID> ||
                                                std::is_same_v<T, jfieldID>>>
   static constexpr bool IsIndexId(T val) {
-    return val == nullptr || reinterpret_cast<uintptr_t>(val) % 2 == 1;
+    return val == nullptr || (reinterpret_cast<uintptr_t>(val) & kFlagMask) == 1;
   }
 
   void Init(Thread* self) REQUIRES_SHARED(Locks::mutator_lock_);
 
   EXPORT ArtMethod* DecodeMethodId(jmethodID method) REQUIRES(!Locks::jni_id_lock_);
-  EXPORT ArtField* DecodeFieldId(jfieldID field) REQUIRES(!Locks::jni_id_lock_);
+  EXPORT std::pair<ObjPtr<mirror::Class>, ArtField*> DecodeFieldId(jfieldID field)
+      REQUIRES(!Locks::jni_id_lock_)
+      REQUIRES_SHARED(Locks::mutator_lock_);
   EXPORT jmethodID EncodeMethodId(ReflectiveHandle<ArtMethod> method) REQUIRES(!Locks::jni_id_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
   EXPORT jmethodID EncodeMethodId(ArtMethod* method) REQUIRES(!Locks::jni_id_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
-  EXPORT jfieldID EncodeFieldId(ReflectiveHandle<ArtField> field) REQUIRES(!Locks::jni_id_lock_)
+  EXPORT jfieldID EncodeFieldId(Handle<mirror::Class> declaring_class,
+                                ReflectiveHandle<ArtField> field)
+      REQUIRES(!Locks::jni_id_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
-  EXPORT jfieldID EncodeFieldId(ArtField* field) REQUIRES(!Locks::jni_id_lock_)
+  EXPORT jfieldID EncodeFieldId(Handle<mirror::Class> declaring_class,
+                                ArtField* field)
+      REQUIRES(!Locks::jni_id_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   void VisitReflectiveTargets(ReflectiveValueVisitor* rvv)
@@ -66,16 +76,12 @@ class JniIdManager {
 
   void VisitRoots(RootVisitor* visitor) REQUIRES_SHARED(Locks::mutator_lock_);
 
-  EXPORT ObjPtr<mirror::Object> GetPointerMarker() REQUIRES_SHARED(Locks::mutator_lock_);
-
  private:
   template <typename ArtType>
-  uintptr_t EncodeGenericId(ReflectiveHandle<ArtType> t) REQUIRES(!Locks::jni_id_lock_)
+  uintptr_t EncodeGenericId(Handle<mirror::Class> declaring_class,
+                            ReflectiveHandle<ArtType> t)
+      REQUIRES(!Locks::jni_id_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
-  template <typename ArtType>
-  ArtType* DecodeGenericId(uintptr_t input) REQUIRES(!Locks::jni_id_lock_);
-  template <typename ArtType> std::vector<ArtType*>& GetGenericMap()
-      REQUIRES(Locks::jni_id_lock_);
   template <typename ArtType> uintptr_t GetNextId(JniIdType id)
       REQUIRES_SHARED(Locks::mutator_lock_)
       REQUIRES(Locks::jni_id_lock_);
@@ -90,7 +96,12 @@ class JniIdManager {
   uintptr_t next_method_id_ GUARDED_BY(Locks::jni_id_lock_) = 1u;
   std::vector<ArtMethod*> method_id_map_ GUARDED_BY(Locks::jni_id_lock_);
   uintptr_t next_field_id_ GUARDED_BY(Locks::jni_id_lock_) = 1u;
-  std::vector<ArtField*> field_id_map_ GUARDED_BY(Locks::jni_id_lock_);
+  std::vector<std::pair<GcRoot<mirror::Class>, ArtField*>> field_id_map_
+      GUARDED_BY(Locks::jni_id_lock_);
+  // Cache of declaring classes for fields whose JNI ID allocations were deferred
+  // (allocated while thread suspension was requested/active). Used during EndDefer()
+  // to populate the class JNI ID array.
+  std::vector<GcRoot<mirror::Class>> deferred_field_classes_ GUARDED_BY(Locks::jni_id_lock_);
 
   // If non-zero indicates that some thread is trying to allocate ids without being able to update
   // the method->id mapping (due to not being able to allocate or something). In this case decode
@@ -102,11 +113,7 @@ class JniIdManager {
   // min jfieldID that might not have it's field->id mapping filled in.
   uintptr_t deferred_allocation_field_id_start_ GUARDED_BY(Locks::jni_id_lock_) = 0u;
 
-  GcRoot<mirror::Object> pointer_marker_;
-
   friend class ScopedEnableSuspendAllJniIdQueries;
-  // For GetPointerMarker
-  friend class mirror::ClassExt;
 };
 
 // A scope that will enable using the Encode/Decode JNI id functions with all threads suspended.

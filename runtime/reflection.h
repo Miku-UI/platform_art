@@ -35,11 +35,13 @@ union JValue;
 class ScopedObjectAccessAlreadyRunnable;
 class ShadowFrame;
 
-EXPORT ObjPtr<mirror::Object> BoxPrimitive(Primitive::Type src_class, const JValue& value)
+// Get a boxed primitive object from boxing cache or allocate a new boxed primitive object.
+EXPORT ObjPtr<mirror::Object> BoxPrimitive(Primitive::Type src_class, JValue value)
     REQUIRES_SHARED(Locks::mutator_lock_);
 
 EXPORT bool UnboxPrimitiveForField(ObjPtr<mirror::Object> o,
                                    ObjPtr<mirror::Class> dst_class,
+                                   ObjPtr<mirror::Class> declaring_class,
                                    ArtField* f,
                                    JValue* unboxed_value) REQUIRES_SHARED(Locks::mutator_lock_);
 
@@ -110,7 +112,7 @@ jobject InvokeMethod(const ScopedObjectAccessAlreadyRunnable& soa,
 // initialized, and that the receiver is an instance of the class.
 void InvokeConstructor(const ScopedObjectAccessAlreadyRunnable& soa,
                        ArtMethod* constructor,
-                       ObjPtr<mirror::Object> receiver,
+                       jobject receiver,
                        jobject args)
     REQUIRES_SHARED(Locks::mutator_lock_);
 

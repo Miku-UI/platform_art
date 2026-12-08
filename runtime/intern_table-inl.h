@@ -70,7 +70,7 @@ inline bool InternTable::StringEquals::operator()(const GcRoot<mirror::String>& 
     // not on extended ASCII which is up to 0xff.
     return b.GetUtf8Data()[a_length] == 0 &&
            memcmp(b.GetUtf8Data(), a_string->GetValueCompressed(), a_length * sizeof(uint8_t)) == 0;
-  } else if (mirror::kUseStringCompression && b.GetUtf8Data()[a_length] == 0) {
+  } else if (b.GetUtf8Data()[a_length] == 0) {
     // ASCII string `b` cannot equal non-ASCII `a_string`.
     return false;
   } else {
@@ -87,7 +87,9 @@ inline void InternTable::AddImageStringsToTable(gc::space::ImageSpace* image_spa
   const ImageHeader& header = image_space->GetImageHeader();
   const ImageSection& section = header.GetInternedStringsSection();
   if (section.Size() > 0) {
-    AddTableFromMemory(image_space->Begin() + section.Offset(), visitor, !header.IsAppImage());
+    AddTableFromMemory(image_space->Begin() + section.Offset(),
+                       visitor,
+                       !image_space->GetGlobalImageHeader().IsAppImage());
   }
 }
 

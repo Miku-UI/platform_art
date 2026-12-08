@@ -19,20 +19,21 @@
 
 #include <memory>
 #include <ostream>
-#include <string_view>
 #include <string>
+#include <string_view>
 #include <tuple>
-#include <vector>
 #include <variant>
+#include <vector>
 
-#include "base/macros.h"
-#include "base/indenter.h"
 #include "base/calloc_arena_pool.h"
+#include "base/indenter.h"
+#include "base/macros.h"
 #include "base/scoped_arena_allocator.h"
 #include "builder.h"
 #include "common_compiler_test.h"
 #include "dex/code_item_accessors-inl.h"
 #include "dex/dex_file.h"
+#include "dex/dex_file_loader.h"
 #include "dex/dex_instruction.h"
 #include "dex/standard_dex_file.h"
 #include "driver/dex_compilation_unit.h"
@@ -245,13 +246,12 @@ class OptimizingUnitTestHelper {
 
     // Create the dex file based on the fake data. Call the constructor so that we can use virtual
     // functions. Don't use the arena for the StandardDexFile otherwise the dex location leaks.
-    auto container =
-        std::make_shared<MemoryDexFileContainer>(dex_data, sizeof(StandardDexFile::Header));
+    auto storage = DexFileLoader::CreateMemoryDexStorage(dex_data, sizeof(StandardDexFile::Header));
     dex_files_.emplace_back(new StandardDexFile(dex_data,
-                                                "no_location",
-                                                /*location_checksum=*/ 0,
-                                                /*oat_dex_file=*/ nullptr,
-                                                std::move(container)));
+                                                DexLocation("no_location"),
+                                                /*location_checksum=*/0,
+                                                /*oat_dex_file=*/nullptr,
+                                                std::move(storage)));
 
     graph_ = new (allocator) HGraph(
         allocator,
@@ -595,6 +595,7 @@ class OptimizingUnitTestHelper {
     HInstanceFieldSet* ifield_set = new (GetAllocator()) HInstanceFieldSet(
         object,
         data,
+        /* declaring_class= */ Handle<mirror::Class>(),
         /* field= */ nullptr,
         field_type,
         /* field_offset= */ off,
@@ -614,6 +615,7 @@ class OptimizingUnitTestHelper {
                                    uint32_t dex_pc = kNoDexPc) {
     HInstanceFieldGet* ifield_get = new (GetAllocator()) HInstanceFieldGet(
         object,
+        /* declaring_class= */ Handle<mirror::Class>(),
         /* field= */ nullptr,
         /* field_type= */ type,
         /* field_offset= */ off,
@@ -683,15 +685,17 @@ class OptimizingUnitTestHelper {
                                  DataType::Type field_type,
                                  uint32_t dex_pc = kNoDexPc) {
     CHECK(field->IsStatic());
-    HStaticFieldGet* sget = new (GetAllocator()) HStaticFieldGet(load_class,
-                                                                 field,
-                                                                 field_type,
-                                                                 field->GetOffset(),
-                                                                 field->IsVolatile(),
-                                                                 kUnknownFieldIndex,
-                                                                 kUnknownClassDefIndex,
-                                                                 graph_->GetDexFile(),
-                                                                 dex_pc);
+    HStaticFieldGet* sget =
+        new (GetAllocator()) HStaticFieldGet(load_class,
+                                             /* declaring_class= */ Handle<mirror::Class>(),
+                                             field,
+                                             field_type,
+                                             field->GetOffset(),
+                                             field->IsVolatile(),
+                                             kUnknownFieldIndex,
+                                             kUnknownClassDefIndex,
+                                             graph_->GetDexFile(),
+                                             dex_pc);
     AddOrInsertInstruction(block, sget);
     return sget;
   }

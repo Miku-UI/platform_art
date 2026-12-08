@@ -17,9 +17,9 @@
 #ifndef ART_ARTD_ARTD_H_
 #define ART_ARTD_ARTD_H_
 
+#include <poll.h>
 #include <sys/inotify.h>
 #include <sys/mount.h>
-#include <sys/poll.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -46,7 +46,9 @@
 #include "base/os.h"
 #include "base/pidfd.h"
 #include "exec_utils.h"
+#include "file_utils.h"
 #include "oat/oat_file_assistant_context.h"
+#include "secure_compilation.h"
 #include "tools/cmdline_builder.h"
 #include "tools/system_properties.h"
 
@@ -73,7 +75,11 @@ class ArtdInjector {
 
   virtual int Kill(pid_t pid, int sig) { return kill(pid, sig); }
 
-  android::base::Result<struct stat> Fstat(const File& file);
+  android::base::Result<struct stat> Fstat(const File& file) {
+    return Fstat(FileHolderInterface::FileInfo(&file));
+  }
+
+  android::base::Result<struct stat> Fstat(const FileHolderInterface::FileInfo& file_info);
 
   virtual int Fstat(int fd, struct stat* statbuf) { return fstat(fd, statbuf); }
 
@@ -104,6 +110,18 @@ class ArtdInjector {
   GetPreRebootBuildSystemProperties();
 
   virtual android::base::Result<std::string> GetApexVersions(Artd* artd);
+
+  virtual android::base::Result<std::unique_ptr<compos::SecureCompilationContextInterface>>
+  CreateSecureCompilationContext(int timeout_seconds) {
+    return compos::SecureCompilationContext::Create(timeout_seconds);
+  }
+
+  virtual android::base::Result<void> EnableFsVerity(const File& file);
+
+  virtual android::base::Result<std::unique_ptr<compos::SecureVerificationContextInterface>>
+  CreateSecureVerificationContext() const {
+    return compos::SecureVerificationContext::Create();
+  }
 };
 
 class ArtdCancellationSignal : public aidl::com::android::server::art::BnArtdCancellationSignal {
@@ -112,20 +130,44 @@ class ArtdCancellationSignal : public aidl::com::android::server::art::BnArtdCan
 
   ndk::ScopedAStatus cancel() override;
 
-  ndk::ScopedAStatus getType(int64_t* _aidl_return) override;
-
   // Returns callbacks to be provided to `ExecUtils`, to register/unregister the process with this
   // cancellation signal.
   ExecCallbacks CreateExecCallbacks();
 
+  android::base::Result<int64_t> RegisterCancelClosure(
+      std::optional<int64_t> id, std::function<ndk::ScopedAStatus()>&& on_cancel) {
+    int64_t id_to_use;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!id.has_value()) {
+      id_to_use = next_available_closure_id_--;
+    } else {
+      id_to_use = id.value();
+      if (id_to_use < 0) {
+        return Errorf("Invalid closure id: {}", id_to_use);
+      }
+    }
+    if (is_cancelled_) {
+      on_cancel();
+    }
+    cancel_closures_.emplace(id_to_use, std::move(on_cancel));
+    return id_to_use;
+  }
+
+  void UnregisterCancelClosure(int64_t id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    cancel_closures_.erase(id);
+  }
+
   bool IsCancelled();
 
  private:
+  std::unordered_map<int64_t, std::function<ndk::ScopedAStatus()>> cancel_closures_ GUARDED_BY(mu_);
   std::mutex mu_;
   // True if cancellation has been signaled.
   bool is_cancelled_ GUARDED_BY(mu_) = false;
-  // The pids of currently running child processes that are bound to this signal.
-  std::unordered_set<pid_t> pids_ GUARDED_BY(mu_);
+  // Auto-assigned closure ids start at -1 and decrement.
+  // Explicitly assigned closure ids are all positive.
+  int64_t next_available_closure_id_ GUARDED_BY(mu_) = -1;
 
   ArtdInjector* const injector_;
 };
@@ -187,6 +229,14 @@ class Artd : public aidl::com::android::server::art::BnArtd {
       const std::string& in_instructionSet,
       const std::optional<std::string>& in_classLoaderContext,
       aidl::com::android::server::art::GetDexoptStatusResult* _aidl_return) override;
+
+  ndk::ScopedAStatus verifyDexoptArtifacts(
+      const aidl::com::android::server::art::ArtifactsPath& in_artifactsPath,
+      const std::string& in_dexFile,
+      const std::string& in_instructionSet,
+      const std::optional<std::string>& in_classLoaderContext,
+      const aidl::com::android::server::art::VerificationOptions& in_verificationOptions,
+      /*out*/ bool* _aidl_return) override;
 
   ndk::ScopedAStatus isProfileUsable(const aidl::com::android::server::art::ProfilePath& in_profile,
                                      const std::string& in_dexFile,
@@ -265,6 +315,22 @@ class Artd : public aidl::com::android::server::art::BnArtd {
           in_cancellationSignal,
       const ndk::ScopedFileDescriptor& in_loggingFd,
       aidl::com::android::server::art::ArtdDexoptResult* _aidl_return) override;
+
+  ndk::ScopedAStatus BuildDex2OatArgs(
+      const aidl::com::android::server::art::OutputArtifacts& in_outputArtifacts,
+      const std::string& in_dexFile,
+      const std::string& in_instructionSet,
+      const std::optional<std::string>& in_classLoaderContext,
+      const std::string& in_compilerFilter,
+      const std::optional<aidl::com::android::server::art::ProfilePath>& in_profile,
+      const std::optional<aidl::com::android::server::art::VdexPath>& in_inputVdex,
+      const std::optional<aidl::com::android::server::art::DexMetadataPath>& in_dmFile,
+      aidl::com::android::server::art::PriorityClass in_priorityClass,
+      const aidl::com::android::server::art::DexoptOptions& in_dexoptOptions,
+      bool only_generate_args,
+      /*out*/ FileHolderInterface* file_holder,
+      /*out*/ art::tools::CmdlineBuilderBase* args_ptr,
+      /*out*/ art::tools::CmdlineBuilderBase* art_exec_args_ptr);
 
   ndk::ScopedAStatus createCancellationSignal(
       std::shared_ptr<aidl::com::android::server::art::IArtdCancellationSignal>* _aidl_return)
@@ -360,6 +426,9 @@ class Artd : public aidl::com::android::server::art::BnArtd {
 
   android::base::Result<const std::vector<std::string>*> GetBootClassPath() EXCLUDES(cache_mu_);
 
+  android::base::Result<const std::vector<std::string>*> GetDex2oatBootClassPath()
+      EXCLUDES(cache_mu_);
+
   bool UseJitZygote() EXCLUDES(cache_mu_);
   bool UseJitZygoteLocked() REQUIRES(cache_mu_);
 
@@ -389,16 +458,18 @@ class Artd : public aidl::com::android::server::art::BnArtd {
 
   bool ShouldCreateSwapFileForDexopt();
 
-  void AddBootImageFlags(/*out*/ art::tools::CmdlineBuilder& args);
-
   void AddCompilerConfigFlags(const std::string& instruction_set,
                               const std::string& compiler_filter,
                               const aidl::com::android::server::art::DexoptOptions& dexopt_options,
-                              /*out*/ art::tools::CmdlineBuilder& args);
+                              /*out*/ art::tools::CmdlineBuilderBase& args);
 
   void AddPerfConfigFlags(aidl::com::android::server::art::PriorityClass priority_class,
-                          /*out*/ art::tools::CmdlineBuilder& art_exec_args,
-                          /*out*/ art::tools::CmdlineBuilder& args);
+                          /*out*/ art::tools::CmdlineBuilderBase& art_exec_args,
+                          /*out*/ art::tools::CmdlineBuilderBase& args);
+
+  ndk::ScopedAStatus AddBcpAndBootImageFlags(const std::string& instruction_set,
+                                             /*out*/ FileHolderInterface* file_holder,
+                                             /*out*/ art::tools::CmdlineBuilderBase& args);
 
   // Creates a new dir at `source` and bind-mounts it at `target`.
   android::base::Result<void> BindMountNewDir(const std::string& source,

@@ -22,6 +22,9 @@
 #include "base/utils.h"
 #include "entrypoints/quick/runtime_entrypoints_list.h"
 #include "fault_handler.h"
+#include "interpreter/mterp/nterp_entrypoints.h"
+#include "oat/oat_quick_method_header.h"
+#include "thread-current-inl.h"
 
 #include <sys/ucontext.h>
 
@@ -36,7 +39,10 @@ static constexpr bool kSimDebuggerEnabled = false;
 
 extern "C" const void* GetQuickInvokeStub();
 extern "C" const void* GetQuickInvokeStaticStub();
+extern "C" const void* GetQuickOsrStub();
 extern "C" const void* GetQuickThrowNullPointerExceptionFromSignal();
+extern "C" const void* GetQuickThrowStackOverflow();
+extern "C" const void* GetQuickImplicitSuspend();
 
 namespace arm64 {
 
@@ -117,75 +123,10 @@ class ARTSimulator final : public Simulator {
   ARTSimulator(Decoder* decoder, FILE* stream, SimStack::Allocated stack)
       : Simulator(decoder, stream, std::move(stack)) {
     // Setup C++ entrypoint functions to be intercepted. This list should include C++ entrypoint
-    // functions from runtime_entrypoints_list.h which are called from quick assembly code. These
-    // functions are part of the runtime and so branch interceptions are needed to perform an ISA
-    // transition from the quick code ISA to the runtime ISA.
-    RegisterBranchInterception(artQuickResolutionTrampoline);
-    RegisterBranchInterception(artQuickToInterpreterBridge);
-    RegisterBranchInterception(artQuickGenericJniTrampoline);
-    RegisterBranchInterception(artThrowDivZeroFromCode);
-    RegisterBranchInterception(artDeliverPendingExceptionFromCode);
-    RegisterBranchInterception(artContextCopyForLongJump);
-    RegisterBranchInterception(artQuickProxyInvokeHandler);
-    RegisterBranchInterception(artInvokeObsoleteMethod);
-    RegisterBranchInterception(artMethodExitHook);
-    RegisterBranchInterception(artAllocArrayFromCodeResolvedRosAlloc);
-    RegisterBranchInterception(artTestSuspendFromCode);
-    RegisterBranchInterception(artAllocObjectFromCodeInitializedRosAlloc);
-    RegisterBranchInterception(artAllocObjectFromCodeResolvedRosAlloc);
-    RegisterBranchInterception(artResolveTypeFromCode);
-    RegisterBranchInterception(artThrowClassCastExceptionForObject);
-    RegisterBranchInterception(artInstanceOfFromCode);
-    RegisterBranchInterception(artThrowArrayBoundsFromCode);
-    RegisterBranchInterception(artThrowNullPointerExceptionFromCode);
-    RegisterBranchInterception(artThrowStringBoundsFromCode);
-    RegisterBranchInterception(artDeoptimizeFromCompiledCode);
-    RegisterBranchInterception(artResolveTypeAndVerifyAccessFromCode);
-    RegisterBranchInterception(artIsAssignableFromCode);
-    RegisterBranchInterception(artThrowArrayStoreException);
-    RegisterBranchInterception(artInitializeStaticStorageFromCode);
-    RegisterBranchInterception(artResolveStringFromCode);
-    RegisterBranchInterception(artResolveMethodTypeFromCode);
-    RegisterBranchInterception(artAllocObjectFromCodeWithChecksRosAlloc);
-    RegisterBranchInterception(artInvokePolymorphic);
-    RegisterBranchInterception(artLockObjectFromCode);
-    RegisterBranchInterception(artUnlockObjectFromCode);
-    RegisterBranchInterception(artDeliverExceptionFromCode);
-    RegisterBranchInterception(artStringBuilderAppend);
-    RegisterBranchInterception(fmodf);
-    RegisterBranchInterception(fmod);
-    RegisterBranchInterception(artAllocArrayFromCodeResolvedRosAllocInstrumented);
-    RegisterBranchInterception(artAllocObjectFromCodeInitializedRosAllocInstrumented);
-    RegisterBranchInterception(artAllocObjectFromCodeWithChecksRosAllocInstrumented);
-    RegisterBranchInterception(artAllocObjectFromCodeResolvedRosAllocInstrumented);
-    RegisterBranchInterception(artAllocStringFromBytesFromCodeRosAlloc);
-    RegisterBranchInterception(artAllocStringFromCharsFromCodeRosAlloc);
-    RegisterBranchInterception(artAllocStringFromStringFromCodeRosAlloc);
-    RegisterBranchInterception(artGetByteStaticFromCompiledCode);
-    RegisterBranchInterception(artGetCharStaticFromCompiledCode);
-    RegisterBranchInterception(artGet32StaticFromCompiledCode);
-    RegisterBranchInterception(artGet64StaticFromCompiledCode);
-    RegisterBranchInterception(artGetObjStaticFromCompiledCode);
-    RegisterBranchInterception(artGetByteInstanceFromCompiledCode);
-    RegisterBranchInterception(artGetCharInstanceFromCompiledCode);
-    RegisterBranchInterception(artGet32InstanceFromCompiledCode);
-    RegisterBranchInterception(artGet64InstanceFromCompiledCode);
-    RegisterBranchInterception(artGetObjInstanceFromCompiledCode);
-    RegisterBranchInterception(artSet8StaticFromCompiledCode);
-    RegisterBranchInterception(artSet16StaticFromCompiledCode);
-    RegisterBranchInterception(artSet32StaticFromCompiledCode);
-    RegisterBranchInterception(artSet64StaticFromCompiledCode);
-    RegisterBranchInterception(artSetObjStaticFromCompiledCode);
-    RegisterBranchInterception(artSet8InstanceFromCompiledCode);
-    RegisterBranchInterception(artSet16InstanceFromCompiledCode);
-    RegisterBranchInterception(artSet32InstanceFromCompiledCode);
-    RegisterBranchInterception(artSet64InstanceFromCompiledCode);
-    RegisterBranchInterception(artSetObjInstanceFromCompiledCode);
-    RegisterBranchInterception(artResolveMethodHandleFromCode);
-    RegisterBranchInterception(artAllocStringObjectRosAlloc);
-    RegisterBranchInterception(artDeoptimizeIfNeeded);
-    RegisterBranchInterception(artInvokeCustom);
-    RegisterBranchInterception(artThrowNullPointerExceptionFromSignal);
+    // functions which are called from quick assembly code. These functions are part of the runtime
+    // and so branch interceptions are needed to perform an ISA transition from the quick code ISA
+    // to the runtime ISA.
+    RegisterBranchInterception(free);
 
     // ART has a number of math entrypoints which operate on double type (see
     // quick_entrypoints_list.h, entrypoints_init_arm64.cc); we need to intercept C functions
@@ -212,13 +153,6 @@ class ARTSimulator final : public Simulator {
     RegisterBranchInterception<double, double>(tan);
     RegisterBranchInterception<double, double>(tanh);
 
-    RegisterTwoWordReturnInterception(artInvokeSuperTrampolineWithAccessCheck);
-    RegisterTwoWordReturnInterception(artInvokeStaticTrampolineWithAccessCheck);
-    RegisterTwoWordReturnInterception(artInvokeInterfaceTrampoline);
-    RegisterTwoWordReturnInterception(artInvokeVirtualTrampolineWithAccessCheck);
-    RegisterTwoWordReturnInterception(artInvokeDirectTrampolineWithAccessCheck);
-    RegisterTwoWordReturnInterception(artInvokeInterfaceTrampolineWithAccessCheck);
-
     RegisterBranchInterception(
         artArm64SimulatorGenericJNIPlaceholder,
         [this]([[maybe_unused]] uint64_t addr) REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -239,6 +173,17 @@ class ARTSimulator final : public Simulator {
           WriteXRegister(0, result_end);
           WriteDRegister(0, bit_cast<double>(result_end));
         });
+
+    // Define a macro that will extract information from RUNTIME_ENTRYPOINT_LIST and
+    // NTERP_ENTRYPOINT_LIST to create an interception. Already-registered interceptions (e.g.:
+    // artArm64SimulatorGenericJNIPlaceholder) above will not be registered again as only one
+    // interception for each function can be registered.
+#define ENTRYPOINT_ENUM(name, attr, rettype, ...) RegisterRuntimeEntrypoint(&name);
+
+    // Register all C++ quick entrypoints.
+    RUNTIME_ENTRYPOINT_LIST(ENTRYPOINT_ENUM)
+    NTERP_ENTRYPOINT_LIST(ENTRYPOINT_ENUM)
+#undef ENTRYPOINT_ENUM
   }
 
   virtual ~ARTSimulator() {}
@@ -276,6 +221,16 @@ class ARTSimulator final : public Simulator {
       WriteXRegister(0, res.lo);
       WriteXRegister(1, res.hi);
     });
+  }
+
+  // Register an interception to a runtime entrypoint.
+  template <typename R, typename... P>
+  ALWAYS_INLINE void RegisterRuntimeEntrypoint(R (*fn)(P...)) {
+    if constexpr (std::is_same_v<R, TwoWordReturn>) {
+      RegisterTwoWordReturnInterception(fn);
+    } else {
+      RegisterBranchInterception(fn);
+    }
   }
 
   void VisitLoadStoreExclusive(const vixl::aarch64::Instruction* instr) override {
@@ -387,6 +342,38 @@ void CodeSimulatorArm64::Invoke(ArtMethod* method,
   RunFrom(quick_code);
 }
 
+void CodeSimulatorArm64::DoOsr(void** stack,
+                               size_t stack_size_in_bytes,
+                               const uint8_t* native_pc,
+                               JValue* result,
+                               const char* shorty,
+                               Thread* self)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  /*  extern "C"
+   *     void art_quick_osr_stub(void** stack,                x0
+   *                             size_t stack_size_in_bytes,  x1
+   *                             const uint8_t* native_pc,    x2
+   *                             JValue* result,              x3
+   *                             const char* shorty,          x4
+   *                             Thread* self);               x5 */
+  ARTSimulator* simulator = GetSimulator();
+  size_t arg_no = 0;
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(stack));
+  simulator->WriteXRegister(arg_no++, stack_size_in_bytes);
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(native_pc));
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(result));
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(shorty));
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(self));
+
+  // The simulator will stop (and return from RunFrom) when it encounters pc == 0.
+  simulator->WriteLr(0);
+
+  int64_t quick_code = reinterpret_cast<int64_t>(GetQuickOsrStub());
+
+  DCHECK_NE(quick_code, 0);
+  RunFrom(quick_code);
+}
+
 int64_t CodeSimulatorArm64::GetStackPointer() {
   return GetSimulator()->get_sp();
 }
@@ -452,6 +439,15 @@ bool CodeSimulatorArm64::HandleNullPointer([[maybe_unused]] int sig,
     return false;
   }
 
+  if (return_pc - interpreter::nterp_op_aget_start() < interpreter::kNterpAgetAputHandlersSize) {
+    // Export the dex PC here, so that the nterp `aget*`/`aput*` opcode handlers do not need
+    // to export it before doing implicit null checks. The `EXPORT_PC` in nterp expands to
+    //     stur    x22, [x25, #-0x10]
+    uintptr_t* dex_pc_slot = reinterpret_cast<uintptr_t*>(
+        sim->ReadXRegister(interpreter::kNterpRefsReg) - interpreter::kNterpExportedDexPcOffset);
+    *dex_pc_slot = sim->ReadXRegister(interpreter::kNterpDexPcReg);
+  }
+
   // Push the return PC to the stack and pass the fault address in LR.
   sim->WriteSp(sim->get_sp() - sizeof(uintptr_t));
   *reinterpret_cast<uintptr_t*>(sim->get_sp()) = return_pc;
@@ -469,10 +465,135 @@ bool CodeSimulatorArm64::HandleNullPointer([[maybe_unused]] int sig,
   VLOG(signals) << "Generating null pointer exception";
   return true;
 }
+
+// This handler is based on the Arm64 SuspensionHandler::Action and should remain aligned with
+// that function.
+bool CodeSimulatorArm64::HandleSuspendCheck([[maybe_unused]] int sig,
+                                            [[maybe_unused]] siginfo_t* siginfo,
+                                            void* context) {
+  // A suspend check is done using the following instruction:
+  //      0x...: f94002b5  ldr x21, [x21, #0]
+  // To check for a suspend check, we examine the instruction that caused the fault (at PC).
+  constexpr uint32_t kSuspendCheckRegister = 21;
+  constexpr uint32_t checkinst =
+      0xf9400000 | (kSuspendCheckRegister << 5) | (kSuspendCheckRegister << 0);
+
+  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+  ARTSimulator* sim = GetSimulator();
+
+  // Did the signal come from the simulator?
+  uintptr_t fault_pc = uc->uc_mcontext.gregs[REG_RIP];
+  if (!sim->IsSimulatedMemoryAccess(fault_pc)) {
+    return false;
+  }
+
+  if (OatQuickMethodHeader::IsNterpPc(sim->get_sp())) {
+    // Interpreter does not do suspend check through the exception handler
+    return false;
+  }
+
+  uint32_t inst = sim->ReadPc()->GetInstructionBits();
+  VLOG(signals) << "checking suspend; inst: " << std::hex << inst << " checkinst: " << checkinst;
+  if (inst != checkinst) {
+    // The instruction is not good, not ours.
+    return false;
+  }
+
+  // This is a suspend check.
+  VLOG(signals) << "suspend check match";
+
+  // Return to the VIXL memory access continuation point, which is also the next instruction, after
+  // this handler.
+  uc->uc_mcontext.gregs[REG_RIP] = sim->GetSignalReturnAddress();
+  // Return that the memory access failed.
+  uc->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(MemoryAccessResult::Failure);
+
+  // Set LR so that after the suspend check it will resume after the
+  // `ldr x21, [x21,#0]` instruction that triggered the suspend check.
+  sim->WriteLr(reinterpret_cast<int64_t>(sim->ReadPc()->GetNextInstruction()));
+  // Arrange for the signal handler to return to `art_quick_implicit_suspend()`.
+  sim->WritePc(reinterpret_cast<const vixl::aarch64::Instruction*>(
+      GetQuickImplicitSuspend()));
+
+  // Now remove the suspend trigger that caused this fault.
+  Thread::Current()->RemoveSuspendTrigger();
+  VLOG(signals) << "removed suspend trigger invoking test suspend";
+
+  return true;
+}
+
+// This handler is based on the Arm64 StackOverflowHandler::Action and should remain aligned with
+// that function.
+bool CodeSimulatorArm64::HandleStackOverflow([[maybe_unused]] int sig,
+                                             siginfo_t* siginfo,
+                                             void* context) {
+  ARTSimulator* sim = GetSimulator();
+
+  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
+  VLOG(signals) << "stack overflow handler with sp at " << std::hex << &uc;
+  VLOG(signals) << "sigcontext: " << std::hex << mc;
+
+  uintptr_t fault_pc = uc->uc_mcontext.gregs[REG_RIP];
+  if (!sim->IsSimulatedMemoryAccess(fault_pc)) {
+    return false;
+  }
+
+  uintptr_t sp = sim->get_sp();
+  VLOG(signals) << "sp: " << std::hex << sp;
+
+  // If we use siginfo->si_addr we need to ensure it is at the correct address as the address
+  // reported by the kernel could be wrong due to how VIXL probes memory for implicit checks.
+  sim->ReplaceFaultAddress(siginfo, context);
+  uintptr_t fault_addr = reinterpret_cast<uintptr_t>(siginfo->si_addr);
+  VLOG(signals) << "fault_addr: " << std::hex << fault_addr;
+  VLOG(signals) << "checking for stack overflow, sp: " << std::hex << sp <<
+      ", fault_addr: " << fault_addr;
+
+  uintptr_t overflow_addr = sp - GetStackOverflowReservedBytes(InstructionSet::kArm64);
+
+  // Check that the fault address is the value expected for a stack overflow.
+  if (fault_addr != overflow_addr) {
+    VLOG(signals) << "Not a stack overflow";
+    return false;
+  }
+
+  VLOG(signals) << "Stack overflow found";
+
+  // Return to the VIXL memory access continuation point, which is also the next instruction, after
+  // this handler.
+  uc->uc_mcontext.gregs[REG_RIP] = sim->GetSignalReturnAddress();
+  // Return that the memory access failed.
+  uc->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(MemoryAccessResult::Failure);
+
+  // Now arrange for the signal handler to return to art_quick_throw_stack_overflow.
+  // The value of LR must be the same as it was when we entered the code that
+  // caused this fault. This will be inserted into a callee save frame by
+  // the function to which this handler returns (art_quick_throw_stack_overflow).
+  sim->WritePc(reinterpret_cast<const vixl::aarch64::Instruction*>(
+      GetQuickThrowStackOverflow()));
+
+  // The kernel will now return to the simulator.
+  return true;
+}
 #else
 bool CodeSimulatorArm64::HandleNullPointer([[maybe_unused]] int sig,
                                            [[maybe_unused]] siginfo_t* siginfo,
                                            [[maybe_unused]] void* context) {
+  LOG(FATAL) << "Unreachable";
+  UNREACHABLE();
+}
+
+bool CodeSimulatorArm64::HandleSuspendCheck([[maybe_unused]] int sig,
+                                            [[maybe_unused]] siginfo_t* siginfo,
+                                            [[maybe_unused]] void* context) {
+  LOG(FATAL) << "Unreachable";
+  UNREACHABLE();
+}
+
+bool CodeSimulatorArm64::HandleStackOverflow([[maybe_unused]] int sig,
+                                             [[maybe_unused]] siginfo_t* siginfo,
+                                             [[maybe_unused]] void* context) {
   LOG(FATAL) << "Unreachable";
   UNREACHABLE();
 }

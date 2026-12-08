@@ -74,7 +74,6 @@ ArtMethod* WellKnownClasses::dalvik_system_DexPathList__Element_init;
 ArtMethod* WellKnownClasses::dalvik_system_InMemoryDexClassLoader_init;
 ArtMethod* WellKnownClasses::dalvik_system_PathClassLoader_init;
 ArtMethod* WellKnownClasses::dalvik_system_VMRuntime_hiddenApiUsed;
-ArtMethod* WellKnownClasses::dalvik_system_VirtualThreadParkedStates_init;
 ArtMethod* WellKnownClasses::java_lang_Boolean_valueOf;
 ArtMethod* WellKnownClasses::java_lang_BootClassLoader_init;
 ArtMethod* WellKnownClasses::java_lang_Byte_valueOf;
@@ -132,11 +131,8 @@ ArtMethod* WellKnownClasses::java_util_Collections_emptyList;
 ArtMethod* WellKnownClasses::java_util_concurrent_ThreadLocalRandom_current;
 ArtMethod* WellKnownClasses::java_util_function_Consumer_accept;
 ArtMethod* WellKnownClasses::jdk_internal_foreign_NativeMemorySegmentImpl_isNative;
-ArtMethod* WellKnownClasses::jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_D;
-ArtMethod* WellKnownClasses::jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_F;
-ArtMethod* WellKnownClasses::jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_getChars;
-ArtMethod* WellKnownClasses::
-    jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_toJavaFormatString;
+ArtMethod* WellKnownClasses::jdk_internal_math_DoubleToDecimal_toString;
+ArtMethod* WellKnownClasses::jdk_internal_math_FloatToDecimal_toString;
 ArtMethod* WellKnownClasses::jdk_internal_vm_Continuation_doYieldNative;
 ArtMethod* WellKnownClasses::jdk_internal_vm_Continuation_enter;
 ArtMethod* WellKnownClasses::jdk_internal_vm_Continuation_enterSpecial;
@@ -154,7 +150,6 @@ ArtField* WellKnownClasses::dalvik_system_DexFile_fileName;
 ArtField* WellKnownClasses::dalvik_system_DexPathList_dexElements;
 ArtField* WellKnownClasses::dalvik_system_DexPathList__Element_dexFile;
 ArtField* WellKnownClasses::dalvik_system_VMRuntime_nonSdkApiUsageConsumer;
-ArtField* WellKnownClasses::dalvik_system_VirtualThreadParkedStates_frames;
 ArtField* WellKnownClasses::java_io_FileDescriptor_descriptor;
 ArtField* WellKnownClasses::java_lang_invoke_MethodHandle_type;
 ArtField* WellKnownClasses::java_lang_ref_Reference_disableIntrinsic;
@@ -202,14 +197,14 @@ ArtField* WellKnownClasses::java_nio_ByteBuffer_offset;
 ArtField* WellKnownClasses::java_util_Collections_EMPTY_LIST;
 ArtField* WellKnownClasses::java_util_concurrent_ThreadLocalRandom_seeder;
 ArtField* WellKnownClasses::jdk_internal_vm_Continuation_virtualThreadContext;
-ArtField* WellKnownClasses::jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_buffer;
-ArtField* WellKnownClasses::jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_image;
 ArtField* WellKnownClasses::libcore_util_EmptyArray_STACK_TRACE_ELEMENT;
 ArtField* WellKnownClasses::org_apache_harmony_dalvik_ddmc_Chunk_data;
 ArtField* WellKnownClasses::org_apache_harmony_dalvik_ddmc_Chunk_length;
 ArtField* WellKnownClasses::org_apache_harmony_dalvik_ddmc_Chunk_offset;
 ArtField* WellKnownClasses::org_apache_harmony_dalvik_ddmc_Chunk_type;
 
+ArtField* WellKnownClasses::java_lang_Boolean_FALSE;
+ArtField* WellKnownClasses::java_lang_Boolean_TRUE;
 ArtField* WellKnownClasses::java_lang_Byte_ByteCache_cache;
 ArtField* WellKnownClasses::java_lang_Character_CharacterCache_cache;
 ArtField* WellKnownClasses::java_lang_Short_ShortCache_cache;
@@ -481,6 +476,10 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
   java_lang_Long_value = CacheValueInBoxField(java_lang_Long_valueOf, "J");
   java_lang_Short_value = CacheValueInBoxField(java_lang_Short_valueOf, "S");
 
+  java_lang_Boolean_FALSE =
+      CacheField(java_lang_Boolean.Get(), /*is_static=*/ true, "FALSE", "Ljava/lang/Boolean;");
+  java_lang_Boolean_TRUE =
+      CacheField(java_lang_Boolean.Get(), /*is_static=*/ true, "TRUE", "Ljava/lang/Boolean;");
   java_lang_Byte_ByteCache_cache =
       CacheBoxingCacheField(java_lang_Byte_ByteCache_init, "[Ljava/lang/Byte;");
   java_lang_Character_CharacterCache_cache =
@@ -492,7 +491,7 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
   java_lang_Short_ShortCache_cache =
       CacheBoxingCacheField(java_lang_Short_ShortCache_init, "[Ljava/lang/Short;");
 
-  StackHandleScope<53u> hs(self);
+  StackHandleScope<51u> hs(self);
   Handle<mirror::Class> d_s_bdcl =
       hs.NewHandle(FindSystemClass(class_linker, self, "Ldalvik/system/BaseDexClassLoader;"));
   Handle<mirror::Class> d_s_dlcl =
@@ -511,8 +510,6 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
       hs.NewHandle(FindSystemClass(class_linker, self, "Ldalvik/system/PathClassLoader;"));
   Handle<mirror::Class> d_s_vmr =
       hs.NewHandle(FindSystemClass(class_linker, self, "Ldalvik/system/VMRuntime;"));
-  Handle<mirror::Class> d_s_vtps = hs.NewHandle(
-      FindSystemClass(class_linker, self, "Ldalvik/system/VirtualThreadParkedStates;"));
   Handle<mirror::Class> j_i_fd =
       hs.NewHandle(FindSystemClass(class_linker, self, "Ljava/io/FileDescriptor;"));
   Handle<mirror::Class> j_l_bcl =
@@ -579,12 +576,10 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
       FindSystemClass(class_linker, self, "Ljdk/internal/foreign/AbstractMemorySegmentImpl;"));
   Handle<mirror::Class> j_i_f_nmsi = hs.NewHandle(
       FindSystemClass(class_linker, self, "Ljdk/internal/foreign/NativeMemorySegmentImpl;"));
-  Handle<mirror::Class> j_i_m_fd =
-      hs.NewHandle(FindSystemClass(class_linker, self, "Ljdk/internal/math/FloatingDecimal;"));
-  Handle<mirror::Class> j_i_m_fd_btab = hs.NewHandle(FindSystemClass(
-      class_linker, self, "Ljdk/internal/math/FloatingDecimal$BinaryToASCIIBuffer;"));
-  Handle<mirror::Class> j_i_m_fd_ebtab = hs.NewHandle(FindSystemClass(
-      class_linker, self, "Ljdk/internal/math/FloatingDecimal$ExceptionalBinaryToASCIIBuffer;"));
+  Handle<mirror::Class> j_i_m_dtd =
+      hs.NewHandle(FindSystemClass(class_linker, self, "Ljdk/internal/math/DoubleToDecimal;"));
+  Handle<mirror::Class> j_i_m_ftd =
+      hs.NewHandle(FindSystemClass(class_linker, self, "Ljdk/internal/math/FloatToDecimal;"));
   Handle<mirror::Class> l_r_af =
       hs.NewHandle(FindSystemClass(class_linker, self, "Llibcore/reflect/AnnotationFactory;"));
   Handle<mirror::Class> l_r_am =
@@ -622,8 +617,6 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
       d_s_imdcl.Get(), "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V", pointer_size);
   dalvik_system_PathClassLoader_init = CacheConstructor(
       d_s_pcl.Get(), "(Ljava/lang/String;Ljava/lang/ClassLoader;)V", pointer_size);
-  dalvik_system_VirtualThreadParkedStates_init =
-      CacheConstructor(d_s_vtps.Get(), "()V", pointer_size);
 
   dalvik_system_VMRuntime_hiddenApiUsed = CacheMethod(
       d_s_vmr.Get(),
@@ -795,26 +788,18 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
       "()Z",
       pointer_size);
 
-  jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_D = CacheMethod(
-      j_i_m_fd.Get(),
+  jdk_internal_math_DoubleToDecimal_toString = CacheMethod(
+      j_i_m_dtd.Get(),
       /*is_static=*/ true,
-      "getBinaryToASCIIConverter",
-      "(D)Ljdk/internal/math/FloatingDecimal$BinaryToASCIIConverter;",
+      "toString",
+      "(D)Ljava/lang/String;",
       pointer_size);
-  jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_F = CacheMethod(
-      j_i_m_fd.Get(),
+  jdk_internal_math_FloatToDecimal_toString = CacheMethod(
+      j_i_m_ftd.Get(),
       /*is_static=*/ true,
-      "getBinaryToASCIIConverter",
-      "(F)Ljdk/internal/math/FloatingDecimal$BinaryToASCIIConverter;",
+      "toString",
+      "(F)Ljava/lang/String;",
       pointer_size);
-  jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_getChars =
-      CacheMethod(j_i_m_fd_btab.Get(), /*is_static=*/ false, "getChars", "([C)I", pointer_size);
-  jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_toJavaFormatString =
-      CacheMethod(j_i_m_fd_ebtab.Get(),
-                  /*is_static=*/ false,
-                  "toJavaFormatString",
-                  "()Ljava/lang/String;",
-                  pointer_size);
   jdk_internal_vm_Continuation_doYieldNative =
       CacheMethod(j_i_v_cont.Get(),
                   /*is_static=*/true,
@@ -889,11 +874,6 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
                                                               /*is_static=*/true,
                                                               "nonSdkApiUsageConsumer",
                                                               "Ljava/util/function/Consumer;");
-  dalvik_system_VirtualThreadParkedStates_frames =
-      CacheField(d_s_vtps.Get(),
-                 /*is_static=*/false,
-                 "frames",
-                 "[Ldalvik/system/VirtualThreadFrame;");
 
   java_io_FileDescriptor_descriptor = CacheField(
       j_i_fd.Get(), /*is_static=*/ false, "descriptor", "I");
@@ -984,10 +964,6 @@ void WellKnownClasses::InitFieldsAndMethodsOnly(JNIEnv* env) {
                  /*is_static=*/false,
                  "virtualThreadContext",
                  "Ldalvik/system/VirtualThreadContext;");
-  jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_buffer =
-      CacheField(j_i_m_fd_btab.Get(), /*is_static=*/ false, "buffer", "[C");
-  jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_image = CacheField(
-      j_i_m_fd_ebtab.Get(), /*is_static=*/ false, "image", "Ljava/lang/String;");
 
   libcore_util_EmptyArray_STACK_TRACE_ELEMENT = CacheField(
       l_u_ea.Get(), /*is_static=*/ true, "STACK_TRACE_ELEMENT", "[Ljava/lang/StackTraceElement;");
@@ -1064,7 +1040,6 @@ void WellKnownClasses::Clear() {
   WellKnownClasses::dalvik_system_InMemoryDexClassLoader_init = nullptr;
   WellKnownClasses::dalvik_system_PathClassLoader_init = nullptr;
   dalvik_system_VMRuntime_hiddenApiUsed = nullptr;
-  dalvik_system_VirtualThreadParkedStates_init = nullptr;
   java_io_FileDescriptor_descriptor = nullptr;
   java_lang_Boolean_valueOf = nullptr;
   java_lang_Byte_valueOf = nullptr;
@@ -1122,10 +1097,8 @@ void WellKnownClasses::Clear() {
   java_util_Collections_emptyList = nullptr;
   java_util_concurrent_ThreadLocalRandom_current = nullptr;
   jdk_internal_foreign_NativeMemorySegmentImpl_isNative = nullptr;
-  jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_D = nullptr;
-  jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_F = nullptr;
-  jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_getChars = nullptr;
-  jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_toJavaFormatString = nullptr;
+  jdk_internal_math_DoubleToDecimal_toString = nullptr;
+  jdk_internal_math_FloatToDecimal_toString = nullptr;
   jdk_internal_vm_Continuation_doYieldNative = nullptr;
   jdk_internal_vm_Continuation_enter = nullptr;
   jdk_internal_vm_Continuation_enterSpecial = nullptr;
@@ -1183,14 +1156,14 @@ void WellKnownClasses::Clear() {
   java_util_Collections_EMPTY_LIST = nullptr;
   java_util_concurrent_ThreadLocalRandom_seeder = nullptr;
   jdk_internal_vm_Continuation_virtualThreadContext = nullptr;
-  jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_buffer = nullptr;
-  jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_image = nullptr;
   libcore_util_EmptyArray_STACK_TRACE_ELEMENT = nullptr;
   org_apache_harmony_dalvik_ddmc_Chunk_data = nullptr;
   org_apache_harmony_dalvik_ddmc_Chunk_length = nullptr;
   org_apache_harmony_dalvik_ddmc_Chunk_offset = nullptr;
   org_apache_harmony_dalvik_ddmc_Chunk_type = nullptr;
 
+  java_lang_Boolean_FALSE = nullptr;
+  java_lang_Boolean_TRUE = nullptr;
   java_lang_Byte_ByteCache_cache = nullptr;
   java_lang_Character_CharacterCache_cache = nullptr;
   java_lang_Short_ShortCache_cache = nullptr;

@@ -27,11 +27,11 @@
 #include "intrinsics.h"
 #include "intrinsics_utils.h"
 #include "mirror/class-inl.h"
+#include "oat/string_builder_append.h"
 #include "optimizing/data_type.h"
 #include "optimizing/nodes.h"
 #include "scoped_thread_state_change-inl.h"
 #include "sharpening.h"
-#include "string_builder_append.h"
 #include "well_known_classes.h"
 
 namespace art HIDDEN {
@@ -81,50 +81,50 @@ class InstructionSimplifierVisitor final : public CRTPGraphVisitor<InstructionSi
   using CRTPGraphVisitor::ForwardVisit;
 
   // Forward shifts to `HandleShift()`.
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShl*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShl*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitShl);
     return &InstructionSimplifierVisitor::HandleShift;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShr*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShr*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitShr);
     return &InstructionSimplifierVisitor::HandleShift;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HUShr*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HUShr*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitUShr);
     return &InstructionSimplifierVisitor::HandleShift;
   }
 
   // Forward inequality conditions to `VisitCondition`.
   // (Note: `HEqual` and `HNotEqual` have some additional handling.)
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HGreaterThan*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HGreaterThan*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitGreaterThan);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HGreaterThanOrEqual*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HGreaterThanOrEqual*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitGreaterThanOrEqual);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HLessThan*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HLessThan*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitLessThan);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HLessThanOrEqual*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HLessThanOrEqual*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitLessThanOrEqual);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HBelow*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HBelow*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitBelow);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HBelowOrEqual*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HBelowOrEqual*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitBelowOrEqual);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HAbove*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HAbove*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitAbove);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HAboveOrEqual*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HAboveOrEqual*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitAboveOrEqual);
     return &InstructionSimplifierVisitor::VisitCondition;
   }
@@ -1104,6 +1104,84 @@ static HInstruction* AllowInMinMax(IfCondition cmp,
   return nullptr;
 }
 
+// Transform `cond ? true_val : false_val` into `(cond << shift) + false_val`
+// or `false_val - (cond << shift)` if the absolute difference is a power of two.
+// For example:
+//   `cond ? 9 : 5`  -> `(cond << 2) + 5`
+//   `cond ? 2 : 10` -> `10 - (cond << 3)`
+// In the case where the values are a multiple of the difference, we optimize this differently
+// as smaller constants have higher chance to be embedded in machine instructions:
+//    `cond ? ((a + 1) << n) : (a << n)` -> `(cond + a) << n`
+//    `cond ? ((a - 1) << n) : (a << n)` -> `(a - cond) << n`
+// TODO: Move the `InsertOppositeCondition()` simplification from callers to this function
+// and extend it to all cases with zero `true_value`.
+// TODO: Replace `a - cond` with odd `a` with `HXor` to help codegen avoid materializing
+// the constant `a` (only 32-bit arm has a RSB instruction that can embed non-zero `a`
+// and the arm codegen is not using it anyway).
+template <bool kLong>
+static HInstruction* TrySimplifySelectWithConstants(HSelect* select) {
+  HInstruction* condition = select->GetCondition();
+  HInstruction* true_value = select->GetTrueValue();
+  HInstruction* false_value = select->GetFalseValue();
+
+  using signed_type = std::conditional_t<kLong, int64_t, int32_t>;
+  const signed_type sval_true =
+      kLong ? true_value->AsLongConstant()->GetValue() : true_value->AsIntConstant()->GetValue();
+  const signed_type sval_false =
+      kLong ? false_value->AsLongConstant()->GetValue() : false_value->AsIntConstant()->GetValue();
+
+  // Determine if the difference is a power of two. Overflow is allowed, for example 32-bit
+  // values 0x7fff8000 and (negative) 0x80008000 have difference 0x10000 that we optimize here.
+  using unsigned_type = std::make_unsigned_t<signed_type>;
+  unsigned_type diff =
+      static_cast<unsigned_type>(sval_true) - static_cast<unsigned_type>(sval_false);
+  if (!IsPowerOfTwo(diff) && !IsPowerOfTwo(-diff)) {
+    return nullptr;
+  }
+  const bool is_positive_diff = IsPowerOfTwo(diff);
+  const unsigned_type abs_diff = is_positive_diff ? diff : -diff;
+  DCHECK(IsPowerOfTwo(abs_diff));
+  uint32_t shift = WhichPowerOf2(abs_diff);
+
+  constexpr DataType::Type kDataType = kLong ? DataType::Type::kInt64 : DataType::Type::kInt32;
+  HBasicBlock* block = select->GetBlock();
+  HGraph* graph = block->GetGraph();
+  ArenaAllocator* allocator = graph->GetAllocator();
+
+  bool late_shift =
+      sval_false != 0 && (static_cast<unsigned_type>(sval_false) & (abs_diff - 1u)) == 0u;
+  HInstruction* adjustment =
+      late_shift ? graph->GetConstant(kDataType, sval_false >> shift) : false_value;
+
+  HInstruction* replace_with = condition;
+  if (kLong) {
+    replace_with = new (allocator) HTypeConversion(kDataType, replace_with, select->GetDexPc());
+    block->InsertInstructionBefore(replace_with, select);
+  }
+
+  auto maybe_add_shift = [&](bool cond) {
+    if (cond && shift != 0) {
+      HIntConstant* shift_const = graph->GetIntConstant(shift);
+      replace_with = new (allocator) HShl(kDataType, replace_with, shift_const);
+      block->InsertInstructionBefore(replace_with, select);
+    }
+  };
+
+  maybe_add_shift(!late_shift);
+
+  if (!is_positive_diff) {
+    replace_with = new (allocator) HSub(kDataType, adjustment, replace_with);
+    block->InsertInstructionBefore(replace_with, select);
+  } else if (sval_false != 0) {
+    replace_with = new (allocator) HAdd(kDataType, replace_with, adjustment);
+    block->InsertInstructionBefore(replace_with, select);
+  }
+
+  maybe_add_shift(late_shift);
+
+  return replace_with;
+}
+
 void InstructionSimplifierVisitor::VisitSelect(HSelect* select) {
   HInstruction* replace_with = nullptr;
   HInstruction* condition = select->GetCondition();
@@ -1133,12 +1211,24 @@ void InstructionSimplifierVisitor::VisitSelect(HSelect* select) {
       replace_with = false_value;
     }
   } else if (true_value->IsIntConstant() && false_value->IsIntConstant()) {
-    if (true_value->AsIntConstant()->IsTrue() && false_value->AsIntConstant()->IsFalse()) {
-      // Replace (cond ? true : false) with (cond).
-      replace_with = condition;
-    } else if (true_value->AsIntConstant()->IsFalse() && false_value->AsIntConstant()->IsTrue()) {
-      // Replace (cond ? false : true) with (!cond).
+    if (true_value->AsIntConstant()->IsFalse() && false_value->AsIntConstant()->IsTrue()) {
+      // Replace (cond ? false : true) with (!cond). We don't fold this into
+      // TrySimplifySelectWithConstants as it would create `Sub(1, cond)`.
       replace_with = InsertOppositeCondition(condition, select);
+    } else {
+      replace_with = TrySimplifySelectWithConstants</*kLong=*/false>(select);
+    }
+  } else if (true_value->IsLongConstant() && false_value->IsLongConstant()) {
+    if (true_value->AsLongConstant()->IsArithmeticZero() &&
+        false_value->AsLongConstant()->IsOne()) {
+      // Replace (cond ? 0L : 1L) with (!cond) converted to long. We don't fold this into
+      // TrySimplifySelectWithConstants as it would create `Sub(1, cond)`.
+      HInstruction* opposite = InsertOppositeCondition(condition, select);
+      replace_with = new (GetGraph()->GetAllocator())
+          HTypeConversion(DataType::Type::kInt64, opposite, select->GetDexPc());
+      select->GetBlock()->InsertInstructionBefore(replace_with, select);
+    } else {
+      replace_with = TrySimplifySelectWithConstants</*kLong=*/true>(select);
     }
   } else if (condition->IsCondition()) {
     IfCondition cmp = condition->AsCondition()->GetCondition();
@@ -1227,7 +1317,7 @@ void InstructionSimplifierVisitor::VisitIf(HIf* instruction) {
 // HArrayLength and IsNewArray, and said NullCheck is eliminated in InstructionSimplifier. If we run
 // ConstantFolding and InstructionSimplifier in lockstep this wouldn't be an issue.
 void InstructionSimplifierVisitor::VisitArrayLength(HArrayLength* instruction) {
-  HInstruction* input = instruction->InputAt(0);
+  HInstruction* input = instruction->InputAt(0)->HuntForOriginalReference();
   // If the array is a NewArray with constant size, replace the array length
   // with the constant instruction. This helps the bounds check elimination phase.
   // If the compiler is not in be_loop_friendly mode, the array length can be
@@ -2989,7 +3079,9 @@ static bool MatchStringBuilderConstructor(HInvokeStaticOrDirect* invoke,
   } else if (invoke->GetNumberOfArguments() == 2u) {
     HInstruction* arg = invoke->InputAt(1);
     if (arg->GetType() == DataType::Type::kInt32) {
-      return true;
+      // For negative capacity, we should throw `NegativeArraySizeException`.
+      // For now, accept only non-negative constant.
+      return arg->IsIntConstant() && arg->AsIntConstant()->GetValue() >= 0;
     }
     if (arg->GetType() != DataType::Type::kReference ||
         !InstructionSimplifierVisitor::CanEnsureNotNullAt(arg, invoke)) {
@@ -3317,24 +3409,24 @@ bool InstructionSimplifierVisitor::CanUseKnownImageVarHandle(HInvoke* invoke) {
     return false;
   }
   ScopedObjectAccess soa(Thread::Current());
-  ObjPtr<mirror::Class> declaring_class = field->GetDeclaringClass();
+  HLoadClass* load_class = var_handle_instruction->AsStaticFieldGet()->GetLoadClass();
+  ObjPtr<mirror::Class> declaring_class = load_class->GetClass().Get();
   if (!declaring_class->IsVisiblyInitialized()) {
     // During AOT compilation, dex2oat ensures that initialized classes are visibly initialized.
     DCHECK(!declaring_class->IsInitialized());
     return false;
   }
-  HInstruction* load_class = var_handle_instruction->InputAt(0);
   if (kIsDebugBuild) {
     bool is_in_image = false;
     if (Runtime::Current()->GetHeap()->ObjectIsInBootImageSpace(declaring_class)) {
       is_in_image = true;
-    } else if (compiler_options.IsGeneratingImage()) {
+    } else if (compiler_options.IsRequiredImage()) {
       TypeReference type_ref(&declaring_class->GetDexFile(), declaring_class->GetDexTypeIndex());
       is_in_image = compiler_options.IsImageClass(type_ref, /*array_dim=*/ 0u);
     }
-    CHECK_EQ(is_in_image, load_class->IsLoadClass() && load_class->AsLoadClass()->IsInImage());
+    CHECK_EQ(is_in_image, load_class->IsInImage());
   }
-  if (!load_class->IsLoadClass() || !load_class->AsLoadClass()->IsInImage()) {
+  if (!load_class->IsInImage()) {
     return false;
   }
 
@@ -3349,7 +3441,7 @@ bool InstructionSimplifierVisitor::CanUseKnownImageVarHandle(HInvoke* invoke) {
       expected_var_handle_class = GetClassRoot<mirror::FieldVarHandle>();
       break;
   }
-  ObjPtr<mirror::Object> var_handle_object = field->GetObject(declaring_class);
+  ObjPtr<mirror::Object> var_handle_object = field->GetObject(declaring_class, declaring_class);
   if (var_handle_object == nullptr || var_handle_object->GetClass() != expected_var_handle_class) {
     return false;
   }

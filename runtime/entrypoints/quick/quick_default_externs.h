@@ -83,6 +83,8 @@ extern "C" void art_quick_unlock_object(art::mirror::Object*);
 extern "C" void art_quick_lock_object_no_inline(art::mirror::Object*);
 extern "C" void art_quick_unlock_object_no_inline(art::mirror::Object*);
 
+extern "C" int art_quick_compare_value_objects(art::mirror::Object*, art::mirror::Object*);
+
 // Math entrypoints.
 extern "C" int64_t art_quick_d2l(double);
 extern "C" int64_t art_quick_f2l(float);
@@ -107,12 +109,7 @@ extern "C" void* art_quick_memcpy(void*, const void*, size_t);
 extern "C" void art_quick_imt_conflict_trampoline(art::ArtMethod*);
 extern "C" void art_quick_resolution_trampoline(art::ArtMethod*);
 extern "C" void art_quick_to_interpreter_bridge(art::ArtMethod*);
-extern "C" void art_quick_invoke_direct_trampoline_with_access_check(uint32_t, void*);
-extern "C" void art_quick_invoke_interface_trampoline_with_access_check(uint32_t, void*);
-extern "C" void art_quick_invoke_static_trampoline_with_access_check(uint32_t, void*);
-extern "C" void art_quick_invoke_super_trampoline_with_access_check(uint32_t, void*);
-
-extern "C" void art_quick_invoke_virtual_trampoline_with_access_check(uint32_t, void*);
+extern "C" void art_quick_invoke_trampoline_with_access_check(uint32_t, void*);
 
 // JNI read barrier entrypoint. Note: Preserves all registers.
 extern "C" void art_jni_read_barrier(art::ArtMethod* method);

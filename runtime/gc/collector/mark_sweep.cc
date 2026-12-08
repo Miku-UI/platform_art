@@ -31,6 +31,7 @@
 #include "base/systrace.h"
 #include "base/time_utils.h"
 #include "base/timing_logger.h"
+#include "com_android_art_flags.h"
 #include "gc/accounting/card_table-inl.h"
 #include "gc/accounting/heap_bitmap-inl.h"
 #include "gc/accounting/mod_union_table.h"
@@ -164,7 +165,7 @@ void MarkSweep::RunPhases() {
 }
 
 void MarkSweep::ProcessReferences(Thread* self) {
-  WriterMutexLock mu(self, *Locks::heap_bitmap_lock_);
+  ReaderMutexLock mu(self, *Locks::heap_bitmap_lock_);
   GetHeap()->GetReferenceProcessor()->ProcessReferences(self, GetTimings());
 }
 
@@ -194,7 +195,15 @@ void MarkSweep::PausePhase() {
   // weak before we sweep them. Since this new system weak may not be marked, the GC may
   // incorrectly sweep it. This also fixes a race where interning may attempt to return a strong
   // reference to a string that is about to be swept.
-  Runtime::Current()->DisallowNewSystemWeaks();
+  Runtime* runtime = Runtime::Current();
+  runtime->DisallowNewSystemWeaks();
+  if (com::android::art::flags::weak_const_string()) {
+    // When we end the pause, weak reference access shall be disabled until we sweep weaks.
+    // Since we shall not be marking anymore, we cannot allow retrieving intern references
+    // from the interpreter cache as those strings could be sweeped. Attempts to retrieve
+    // them from the `InternTable` shall block until we enable weak reference access again.
+    runtime->GetThreadList()->ClearInterpreterCaches();
+  }
   // Enable the reference processing slow path, needs to be done with mutators paused since there
   // is no lock in the GetReferent fast path.
   ReferenceProcessor* rp = GetHeap()->GetReferenceProcessor();
@@ -271,7 +280,7 @@ void MarkSweep::MarkingPhase() {
                       /* use_rem_sets= */ false,
                       /* process_alloc_space_cards= */ true,
                       /* clear_alloc_space_cards= */ GetGcType() != kGcTypeSticky);
-  WriterMutexLock mu(self, *Locks::heap_bitmap_lock_);
+  ReaderMutexLock mu(self, *Locks::heap_bitmap_lock_);
   MarkRoots(self);
   MarkReachableObjects();
   // Pre-clean dirtied cards to reduce pauses.
@@ -283,13 +292,11 @@ class MarkSweep::ScanObjectVisitor {
   explicit ScanObjectVisitor(MarkSweep* const mark_sweep) ALWAYS_INLINE
       : mark_sweep_(mark_sweep) {}
 
-  void operator()(ObjPtr<mirror::Object> obj) const
-      ALWAYS_INLINE
-      REQUIRES(Locks::heap_bitmap_lock_)
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+  void operator()(ObjPtr<mirror::Object> obj) const ALWAYS_INLINE
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
     if (kCheckLocks) {
       Locks::mutator_lock_->AssertSharedHeld(Thread::Current());
-      Locks::heap_bitmap_lock_->AssertExclusiveHeld(Thread::Current());
+      Locks::heap_bitmap_lock_->AssertSharedHeld(Thread::Current());
     }
     mark_sweep_->ScanObject(obj.Ptr());
   }
@@ -441,27 +448,23 @@ class MarkSweep::MarkObjectSlowPath {
       oss << "Tried to mark " << obj << " not contained by any spaces" << std::endl;
       if (holder_ != nullptr) {
         size_t holder_size = holder_->SizeOf();
-        ArtField* field = holder_->FindFieldByOffset(offset_);
+        ArtField* field = holder_->FindFieldByOffset(offset_).second;
+        ObjPtr<mirror::Class> holder_class =
+            holder_->IsClass() ? holder_->AsClass() : holder_->GetClass();
         oss << "Field info: "
-            << " holder=" << holder_
-            << " holder is "
-            << (mark_sweep_->GetHeap()->IsLiveObjectLocked(holder_)
-                ? "alive" : "dead")
-            << " holder_size=" << holder_size
-            << " holder_type=" << holder_->PrettyTypeOf()
+            << " holder=" << holder_ << " holder is "
+            << (mark_sweep_->GetHeap()->IsLiveObjectLocked(holder_) ? "alive" : "dead")
+            << " holder_size=" << holder_size << " holder_type=" << holder_->PrettyTypeOf()
             << " offset=" << offset_.Uint32Value()
-            << " field=" << (field != nullptr ? field->GetName() : "nullptr")
-            << " field_type="
-            << (field != nullptr ? field->GetTypeDescriptor() : "")
+            << " field=" << (field != nullptr ? field->GetName(holder_class) : "nullptr")
+            << " field_type=" << (field != nullptr ? field->GetTypeDescriptor(holder_class) : "")
             << " first_ref_field_offset="
             << (holder_->IsClass()
-                ? holder_->AsClass()->GetFirstReferenceStaticFieldOffset(
-                    kRuntimePointerSize)
-                : holder_->GetClass()->GetFirstReferenceInstanceFieldOffset())
+                    ? holder_->AsClass()->GetFirstReferenceStaticFieldOffset(kRuntimePointerSize)
+                    : holder_->GetClass()->GetFirstReferenceInstanceFieldOffset())
             << " num_of_ref_fields="
-            << (holder_->IsClass()
-                ? holder_->AsClass()->NumReferenceStaticFields()
-                : holder_->GetClass()->NumReferenceInstanceFields())
+            << (holder_->IsClass() ? holder_->AsClass()->NumReferenceStaticFields()
+                                   : holder_->GetClass()->NumReferenceInstanceFields())
             << std::endl;
         // Print the memory content of the holder.
         for (size_t i = 0; i < holder_size / sizeof(uint32_t); ++i) {
@@ -1181,14 +1184,14 @@ void MarkSweep::MarkRootsCheckpoint(Thread* self,
   if (barrier_count == 0) {
     return;
   }
-  Locks::heap_bitmap_lock_->ExclusiveUnlock(self);
+  Locks::heap_bitmap_lock_->SharedUnlock(self);
   Locks::mutator_lock_->SharedUnlock(self);
   {
     ScopedThreadStateChange tsc(self, ThreadState::kWaitingForCheckPointsToRun);
     gc_barrier_->Increment(self, barrier_count);
   }
   Locks::mutator_lock_->SharedLock(self);
-  Locks::heap_bitmap_lock_->ExclusiveLock(self);
+  Locks::heap_bitmap_lock_->SharedLock(self);
 }
 
 void MarkSweep::SweepArray(accounting::ObjectStack* obj_arr, bool swap_bitmaps) {
@@ -1261,28 +1264,26 @@ class MarkVisitor {
   ALWAYS_INLINE void operator()(mirror::Object* obj,
                                 MemberOffset offset,
                                 [[maybe_unused]] bool is_static) const
-      REQUIRES(Locks::heap_bitmap_lock_) REQUIRES_SHARED(Locks::mutator_lock_) {
+      REQUIRES_SHARED(Locks::heap_bitmap_lock_, Locks::mutator_lock_) {
     if (kCheckLocks) {
       Locks::mutator_lock_->AssertSharedHeld(Thread::Current());
-      Locks::heap_bitmap_lock_->AssertExclusiveHeld(Thread::Current());
+      Locks::heap_bitmap_lock_->AssertSharedHeld(Thread::Current());
     }
     mark_sweep_->MarkObject(obj->GetFieldObject<mirror::Object>(offset), obj, offset);
   }
 
   void VisitRootIfNonNull(mirror::CompressedReference<mirror::Object>* root) const
-      REQUIRES(Locks::heap_bitmap_lock_)
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+      REQUIRES_SHARED(Locks::heap_bitmap_lock_, Locks::mutator_lock_) {
     if (!root->IsNull()) {
       VisitRoot(root);
     }
   }
 
   void VisitRoot(mirror::CompressedReference<mirror::Object>* root) const
-      REQUIRES(Locks::heap_bitmap_lock_)
-      REQUIRES_SHARED(Locks::mutator_lock_) {
+      REQUIRES_SHARED(Locks::heap_bitmap_lock_, Locks::mutator_lock_) {
     if (kCheckLocks) {
       Locks::mutator_lock_->AssertSharedHeld(Thread::Current());
-      Locks::heap_bitmap_lock_->AssertExclusiveHeld(Thread::Current());
+      Locks::heap_bitmap_lock_->AssertSharedHeld(Thread::Current());
     }
     mark_sweep_->MarkObject(root->AsMirrorPtr());
   }

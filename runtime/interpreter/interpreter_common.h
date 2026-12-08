@@ -42,6 +42,7 @@
 #include "handle_scope-inl.h"
 #include "instrumentation.h"
 #include "interpreter.h"
+#include "interpreter/mterp/nterp_entrypoints.h"
 #include "interpreter/shadow_frame.h"
 #include "interpreter_cache-inl.h"
 #include "interpreter_switch_impl.h"
@@ -74,7 +75,10 @@ static inline void DoMonitorEnter(Thread* self, ShadowFrame* frame, ObjPtr<mirro
   DCHECK(!ref.IsNull());
   StackHandleScope<1> hs(self);
   Handle<mirror::Object> h_ref(hs.NewHandle(ref));
-  h_ref->MonitorEnter(self);
+  if (h_ref->MonitorEnter(self) == nullptr) {
+    DCHECK(self->IsExceptionPending());
+    return;
+  }
   DCHECK(self->HoldsLock(h_ref.Get()));
   if (UNLIKELY(self->IsExceptionPending())) {
     bool unlocked = h_ref->MonitorExit(self);
@@ -92,7 +96,10 @@ static inline void DoMonitorExit(Thread* self, ShadowFrame* frame, ObjPtr<mirror
     REQUIRES(!Roles::uninterruptible_) {
   StackHandleScope<1> hs(self);
   Handle<mirror::Object> h_ref(hs.NewHandle(ref));
-  h_ref->MonitorExit(self);
+  if (!h_ref->MonitorExit(self)) {
+    DCHECK(self->IsExceptionPending());
+    return;
+  }
   if (frame->GetMethod()->MustCountLocks()) {
     DCHECK(!frame->GetMethod()->SkipAccessChecks());
     frame->GetLockCountData().RemoveMonitorOrThrow(self, h_ref.Get());
@@ -177,8 +184,8 @@ static ALWAYS_INLINE bool DoInvoke(Thread* self,
   ObjPtr<mirror::Object> obj = type == kStatic ? nullptr : shadow_frame.GetVRegReference(vregC);
   ArtMethod* sf_method = shadow_frame.GetMethod();
   bool string_init = false;
-  ArtMethod* called_method = FindMethodToCall<type>(
-      self, sf_method, &obj, *inst, /* only_lookup_tls_cache= */ false, &string_init);
+  ArtMethod* called_method = FindMethodToCall(
+      self, sf_method, &obj, *inst, type, /* only_lookup_tls_cache= */ false, &string_init);
   if (called_method == nullptr) {
     DCHECK(self->IsExceptionPending());
     result->SetJ(0);
@@ -282,18 +289,6 @@ ALWAYS_INLINE static JValue GetFieldValue(const ShadowFrame& shadow_frame, uint3
   }
   return field_value;
 }
-
-LIBART_PROTECTED
-extern "C" uint64_t NterpGetStaticField(Thread* self,
-                                        ArtMethod* caller,
-                                        const uint16_t* dex_pc_ptr,
-                                        size_t resolve_field_type);
-
-LIBART_PROTECTED
-extern "C" uint32_t NterpGetInstanceFieldOffset(Thread* self,
-                                                ArtMethod* caller,
-                                                const uint16_t* dex_pc_ptr,
-                                                uint32_t* registers);
 
 static inline void GetFieldInfo(Thread* self,
                                 ShadowFrame& shadow_frame,
@@ -512,7 +507,6 @@ static inline int32_t DoSparseSwitch(const Instruction* inst, const ShadowFrame&
 // TODO We might wish to reconsider how we cause some events to be ignored.
 EXPORT bool MoveToExceptionHandler(Thread* self,
                                    ShadowFrame& shadow_frame,
-                                   bool skip_listeners,
                                    bool skip_throw_listener) REQUIRES_SHARED(Locks::mutator_lock_);
 NO_RETURN EXPORT void UnexpectedOpcode(const Instruction* inst, const ShadowFrame& shadow_frame)
     COLD_ATTR

@@ -25,6 +25,7 @@
 #include "jni.h"
 #include "jni/jni_internal.h"
 #include "mirror/class.h"
+#include "mirror/field-inl.h"
 #include "mirror/method_handle_impl.h"
 #include "mirror/object-inl.h"
 #include "mirror/object_array-alloc-inl.h"
@@ -46,11 +47,14 @@ extern "C" JNICALL jobject JNIEXPORT Java_Main_NativeFieldScopeCheck(JNIEnv* env
   jclass runnable_klass = env->FindClass("java/lang/Runnable");
   jmethodID run = env->GetMethodID(runnable_klass, "run", "()V");
   ScopedObjectAccess soa(Thread::Current());
-  StackHandleScope<4> hs(soa.Self());
+  ObjPtr<mirror::Object> obj_field = soa.Decode<mirror::Object>(field);
+  ObjPtr<mirror::Field> f_field = ObjPtr<mirror::Field>::DownCast(obj_field);
+  StackHandleScope<6> hs(soa.Self());
+  Handle<mirror::Class> h_klass(hs.NewHandle(f_field->GetDeclaringClass()));
   StackArtFieldHandleScope<1> fhs(soa.Self());
   StackArtFieldHandleScope<1> bhs(soa.Self());
-  ReflectiveHandle<ArtField> rf(fhs.NewHandle(jni::DecodeArtField(fid)));
-  ReflectiveHandle<ArtField> bf(bhs.NewHandle(jni::DecodeArtField(fid)));
+  ReflectiveHandle<ArtField> rf(fhs.NewHandle(jni::DecodeArtField(fid, h_klass.Get()).second));
+  ReflectiveHandle<ArtField> bf(bhs.NewHandle(jni::DecodeArtField(fid, h_klass.Get()).second));
   ArtField* pre_ptr = rf.Get();
   {
     ScopedThreadSuspension sts(soa.Self(), ThreadState::kNative);
@@ -65,17 +69,24 @@ extern "C" JNICALL jobject JNIEXPORT Java_Main_NativeFieldScopeCheck(JNIEnv* env
           0)));
   Handle<mirror::MethodType> mt(hs.NewHandle(mirror::MethodType::Create(
       soa.Self(), hs.NewHandle(GetClassRoot<mirror::Object>()), mt_arr)));
+  jclass java_klass = soa.AddLocalReference<jclass>(h_klass.Get());
+  jobject refl_field = env->ToReflectedField(
+      java_klass, fid, rf->IsStatic() ? JNI_TRUE : JNI_FALSE);
+  Handle<mirror::Field> target_field(hs.NewHandle(ObjPtr<mirror::Field>::DownCast(
+      soa.Decode<mirror::Object>(refl_field))));
   Handle<mirror::MethodHandleImpl> mhi(hs.NewHandle(
-      mirror::MethodHandleImpl::Create(soa.Self(),
-                                       reinterpret_cast<uintptr_t>(rf.Get()),
-                                       (rf->IsStatic() ? mirror::MethodHandle::Kind::kStaticGet
-                                                       : mirror::MethodHandle::Kind::kInstanceGet),
-                                       mt)));
-  CHECK_EQ(rf.Get(), bf.Get()) << "rf: " << rf->PrettyField() << " bf: " << bf->PrettyField();
+      mirror::MethodHandleImpl::Create(
+          soa.Self(),
+          target_field,
+          (rf->IsStatic() ? mirror::MethodHandle::Kind::kStaticGet
+                          : mirror::MethodHandle::Kind::kInstanceGet),
+          mt)));
+  CHECK_EQ(rf.Get(), bf.Get()) << "rf: " << rf->PrettyField(h_klass.Get())
+                               << " bf: " << bf->PrettyField(h_klass.Get());
   // TODO Modify this to work for when run doesn't cause a change.
-  CHECK_NE(pre_ptr, rf.Get()) << "pre_ptr: " << pre_ptr->PrettyField()
-                              << " rf: " << rf->PrettyField();
-  CHECK_EQ(fid, jni::EncodeArtField(rf));
+  CHECK_NE(pre_ptr, rf.Get()) << "pre_ptr: " << pre_ptr->PrettyField(h_klass.Get())
+                              << " rf: " << rf->PrettyField(h_klass.Get());
+  CHECK_EQ(fid, jni::EncodeArtField(h_klass.Get(), rf.Get()));
   return soa.AddLocalReference<jobject>(mhi.Get());
 }
 

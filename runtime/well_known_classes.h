@@ -115,7 +115,6 @@ struct EXPORT WellKnownClasses {
   static ArtMethod* dalvik_system_InMemoryDexClassLoader_init;  // Only for the declaring class.
   static ArtMethod* dalvik_system_PathClassLoader_init;  // Only for the declaring class.
   static ArtMethod* dalvik_system_VMRuntime_hiddenApiUsed;
-  static ArtMethod* dalvik_system_VirtualThreadParkedStates_init;  // Only for the declaring class.
   static ArtMethod* java_lang_Boolean_valueOf;
   static ArtMethod* java_lang_BootClassLoader_init;  // Only for the declaring class.
   static ArtMethod* java_lang_Byte_valueOf;
@@ -175,12 +174,8 @@ struct EXPORT WellKnownClasses {
   static ArtMethod* java_util_function_Consumer_accept;
   // Only for the declaring class.
   static ArtMethod* jdk_internal_foreign_NativeMemorySegmentImpl_isNative;
-  static ArtMethod* jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_D;
-  static ArtMethod* jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_F;
-  static ArtMethod* jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_getChars;
-  // Only for the declaring class.
-  static ArtMethod*
-      jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_toJavaFormatString;
+  static ArtMethod* jdk_internal_math_DoubleToDecimal_toString;
+  static ArtMethod* jdk_internal_math_FloatToDecimal_toString;
   static ArtMethod* jdk_internal_vm_Continuation_doYieldNative;
   static ArtMethod* jdk_internal_vm_Continuation_enter;
   static ArtMethod* jdk_internal_vm_Continuation_enterSpecial;
@@ -198,7 +193,6 @@ struct EXPORT WellKnownClasses {
   static ArtField* dalvik_system_DexPathList_dexElements;
   static ArtField* dalvik_system_DexPathList__Element_dexFile;
   static ArtField* dalvik_system_VMRuntime_nonSdkApiUsageConsumer;
-  static ArtField* dalvik_system_VirtualThreadParkedStates_frames;
   static ArtField* java_io_FileDescriptor_descriptor;
   static ArtField* java_lang_invoke_MethodHandle_type;
   static ArtField* java_lang_ref_Reference_disableIntrinsic;
@@ -246,14 +240,14 @@ struct EXPORT WellKnownClasses {
   static ArtField* java_util_Collections_EMPTY_LIST;
   static ArtField* java_util_concurrent_ThreadLocalRandom_seeder;
   static ArtField* jdk_internal_vm_Continuation_virtualThreadContext;
-  static ArtField* jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_buffer;
-  static ArtField* jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_image;
   static ArtField* libcore_util_EmptyArray_STACK_TRACE_ELEMENT;
   static ArtField* org_apache_harmony_dalvik_ddmc_Chunk_data;
   static ArtField* org_apache_harmony_dalvik_ddmc_Chunk_length;
   static ArtField* org_apache_harmony_dalvik_ddmc_Chunk_offset;
   static ArtField* org_apache_harmony_dalvik_ddmc_Chunk_type;
 
+  static ArtField* java_lang_Boolean_FALSE;
+  static ArtField* java_lang_Boolean_TRUE;
   static ArtField* java_lang_Byte_ByteCache_cache;
   static ArtField* java_lang_Character_CharacterCache_cache;
   static ArtField* java_lang_Short_ShortCache_cache;
@@ -285,8 +279,6 @@ struct EXPORT WellKnownClasses {
       dalvik_system_PathClassLoader;
   static constexpr ClassFromMethod<&dalvik_system_VMRuntime_hiddenApiUsed>
       dalvik_system_VMRuntime;
-  static constexpr ClassFromMethod<&dalvik_system_VirtualThreadParkedStates_init>
-      dalvik_system_VirtualThreadParkedStates;
   static constexpr ClassFromMethod<&java_lang_BootClassLoader_init> java_lang_BootClassLoader;
   static constexpr ClassFromMethod<&java_lang_ClassLoader_loadClass> java_lang_ClassLoader;
   static constexpr ClassFromMethod<&java_lang_Daemons_start> java_lang_Daemons;
@@ -326,11 +318,8 @@ struct EXPORT WellKnownClasses {
   static constexpr ClassFromMethod<&java_lang_Long_LongCache_init> java_lang_Long_LongCache;
   static constexpr ClassFromMethod<&jdk_internal_foreign_NativeMemorySegmentImpl_isNative>
       jdk_internal_foreign_NativeMemorySegmentImpl;
-  static constexpr ClassFromMethod<&jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer_getChars>
-      jdk_internal_math_FloatingDecimal_BinaryToASCIIBuffer;
-  static constexpr ClassFromMethod<
-      &jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer_toJavaFormatString>
-          jdk_internal_math_FloatingDecimal_ExceptionalBinaryToASCIIBuffer;
+  static constexpr ClassFromMethod<&jdk_internal_vm_Continuation_enter>
+      jdk_internal_vm_Continuation;
 
   static constexpr ClassFromMethod<&java_lang_Boolean_valueOf> java_lang_Boolean;
   static constexpr ClassFromMethod<&java_lang_Byte_valueOf> java_lang_Byte;
@@ -340,6 +329,17 @@ struct EXPORT WellKnownClasses {
   static constexpr ClassFromMethod<&java_lang_Float_valueOf> java_lang_Float;
   static constexpr ClassFromMethod<&java_lang_Long_valueOf> java_lang_Long;
   static constexpr ClassFromMethod<&java_lang_Double_valueOf> java_lang_Double;
+
+  static constexpr int8_t kByteCacheMinValue = -128;
+  static constexpr int8_t kByteCacheMaxValue = 127;
+  static constexpr uint16_t kCharacterCacheMinValue = 0u;
+  static constexpr uint16_t kCharacterCacheMaxValue = 127u;
+  static constexpr int32_t kIntegerCacheMinValue = -128;
+  static constexpr int32_t kIntegerCacheMaxValue = 127;
+  static constexpr int64_t kLongCacheMinValue = -128;
+  static constexpr int64_t kLongCacheMaxValue = 127;
+  static constexpr int16_t kShortCacheMinValue = -128;
+  static constexpr int16_t kShortCacheMaxValue = 127;
 };
 
 }  // namespace art

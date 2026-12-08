@@ -40,6 +40,13 @@ class NoopCompilerCallbacks : public CompilerCallbacks {
 
   verifier::VerifierDeps* GetVerifierDeps() const override { return nullptr; }
 
+  bool ShouldEnableProfileCode() const override {
+    bool build_enabled = GetBoolProperty("dalvik.vm.allow_profile_code", false);
+    return com::android::art::rw::flags::enable_profile_code_rw() && build_enabled;
+  }
+
+  bool SkipProfileCodeCheck() const override { return false; }
+
  private:
   // When we supply compiler callbacks, we need an appropriate `ClassLinker` that can
   // handle `SdkChecker`-related calls that are unimplemented in the base `ClassLinker`.
@@ -48,11 +55,13 @@ class NoopCompilerCallbacks : public CompilerCallbacks {
     explicit PermissiveClassLinker(InternTable* intern_table)
         : ClassLinker(intern_table, /*fast_class_not_found_exceptions=*/ false) {}
 
-    bool DenyAccessBasedOnPublicSdk([[maybe_unused]] ArtMethod* art_method) const override
+    bool DenyAccessBasedOnPublicSdk([[maybe_unused]] ObjPtr<mirror::Class> declaring_class,
+                                    [[maybe_unused]] ArtMethod* art_method) const override
         REQUIRES_SHARED(Locks::mutator_lock_) {
       return false;
     }
-    bool DenyAccessBasedOnPublicSdk([[maybe_unused]] ArtField* art_field) const override
+    bool DenyAccessBasedOnPublicSdk([[maybe_unused]] ObjPtr<mirror::Class> declaring_class,
+                                    [[maybe_unused]] ArtField* art_field) const override
         REQUIRES_SHARED(Locks::mutator_lock_) {
       return false;
     }

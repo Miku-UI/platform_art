@@ -153,14 +153,16 @@ class ImageSpace : public MemMapSpace {
   // using the boot image spaces from the current Runtime.
   EXPORT static std::unique_ptr<ImageSpace> CreateFromAppImage(const char* image,
                                                                const OatFile* oat_file,
-                                                               std::string* error_msg)
+                                                               std::string* error_msg,
+                                                               bool require_readonly = false)
       REQUIRES(!Locks::mutator_lock_);
-  // Try to open an existing app image space for an the oat file and given boot image spaces.
+  // Try to open an existing app image space for the oat file and given boot image spaces.
   static std::unique_ptr<ImageSpace> CreateFromAppImage(
       const char* image,
       const OatFile* oat_file,
       ArrayRef<ImageSpace* const> boot_image_spaces,
-      std::string* error_msg) REQUIRES(!Locks::mutator_lock_);
+      std::string* error_msg,
+      bool require_readonly = false) REQUIRES(!Locks::mutator_lock_);
 
   // Open dex files and set `DexCache::dex_file_`s to point to them.
   bool OpenAndSetDexFiles(std::vector<std::unique_ptr<const DexFile>>* out_dex_files,
@@ -168,6 +170,37 @@ class ImageSpace : public MemMapSpace {
 
   // Checks whether we have a primary boot image on the disk.
   static bool IsBootClassPathOnDisk(InstructionSet image_isa);
+
+  // Find ProcessMetadata in an image file for a target process name (or wildcard).
+  EXPORT static bool FindProcessMetadata(File* image_file,
+                                         const char* file_description,
+                                         std::string_view target_process,
+                                         off_t start,
+                                         const GlobalImageHeader& global_header,
+                                         /*out*/ ProcessMetadata* out_process_metadata,
+                                         /*out*/ std::string* error_msg);
+
+  // Reads the GlobalImageHeader from `image_file` and finds the ProcessMetadata matching
+  // the default wildcard process.
+  EXPORT static bool ReadGlobalImageHeaderAndProcessMetadata(
+      File* image_file,
+      /*out*/ GlobalImageHeader* out_global_header,
+      /*out*/ ProcessMetadata* out_process_metadata,
+      /*out*/ std::string* error_msg);
+
+  // Reads the GlobalImageHeader from `image_file` and finds the ProcessMetadata matching
+  // `target_process`. In a partitioned multi-process .art container, the local ImageHeader for a
+  // specific process slice is not located immediately after the GlobalImageHeader. We must first
+  // look up the ProcessMetadata for the current process to obtain `GetImageOffset()`, which gives
+  // the offset from `start` where the local ImageHeader and its sections begin on disk.
+  EXPORT static bool ReadGlobalImageHeaderAndProcessMetadata(
+      File* image_file,
+      std::string_view target_process,
+      off_t start,
+      const char* file_description,
+      /*out*/ GlobalImageHeader* out_global_header,
+      /*out*/ ProcessMetadata* out_process_metadata,
+      /*out*/ std::string* error_msg);
 
   // Give access to the OatFile.
   EXPORT const OatFile* GetOatFile() const;
@@ -178,6 +211,8 @@ class ImageSpace : public MemMapSpace {
 
   void VerifyImageAllocations()
       REQUIRES_SHARED(Locks::mutator_lock_);
+
+  const GlobalImageHeader& GetGlobalImageHeader() const { return *global_image_header_; }
 
   const ImageHeader& GetImageHeader() const {
     return *reinterpret_cast<ImageHeader*>(Begin());
@@ -208,9 +243,7 @@ class ImageSpace : public MemMapSpace {
   }
 
   // Compute the number of components in the image (contributing jar files).
-  size_t GetComponentCount() const {
-    return GetImageHeader().GetComponentCount();
-  }
+  size_t GetComponentCount() const { return GetGlobalImageHeader().GetComponentCount(); }
 
   void Dump(std::ostream& os) const override;
 
@@ -429,10 +462,10 @@ class ImageSpace : public MemMapSpace {
         /*out*/ std::string* error_msg);
 
     bool ValidateBootImageChecksum(const char* file_description,
-                                   const ImageHeader& header,
+                                   const GlobalImageHeader& global_header,
                                    /*out*/ std::string* error_msg);
 
-    bool ValidateHeader(const ImageHeader& header,
+    bool ValidateHeader(const GlobalImageHeader& global_header,
                         size_t bcp_index,
                         const char* file_description,
                         /*out*/ std::string* error_msg);
@@ -501,7 +534,8 @@ class ImageSpace : public MemMapSpace {
              const std::vector<std::string>& profile_files,
              MemMap&& mem_map,
              accounting::ContinuousSpaceBitmap&& live_bitmap,
-             uint8_t* end);
+             uint8_t* end,
+             std::unique_ptr<GlobalImageHeader>&& global_image_header);
 
   // The OatFile associated with the image during early startup to
   // reserve space contiguous to the image. It is later released to
@@ -514,6 +548,8 @@ class ImageSpace : public MemMapSpace {
 
   const std::string image_location_;
   const std::vector<std::string> profile_files_;
+
+  std::unique_ptr<GlobalImageHeader> global_image_header_;
 
   friend class Space;
 

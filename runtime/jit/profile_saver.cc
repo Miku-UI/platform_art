@@ -17,10 +17,12 @@
 #include "profile_saver.h"
 
 #include <fcntl.h>
+#include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,7 @@
 #include "art_method-inl.h"
 #include "base/compiler_filter.h"
 #include "base/logging.h"  // For VLOG.
+#include "base/macros.h"
 #include "base/pointer_size.h"
 #include "base/safe_map.h"
 #include "base/scoped_arena_containers.h"
@@ -66,6 +69,8 @@
 namespace art HIDDEN {
 
 using Hotness = ProfileCompilationInfo::MethodHotness;
+using ProcessInfo = ProfileCompilationInfo::ProcessInfo;
+using ProcessFlags = ProfileCompilationInfo::ProcessFlags;
 
 ProfileSaver* ProfileSaver::instance_ = nullptr;
 pthread_t ProfileSaver::profiler_pthread_ = 0U;
@@ -109,6 +114,7 @@ ProfileSaver::ProfileSaver(const ProfileSaverOptions& options, jit::JitCodeCache
       shutting_down_(false),
       last_time_ns_saver_woke_up_(0),
       jit_activity_notifications_(0),
+      process_name_(GetProcessName()),
       wait_lock_("ProfileSaver wait lock"),
       period_condition_("ProfileSaver period condition", wait_lock_),
       total_bytes_written_(0),
@@ -393,7 +399,9 @@ class ProfileSaver::GetClassesAndMethodsHelper {
   }
 
   void CollectClasses(Thread* self) REQUIRES_SHARED(Locks::mutator_lock_);
-  void UpdateProfile(const std::set<std::string>& locations, ProfileCompilationInfo* profile_info);
+  void UpdateProfile(const std::set<std::string>& locations,
+                     ProfileCompilationInfo* profile_info,
+                     const std::string& process_name);
 
   size_t GetNumberOfHotMethods() const {
     return number_of_hot_methods_;
@@ -425,11 +433,14 @@ class ProfileSaver::GetClassesAndMethodsHelper {
 
   using DexFileRecordsMap = ScopedArenaHashMap<const DexFile*, DexFileRecords*>;
 
-  ALWAYS_INLINE static bool ShouldCollectClasses(bool startup) {
-    // We only record classes for the startup case, if the process was ever jank perceptible. This
-    // may change in the future.
-    return startup && (!com::android::art::rw::flags::skip_background_classes_in_profiles() ||
-                       Runtime::Current()->WasEverJankPerceptible());
+  ALWAYS_INLINE bool ShouldCollectClasses(bool startup) const {
+    if (com::android::art::rw::flags::per_process_app_images()) {
+      // We only record classes for the startup case.
+      return startup;
+    }
+    // We only record classes for the startup case, if the process was ever jank perceptible.
+    // This may change in the future.
+    return startup && (profile_boot_class_path_ || Runtime::Current()->WasEverJankPerceptible());
   }
 
   // Collect classes and methods from one class loader.
@@ -472,7 +483,8 @@ bool ProfileSaver::GetClassesAndMethodsHelper::IsClassLoaderRelevant(
 
   bool is_relevant = false;
   VisitClassLoaderDexFiles(Thread::Current(), class_loader, [&](const DexFile* dex_file) {
-    if (dex_file != nullptr && tracked_dex_base_location_set_.contains(dex_file->GetLocation())) {
+    if (dex_file != nullptr &&
+        tracked_dex_base_location_set_.contains(dex_file->GetLocation().ToString())) {
       is_relevant = true;
       return false;
     }
@@ -659,8 +671,50 @@ static bool IsMethodPreviouslyWarm(ArtMethod* method) {
   return method->PreviouslyWarm();
 }
 
+std::string ProfileSaver::GetProcessName() {
+  std::string_view process_name;
+#ifdef ART_TARGET_ANDROID
+  const char* prog_name = getprogname();
+  if (prog_name == nullptr || prog_name[0] == '\0') {
+    process_name = "<unknown>";
+  } else {
+    std::string_view prog_name_view(prog_name);
+    const std::string& package_name = Runtime::Current()->GetProcessPackageName();
+    if (!package_name.empty() && prog_name_view.starts_with(package_name)) {
+      if (prog_name_view.size() == package_name.size()) {
+        process_name = "<default>";
+      } else if (prog_name_view[package_name.size()] == ':') {
+        process_name = prog_name_view.substr(package_name.size());
+      } else {
+        process_name = prog_name_view;
+      }
+    } else {
+      process_name = prog_name_view;
+    }
+  }
+#else
+  process_name = "<host>";
+#endif
+  if (process_name.size() > ProfileCompilationInfo::kMaxProcessKeyLength) {
+    process_name = process_name.substr(0, ProfileCompilationInfo::kMaxProcessKeyLength);
+  }
+
+  return std::string(process_name);
+}
+
+std::string ProfileSaver::GetCachedProcessName() {
+  MutexLock mu(Thread::Current(), *Locks::profiler_lock_);
+  DCHECK(instance_ != nullptr);
+  return instance_->process_name_;
+}
+
+bool ProfileSaver::IsSpecialProcessName(std::string_view process_name) {
+  return process_name == "<unknown>" || process_name == "<default>" || process_name == "<host>";
+}
+
 void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std::string>& locations,
-                                                             ProfileCompilationInfo* profile_info) {
+                                                             ProfileCompilationInfo* profile_info,
+                                                             const std::string& process_name) {
   // Move members to local variables to allow the compiler to optimize this properly.
   const bool startup = startup_;
   const uint32_t base_flags =
@@ -687,6 +741,16 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
 
   // Use a single string for array descriptors to avoid too many reallocations.
   std::string array_class_descriptor;
+  // Retrieve `ProcessInfo` when per-process profiling is enabled (used to record process flags and
+  // startup classes). This pointer is passed to `AddClass` below to associate classes with this
+  // process across the profiled dex files.
+  ProfileCompilationInfo::ProcessInfo* process_info = nullptr;
+  if (com::android::art::rw::flags::per_process_profiles_and_app_images()) {
+    process_info = profile_info->GetOrAddProcess(process_name);
+    if (process_info != nullptr && Runtime::Current()->WasEverJankPerceptible()) {
+      process_info->flags.AddFlag(ProfileCompilationInfo::ProcessFlags::kForeground);
+    }
+  }
 
   // Process classes and methods.
   for (const auto& entry : dex_file_records_map_) {
@@ -694,7 +758,7 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
     const DexFileRecords* dex_file_records = entry.second;
 
     // Check if this is a profiled dex file.
-    const std::string base_location = DexFileLoader::GetBaseLocation(dex_file->GetLocation());
+    const std::string base_location(dex_file->GetLocation().Base());
     if (locations.find(base_location) == locations.end()) {
       continue;
     }
@@ -716,12 +780,12 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
         dex::TypeIndex type_index =
             profile_info->FindOrCreateTypeIndex(*dex_file, array_class_descriptor);
         if (type_index.IsValid()) {
-          profile_info->AddClass(profile_index, type_index);
+          profile_info->AddClass(profile_index, type_index, process_info);
         }
       } else {
         // Non-array class.
         if (ShouldCollectClasses(startup)) {
-          profile_info->AddClass(profile_index, class_record.type_index);
+          profile_info->AddClass(profile_index, class_record.type_index, process_info);
         }
         LengthPrefixedArray<ArtMethod>* methods = class_record.methods;
         if (methods != nullptr) {
@@ -773,7 +837,7 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
           dex::TypeIndex type_index =
               profile_info->FindOrCreateTypeIndex(*dex_file, array_class_descriptor);
           if (type_index.IsValid()) {
-            profile_info->AddClass(profile_index, type_index);
+            profile_info->AddClass(profile_index, type_index, process_info);
           }
         }
       }
@@ -848,7 +912,7 @@ void ProfileSaver::FetchAndCacheResolvedClassesAndMethods(bool startup) {
 
       const std::set<std::string>& locations = it.second;
       VLOG(profiler) << "Locations for " << it.first << " " << android::base::Join(locations, ':');
-      helper.UpdateProfile(locations, cached_info);
+      helper.UpdateProfile(locations, cached_info, process_name_);
 
       // Update statistics. Note that a method shall be counted for each
       // tracked location that covers the dex file where it is defined.
@@ -856,12 +920,56 @@ void ProfileSaver::FetchAndCacheResolvedClassesAndMethods(bool startup) {
       number_of_sampled_methods += helper.GetNumberOfSampledMethods();
     }
   }
-  VLOG(profiler) << "Profile saver recorded " << number_of_hot_methods
-                 << " hot methods and " << number_of_sampled_methods
-                 << " sampled methods in " << PrettyDuration(NanoTime() - start_time);
+  VLOG(profiler) << "Profile saver recorded " << number_of_hot_methods << " hot methods and "
+                 << number_of_sampled_methods << " sampled methods in "
+                 << PrettyDuration(NanoTime() - start_time);
 }
 
-bool ProfileSaver::ProcessProfilingInfo(bool force_save, /*out*/uint16_t* number_of_new_methods) {
+std::string ProfileSaver::GetPerProcessProfileFilename(const std::string& filename,
+                                                       std::string_view process_name) {
+  if (!com::android::art::rw::flags::per_process_profiles_and_app_images() ||
+      ProfileSaver::IsSpecialProcessName(process_name)) {
+    return filename;
+  }
+
+  std::string_view marker = "@";
+  const std::string& pkg = Runtime::Current()->GetProcessPackageName();
+  if ((!pkg.empty() && android::base::ConsumePrefix(&process_name, pkg)) ||
+      process_name.starts_with(':')) {
+    marker = "@%";
+  }
+
+  size_t slash_pos = filename.find_last_of('/');
+  std::string_view dirname =
+      slash_pos == std::string::npos ? "" : std::string_view(filename).substr(0, slash_pos + 1);
+  std::string_view basename =
+      slash_pos == std::string::npos ? filename : std::string_view(filename).substr(slash_pos + 1);
+
+  constexpr std::string_view prof_extension = ".prof";
+  // Max allowed basename length so `filename + ".XXXXXX.tmp"` <= NAME_MAX (255 - 11 = 244).
+  constexpr size_t max_filename_len = NAME_MAX - ProfileCompilationInfo::kProfileTempSuffix.size();
+
+  android::base::ConsumeSuffix(&basename, prof_extension);
+
+  std::string base_str = ART_FORMAT("{}{}{}", basename, marker, process_name);
+  if (base_str.size() + prof_extension.size() <= max_filename_len) {
+    return ART_FORMAT("{}{}{}", dirname, base_str, prof_extension);
+  }
+  uint32_t process_hash =
+      static_cast<uint32_t>(adler32(adler32(0L, Z_NULL, 0),
+                                    reinterpret_cast<const Bytef*>(process_name.data()),
+                                    process_name.size()));
+  constexpr size_t kHashLen = 9;  // '.' plus 8 hex digits.
+  size_t max_len = max_filename_len - prof_extension.size() - kHashLen;
+  if (basename.size() + marker.size() > max_len) {
+    return filename;
+  }
+  base_str.resize(max_len);
+  return ART_FORMAT("{}{}.{:08x}{}", dirname, base_str, process_hash, prof_extension);
+}
+
+bool ProfileSaver::ProcessProfilingInfo(bool force_save,
+                                        /*out*/ uint16_t* number_of_new_methods) {
   ScopedTrace trace(__PRETTY_FUNCTION__);
 
   // Resolve any new registered locations.
@@ -932,7 +1040,7 @@ bool ProfileSaver::ProcessProfilingInfo(bool force_save, /*out*/uint16_t* number
         continue;
       }
 
-      uint64_t last_save_number_of_methods = info.GetNumberOfMethods();
+      uint64_t last_save_number_of_methods = info.GetNumberOfAllMethodFlags();
       uint64_t last_save_number_of_classes = info.GetNumberOfResolvedClasses();
       VLOG(profiler) << "last_save_number_of_methods=" << last_save_number_of_methods
                      << " last_save_number_of_classes=" << last_save_number_of_classes
@@ -968,7 +1076,7 @@ bool ProfileSaver::ProcessProfilingInfo(bool force_save, /*out*/uint16_t* number
         }
 
         int64_t delta_number_of_methods =
-            info.GetNumberOfMethods() - last_save_number_of_methods;
+            info.GetNumberOfAllMethodFlags() - last_save_number_of_methods;
         int64_t delta_number_of_classes =
             info.GetNumberOfResolvedClasses() - last_save_number_of_classes;
 
@@ -1107,8 +1215,8 @@ void ProfileSaver::Start(const ProfileSaverOptions& options,
     }
     for (const DexFile* dex_file : runtime->GetClassLinker()->GetBootClassPath()) {
       // Don't check ShouldProfileLocation since the boot class path may be speed compiled.
-      const std::string& location = dex_file->GetLocation();
-      std::string base_location = DexFileLoader::GetBaseLocation(location);
+      const DexLocation& location = dex_file->GetLocation();
+      std::string base_location(location.Base());
       const std::string key(ProfileCompilationInfo::GetLocationBasename(base_location));
       VLOG(profiler) << "Registering boot dex file " << location;
       if (code_paths_keys.find(key) != code_paths_keys.end()) {
@@ -1118,7 +1226,7 @@ void ProfileSaver::Start(const ProfileSaverOptions& options,
         // dexes.
         // We still do the collision check above. This handles any secondary dexes that conflict
         // with the boot class path dex files.
-        code_paths_to_profile.push_back(location);
+        code_paths_to_profile.push_back(location.ToString());
       }
     }
   }
@@ -1245,14 +1353,17 @@ void ProfileSaver::AddTrackedLocations(const std::string& output_filename,
                                        const std::vector<std::string>& code_paths,
                                        const std::string& ref_profile_filename,
                                        AppInfo::CodeType code_type) {
+  std::string per_process_output_filename =
+      GetPerProcessProfileFilename(output_filename, process_name_);
   // Register the output profile and its reference profile.
-  auto it = tracked_profiles_.find(output_filename);
+  auto it = tracked_profiles_.find(per_process_output_filename);
   if (it == tracked_profiles_.end()) {
-    tracked_profiles_.Put(output_filename, std::make_pair(ref_profile_filename, code_type));
+    tracked_profiles_.Put(per_process_output_filename,
+                          std::make_pair(ref_profile_filename, code_type));
   }
 
   // Add the code paths to the list of tracked location.
-  AddTrackedLocationsToMap(output_filename, code_paths, &tracked_dex_base_locations_);
+  AddTrackedLocationsToMap(per_process_output_filename, code_paths, &tracked_dex_base_locations_);
   // The code paths may contain symlinks which could fool the profiler.
   // If the dex file is compiled with an absolute location but loaded with symlink
   // the profiler could skip the dex due to location mismatch.
@@ -1261,9 +1372,8 @@ void ProfileSaver::AddTrackedLocations(const std::string& output_filename,
   // real paths.
   // Note that we delay taking the realpath to avoid spending more time than needed
   // when registering location (as it is done during app launch).
-  AddTrackedLocationsToMap(output_filename,
-                           code_paths,
-                           &tracked_dex_base_locations_to_be_resolved_);
+  AddTrackedLocationsToMap(
+      per_process_output_filename, code_paths, &tracked_dex_base_locations_to_be_resolved_);
 }
 
 void ProfileSaver::DumpInstanceInfo(std::ostream& os) {

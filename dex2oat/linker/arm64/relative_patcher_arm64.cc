@@ -58,6 +58,8 @@ inline bool IsAdrpPatch(const LinkerPatch& patch) {
     case LinkerPatch::Type::kCallRelative:
     case LinkerPatch::Type::kCallEntrypoint:
     case LinkerPatch::Type::kBakerReadBarrierBranch:
+    case LinkerPatch::Type::kCheckCastStub:
+    case LinkerPatch::Type::kClinitCheckStub:
       return false;
     case LinkerPatch::Type::kIntrinsicReference:
     case LinkerPatch::Type::kBootImageRelRo:
@@ -339,12 +341,44 @@ void Arm64RelativePatcher::PatchBakerReadBarrierBranch(std::vector<uint8_t>* cod
   SetInsn(code, literal_offset, insn);
 }
 
+void Arm64RelativePatcher::PatchCheckCastStub(std::vector<uint8_t>* code,
+                                              const LinkerPatch& patch,
+                                              uint32_t patch_offset) {
+  DCHECK_ALIGNED(patch_offset, 4u);
+  uint32_t literal_offset = patch.LiteralOffset();
+  uint32_t insn = GetInsn(code, literal_offset);
+  DCHECK_EQ(insn, 0x94000000u);  // BL +0 (unpatched)
+
+  ThunkKey key = GetCheckCastStubKey(patch);
+  uint32_t target_offset = GetThunkTargetOffset(key, patch_offset);
+  uint32_t displacement = target_offset - patch_offset;
+  PatchBl(code, literal_offset, displacement);
+}
+
+void Arm64RelativePatcher::PatchClinitCheckStub(std::vector<uint8_t>* code,
+                                                const LinkerPatch& patch,
+                                                uint32_t patch_offset) {
+  DCHECK_ALIGNED(patch_offset, 4u);
+  uint32_t literal_offset = patch.LiteralOffset();
+  uint32_t insn = GetInsn(code, literal_offset);
+  DCHECK_EQ(insn & 0xff000000u, 0x54000000u);  // B.cond +0 (unpatched)
+  ThunkKey key = GetClinitCheckStubKey(patch);
+  uint32_t target_offset = GetThunkTargetOffset(key, patch_offset);
+  DCHECK_ALIGNED(target_offset, 4u);
+  uint32_t disp = target_offset - patch_offset;
+  DCHECK((disp >> 20) == 0u || (disp >> 20) == 4095u);  // 21-bit signed.
+  insn |= (disp << (5 - 2)) & 0x00ffffe0u;              // Shift bits 2-20 to 5-23.
+  SetInsn(code, literal_offset, insn);
+}
+
 uint32_t Arm64RelativePatcher::MaxPositiveDisplacement(const ThunkKey& key) {
   switch (key.GetType()) {
     case ThunkType::kMethodCall:
     case ThunkType::kEntrypointCall:
+    case ThunkType::kInterfaceCheck:
       return kMaxMethodCallPositiveDisplacement;
     case ThunkType::kBakerReadBarrier:
+    case ThunkType::kClassInitializationCheck:
       return kMaxBcondPositiveDisplacement;
   }
 }
@@ -353,8 +387,10 @@ uint32_t Arm64RelativePatcher::MaxNegativeDisplacement(const ThunkKey& key) {
   switch (key.GetType()) {
     case ThunkType::kMethodCall:
     case ThunkType::kEntrypointCall:
+    case ThunkType::kInterfaceCheck:
       return kMaxMethodCallNegativeDisplacement;
     case ThunkType::kBakerReadBarrier:
+    case ThunkType::kClassInitializationCheck:
       return kMaxBcondNegativeDisplacement;
   }
 }

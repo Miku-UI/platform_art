@@ -341,7 +341,7 @@ static inline JValue Execute(
 
   ArtMethod* method = shadow_frame.GetMethod();
 
-  DCheckStaticState(self, method);
+  DCheckStaticState(self, method->GetDeclaringClass(), method);
 
   // Lock counting is a special version of accessibility checks, and for simplicity and
   // reduction of template parameters, we gate it behind access-checks mode.
@@ -495,10 +495,9 @@ void EnterInterpreterFromDeoptimize(Thread* self,
         // deoptimization.
         new_dex_pc = MoveToExceptionHandler(self,
                                             *shadow_frame,
-                                            /* skip_listeners= */ false,
-                                            /* skip_throw_listener= */ frame_cnt == 0) ?
-            shadow_frame->GetDexPC() :
-            dex::kDexNoIndex;
+                                            /* skip_throw_listener= */ frame_cnt == 0)
+                         ? shadow_frame->GetDexPC()
+                         : dex::kDexNoIndex;
       }
     } else if (!from_code) {
       // Deoptimization is not called from code directly.

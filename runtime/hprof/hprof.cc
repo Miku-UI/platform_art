@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <optional>
 #include <set>
 
 #include <android-base/logging.h>
@@ -487,6 +488,8 @@ class Hprof : public SingleRootVisitor {
     }
   }
 
+  const std::optional<std::string>& GetErrorMsg() const { return error_msg_; }
+
  private:
   void DumpHeapObject(mirror::Object* obj)
       REQUIRES_SHARED(Locks::mutator_lock_);
@@ -528,7 +531,12 @@ class Hprof : public SingleRootVisitor {
     output_->StartNewRecord(HPROF_TAG_HEAP_DUMP_SEGMENT, kHprofTime);
 
     simple_roots_.clear();
-    runtime->VisitRoots(this);
+    {
+      // Pretend to hold heap-bitmap lock as Runtime::VisitRoots expects GCs to
+      // hold it when called. But here heap bitmaps are not accessed by the visitor.
+      FakeMutexLock mu(*Locks::heap_bitmap_lock_);
+      runtime->VisitRoots(this);
+    }
     runtime->VisitImageRoots(this);
     auto dump_object = [this](mirror::Object* obj) REQUIRES_SHARED(Locks::mutator_lock_) {
       DCHECK(obj != nullptr);
@@ -769,14 +777,15 @@ class Hprof : public SingleRootVisitor {
     if (fd_ >= 0) {
       out_fd = DupCloexec(fd_);
       if (out_fd < 0) {
-        ThrowRuntimeException("Couldn't dump heap; dup(%d) failed: %s", fd_, strerror(errno));
+        error_msg_ = android::base::StringPrintf(
+            "Couldn't dump heap; dup(%d) failed: %s", fd_, strerror(errno));
         return false;
       }
     } else {
       out_fd = open(filename_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
       if (out_fd < 0) {
-        ThrowRuntimeException("Couldn't dump heap; open(\"%s\") failed: %s", filename_.c_str(),
-                              strerror(errno));
+        error_msg_ = android::base::StringPrintf(
+            "Couldn't dump heap; open(\"%s\") failed: %s", filename_.c_str(), strerror(errno));
         return false;
       }
     }
@@ -806,7 +815,7 @@ class Hprof : public SingleRootVisitor {
       std::string msg(android::base::StringPrintf("Couldn't dump heap; writing \"%s\" failed: %s",
                                                   filename_.c_str(),
                                                   strerror(errno)));
-      ThrowRuntimeException("%s", msg.c_str());
+      error_msg_ = msg;
       LOG(ERROR) << msg;
     }
 
@@ -916,6 +925,8 @@ class Hprof : public SingleRootVisitor {
 
   // To make sure we don't dump the same object multiple times. b/34967844
   std::unordered_set<mirror::Object*> visited_objects_;
+
+  std::optional<std::string> error_msg_;
 
   friend class GcRootVisitor;
   DISALLOW_COPY_AND_ASSIGN(Hprof);
@@ -1223,7 +1234,7 @@ void Hprof::DumpHeapClass(mirror::Class* klass) {
   for (ArtField& class_field : klass->GetFields()) {
     if (class_field.IsStatic()) {
       size_t size = 0;
-      SignatureToBasicTypeAndSize(class_field.GetTypeDescriptor(), &size);
+      SignatureToBasicTypeAndSize(class_field.GetTypeDescriptor(klass), &size);
       class_static_fields_size += size;
     }
   }
@@ -1345,34 +1356,35 @@ void Hprof::DumpHeapClass(mirror::Class* klass) {
   // Helper lambda to emit the given static field. The second argument name_fn will be called to
   // generate the name to emit. This can be used to emit something else than the field's actual
   // name.
-  auto static_field_writer = [&](ArtField& field, auto name_fn)
-      REQUIRES_SHARED(Locks::mutator_lock_) {
-    __ AddStringId(LookupStringId(name_fn(field)));
+  auto static_field_writer = [&](ArtField& field,
+                                 ObjPtr<mirror::Class> declaring_class,
+                                 auto name_fn) REQUIRES_SHARED(Locks::mutator_lock_) {
+    __ AddStringId(LookupStringId(name_fn(field, declaring_class)));
 
     size_t size;
-    HprofBasicType t = SignatureToBasicTypeAndSize(field.GetTypeDescriptor(), &size);
+    HprofBasicType t = SignatureToBasicTypeAndSize(field.GetTypeDescriptor(declaring_class), &size);
     __ AddU1(t);
     switch (t) {
       case hprof_basic_byte:
-        __ AddU1(field.GetByte(klass));
+        __ AddU1(field.GetByte(declaring_class, klass));
         return;
       case hprof_basic_boolean:
-        __ AddU1(field.GetBoolean(klass));
+        __ AddU1(field.GetBoolean(declaring_class, klass));
         return;
       case hprof_basic_char:
-        __ AddU2(field.GetChar(klass));
+        __ AddU2(field.GetChar(declaring_class, klass));
         return;
       case hprof_basic_short:
-        __ AddU2(field.GetShort(klass));
+        __ AddU2(field.GetShort(declaring_class, klass));
         return;
       case hprof_basic_float:
       case hprof_basic_int:
       case hprof_basic_object:
-        __ AddU4(field.Get32(klass));
+        __ AddU4(field.Get32(declaring_class, klass));
         return;
       case hprof_basic_double:
       case hprof_basic_long:
-        __ AddU8(field.Get64(klass));
+        __ AddU8(field.Get64(declaring_class, klass));
         return;
     }
     LOG(FATAL) << "Unexpected size " << size;
@@ -1380,28 +1392,33 @@ void Hprof::DumpHeapClass(mirror::Class* klass) {
   };
 
   {
-    auto class_instance_field_name_fn = [](ArtField& field) REQUIRES_SHARED(Locks::mutator_lock_) {
-      return std::string("$class$") + field.GetName();
+    auto class_instance_field_name_fn = [](ArtField& field,
+                                           ObjPtr<mirror::Class> declaring_class)
+        REQUIRES_SHARED(Locks::mutator_lock_) {
+      return std::string("$class$") + field.GetName(declaring_class);
     };
     for (ArtField& class_field : class_class->GetFields()) {
       if (!class_field.IsStatic()) {
-        static_field_writer(class_field, class_instance_field_name_fn);
+        static_field_writer(class_field, class_class, class_instance_field_name_fn);
       }
     }
     for (ArtField& object_field : class_class->GetSuperClass()->GetFields()) {
       if (!object_field.IsStatic()) {
-        static_field_writer(object_field, class_instance_field_name_fn);
+        static_field_writer(
+            object_field, class_class->GetSuperClass(), class_instance_field_name_fn);
       }
     }
   }
 
   {
-    auto class_static_field_name_fn = [](ArtField& field) REQUIRES_SHARED(Locks::mutator_lock_) {
-      return field.GetName();
+    auto class_static_field_name_fn = [](ArtField& field,
+                                         ObjPtr<mirror::Class> declaring_class)
+        REQUIRES_SHARED(Locks::mutator_lock_) {
+      return field.GetName(declaring_class);
     };
     for (ArtField& class_field : klass->GetFields()) {
       if (class_field.IsStatic()) {
-        static_field_writer(class_field, class_static_field_name_fn);
+        static_field_writer(class_field, klass, class_static_field_name_fn);
       }
     }
   }
@@ -1418,11 +1435,11 @@ void Hprof::DumpHeapClass(mirror::Class* klass) {
   }
   for (uint32_t i = 0; i < klass->NumFields(); ++i) {
     ArtField* f = klass->GetField(i);
-    if (f->IsStatic()) {
+    if (!f->IsValid() || f->IsStatic()) {
       continue;
     }
-    __ AddStringId(LookupStringId(f->GetName()));
-    HprofBasicType t = SignatureToBasicTypeAndSize(f->GetTypeDescriptor(), nullptr);
+    __ AddStringId(LookupStringId(f->GetName(klass)));
+    HprofBasicType t = SignatureToBasicTypeAndSize(f->GetTypeDescriptor(klass), nullptr);
     __ AddU1(t);
   }
   // Add native value character array for strings / byte array for compressed strings.
@@ -1508,27 +1525,26 @@ void Hprof::DumpHeapInstanceObject(mirror::Object* obj,
   do {
     for (size_t i = 0; i < klass->NumFields(); ++i) {
       ArtField* f = klass->GetField(i);
-      if (f->IsStatic()) {
+      if (!f->IsValid() || f->IsStatic()) {
         continue;
       }
       size_t size;
-      HprofBasicType t = SignatureToBasicTypeAndSize(f->GetTypeDescriptor(), &size);
+      HprofBasicType t = SignatureToBasicTypeAndSize(f->GetTypeDescriptor(klass), &size);
       switch (t) {
       case hprof_basic_byte:
-        __ AddU1(f->GetByte(obj));
+        __ AddU1(f->GetByte(klass, obj));
         break;
       case hprof_basic_boolean:
-        __ AddU1(f->GetBoolean(obj));
+        __ AddU1(f->GetBoolean(klass, obj));
         break;
       case hprof_basic_char:
-        __ AddU2(f->GetChar(obj));
+        __ AddU2(f->GetChar(klass, obj));
         break;
       case hprof_basic_short:
-        __ AddU2(f->GetShort(obj));
+        __ AddU2(f->GetShort(klass, obj));
         break;
       case hprof_basic_int:
-        if (mirror::kUseStringCompression &&
-            klass->IsStringClass() &&
+        if (klass->IsStringClass() &&
             f->GetOffset().SizeValue() == mirror::String::CountOffset().SizeValue()) {
           // Store the string length instead of the raw count field with compression flag.
           __ AddU4(obj->AsString()->GetLength());
@@ -1537,11 +1553,11 @@ void Hprof::DumpHeapInstanceObject(mirror::Object* obj,
         FALLTHROUGH_INTENDED;
       case hprof_basic_float:
       case hprof_basic_object:
-        __ AddU4(f->Get32(obj));
+        __ AddU4(f->Get32(klass, obj));
         break;
       case hprof_basic_double:
       case hprof_basic_long:
-        __ AddU8(f->Get64(obj));
+        __ AddU8(f->Get64(klass, obj));
         break;
       }
     }
@@ -1624,14 +1640,20 @@ void Hprof::VisitRoot(mirror::Object* obj, const RootInfo& info) {
 void DumpHeap(const char* filename, int fd, bool direct_to_ddms) {
   CHECK(filename != nullptr);
   Thread* self = Thread::Current();
-  // Need to take a heap dump while GC isn't running. See the comment in Heap::VisitObjects().
-  // Also we need the critical section to avoid visiting the same object twice. See b/34967844
-  gc::ScopedGCCriticalSection gcs(self,
-                                  gc::kGcCauseHprof,
-                                  gc::kCollectorTypeHprof);
-  ScopedSuspendAll ssa(__FUNCTION__, true /* long suspend */);
   Hprof hprof(filename, fd, direct_to_ddms);
-  hprof.Dump();
+  {
+    // Need to take a heap dump while GC isn't running. See the comment in Heap::VisitObjects().
+    // Also we need the critical section to avoid visiting the same object twice. See b/34967844
+    gc::ScopedGCCriticalSection gcs(self,
+                                    gc::kGcCauseHprof,
+                                    gc::kCollectorTypeHprof);
+    ScopedSuspendAll ssa(__FUNCTION__, true /* long suspend */);
+    hprof.Dump();
+  }
+  if (hprof.GetErrorMsg().has_value()) {
+    ScopedObjectAccess soa(self);
+    ThrowIOException("%s", hprof.GetErrorMsg()->c_str());
+  }
 }
 
 }  // namespace hprof

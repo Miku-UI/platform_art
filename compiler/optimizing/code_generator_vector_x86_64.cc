@@ -1249,7 +1249,7 @@ static Address VecAddress(LocationSummary* locations, size_t size, bool is_strin
 void LocationsBuilderX86_64::VisitVecLoad(HVecLoad* instruction) {
   CreateVecMemLocations(allocator_, instruction, /*is_load*/ true);
   // String load requires a temporary for the compressed load.
-  if (mirror::kUseStringCompression && instruction->IsStringCharAt()) {
+  if (instruction->IsStringCharAt()) {
     instruction->GetLocations()->AddTemp(Location::RequiresFpuRegister());
   }
 }
@@ -1268,7 +1268,7 @@ void InstructionCodeGeneratorX86_64::VisitVecLoad(HVecLoad* instruction) {
     case DataType::Type::kInt16:  // (short) s.charAt(.) can yield HVecLoad/Int16/StringCharAt.
     case DataType::Type::kUint16:
       // Special handling of compressed/uncompressed string load.
-      if (mirror::kUseStringCompression && instruction->IsStringCharAt()) {
+      if (instruction->IsStringCharAt()) {
         NearLabel done, not_compressed;
         XmmRegister tmp = locations->GetTemp(0).AsFpuVecRegister<XmmRegister>();
         // Test compression bit.
@@ -1357,17 +1357,7 @@ void LocationsBuilderX86_64::VisitVecPredSetAll(HVecPredSetAll* instruction) {
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecPredSetAll(HVecPredSetAll* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecPredWhile(HVecPredWhile* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecPredWhile(HVecPredWhile* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }
@@ -1377,17 +1367,7 @@ void LocationsBuilderX86_64::VisitVecPredToBoolean(HVecPredToBoolean* instructio
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecPredToBoolean(HVecPredToBoolean* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecEqual(HVecEqual* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecEqual(HVecEqual* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }
@@ -1397,17 +1377,7 @@ void LocationsBuilderX86_64::VisitVecNotEqual(HVecNotEqual* instruction) {
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecNotEqual(HVecNotEqual* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecLessThan(HVecLessThan* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecLessThan(HVecLessThan* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }
@@ -1417,17 +1387,7 @@ void LocationsBuilderX86_64::VisitVecLessThanOrEqual(HVecLessThanOrEqual* instru
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecLessThanOrEqual(HVecLessThanOrEqual* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecGreaterThan(HVecGreaterThan* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecGreaterThan(HVecGreaterThan* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }
@@ -1437,18 +1397,7 @@ void LocationsBuilderX86_64::VisitVecGreaterThanOrEqual(HVecGreaterThanOrEqual* 
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecGreaterThanOrEqual(
-    HVecGreaterThanOrEqual* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecBelow(HVecBelow* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecBelow(HVecBelow* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }
@@ -1458,17 +1407,7 @@ void LocationsBuilderX86_64::VisitVecBelowOrEqual(HVecBelowOrEqual* instruction)
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecBelowOrEqual(HVecBelowOrEqual* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecAbove(HVecAbove* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecAbove(HVecAbove* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }
@@ -1478,17 +1417,7 @@ void LocationsBuilderX86_64::VisitVecAboveOrEqual(HVecAboveOrEqual* instruction)
   UNREACHABLE();
 }
 
-void InstructionCodeGeneratorX86_64::VisitVecAboveOrEqual(HVecAboveOrEqual* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
 void LocationsBuilderX86_64::VisitVecPredNot(HVecPredNot* instruction) {
-  LOG(FATAL) << "No SIMD for " << instruction->GetId();
-  UNREACHABLE();
-}
-
-void InstructionCodeGeneratorX86_64::VisitVecPredNot(HVecPredNot* instruction) {
   LOG(FATAL) << "No SIMD for " << instruction->GetId();
   UNREACHABLE();
 }

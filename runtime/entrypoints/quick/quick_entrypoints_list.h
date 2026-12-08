@@ -128,11 +128,7 @@
   V(QuickImtConflictTrampoline, void, ArtMethod*) \
   V(QuickResolutionTrampoline, void, ArtMethod*) \
   V(QuickToInterpreterBridge, void, ArtMethod*) \
-  V(InvokeDirectTrampolineWithAccessCheck, void, uint32_t, void*) \
-  V(InvokeInterfaceTrampolineWithAccessCheck, void, uint32_t, void*) \
-  V(InvokeStaticTrampolineWithAccessCheck, void, uint32_t, void*) \
-  V(InvokeSuperTrampolineWithAccessCheck, void, uint32_t, void*) \
-  V(InvokeVirtualTrampolineWithAccessCheck, void, uint32_t, void*) \
+  V(InvokeWithAccessCheck, void, uint32_t, void*) \
   V(InvokePolymorphic, void, uint32_t, void*) \
   V(InvokePolymorphicWithHiddenReceiver, void, uint32_t, void*) \
   V(InvokeCustom, void, uint32_t, void*) \
@@ -212,7 +208,9 @@
   V(MethodEntryHook, void, ArtMethod*, Thread*) \
   V(MethodExitHook, int32_t, Thread*, ArtMethod*, uint64_t*, uint64_t*) \
   V(RecordEntryTraceEvent, void) \
-  V(RecordExitTraceEvent, void)
+  V(RecordExitTraceEvent, void)  \
+\
+  V(CompareValueObjects, int, mirror::Object*, mirror::Object*, Thread*)
 
 #endif  // ART_RUNTIME_ENTRYPOINTS_QUICK_QUICK_ENTRYPOINTS_LIST_H_
 #undef ART_RUNTIME_ENTRYPOINTS_QUICK_QUICK_ENTRYPOINTS_LIST_H_   // #define is only for lint.

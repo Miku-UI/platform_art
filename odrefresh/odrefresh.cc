@@ -68,6 +68,7 @@
 #include "android-base/strings.h"
 #include "android-modules-utils/sdk_level.h"
 #include "arch/instruction_set.h"
+#include "assume_value_signatures.h"
 #include "base/file_utils.h"
 #include "base/logging.h"
 #include "base/macros.h"
@@ -76,6 +77,7 @@
 #include "base/unix_file/fd_file.h"
 #include "com_android_apex.h"
 #include "com_android_art.h"
+#include "com_android_art_rw_flags.h"
 #include "dex/art_dex_file_loader.h"
 #include "exec_utils.h"
 #include "gc/collector/mark_compact.h"
@@ -88,7 +90,6 @@
 #include "odr_metrics.h"
 #include "odrefresh/odrefresh.h"
 #include "tools/cmdline_builder.h"
-#include "trace_common.h"
 
 namespace art {
 namespace odrefresh {
@@ -295,7 +296,7 @@ Result<void> CheckComponents(
     }
 
     Result<void> result = custom_checker(expected, actual);
-    if (!result.ok()) {
+    if (!result.has_value()) {
       return Errorf("Component {} {}", i, result.error().message());
     }
   }
@@ -339,7 +340,7 @@ std::vector<T> GenerateComponents(
     std::optional<uint32_t> checksum;
     std::string error_msg;
     ArtDexFileLoader dex_loader(actual_path);
-    if (!dex_loader.GetMultiDexChecksum(&checksum, &error_msg)) {
+    if (!dex_loader.GetMultiDexChecksum(actual_path, &checksum, &error_msg)) {
       LOG(ERROR) << "Failed to get multi-dex checksum: " << error_msg;
       return {};
     }
@@ -348,7 +349,7 @@ std::vector<T> GenerateComponents(
         checksum.has_value() ? StringPrintf("%08x", checksum.value()) : std::string();
 
     Result<T> component = custom_generator(path, static_cast<uint64_t>(sb.st_size), checksum_str);
-    if (!component.ok()) {
+    if (!component.has_value()) {
       LOG(ERROR) << "Failed to generate component: " << component.error();
       return {};
     }
@@ -395,26 +396,6 @@ bool ArtifactsExist(const OdrArtifacts& artifacts,
   return true;
 }
 
-bool CheckOatHeader(const std::string& filename, std::string* error_msg) {
-  std::unique_ptr<OatFile> oat_file(OatFile::Open(
-      /*zip_fd=*/-1, filename, filename, /*executable=*/false, /*low_4gb=*/false, error_msg));
-
-  if (oat_file.get() == nullptr) {
-    // This shouldn't happen except in tests. It is safe to return true here,
-    // since it isn't a valid oat file.
-    return true;
-  }
-
-  if (oat_file->GetOatHeader().IsProfileCodeEnabled() != ShouldEnableProfileCode()) {
-    *error_msg = ART_FORMAT("EnableProfileCode mismatch (oat file: {}, runtime: {})",
-                            oat_file->GetOatHeader().IsProfileCodeEnabled(),
-                            ShouldEnableProfileCode());
-    return false;
-  }
-
-  return true;
-}
-
 void AddDex2OatCommonOptions(/*inout*/ CmdlineBuilder& args,
                              const OdrSystemProperties& system_properties) {
   args.Add("--android-root=out/empty");
@@ -435,6 +416,14 @@ void AddDex2OatCommonOptions(/*inout*/ CmdlineBuilder& args,
     args.Add("--allow-profile-code");
   } else {
     args.Add("--no-allow-profile-code");
+  }
+}
+
+void AddDex2OatAssumedValues(/*inout*/ CmdlineBuilder& args, const OdrConfig& config) {
+  auto sdk_version = config.GetPlatformSdkVersion();
+  if (sdk_version != static_cast<uint32_t>(SdkVersion::kUnset)) {
+    args.Add(
+        ART_FORMAT("--assume-value={}:{}", AssumeValueSignatures::kSdkInt.AsKey(), sdk_version));
   }
 }
 
@@ -717,7 +706,8 @@ Result<std::string> OnDeviceRefresh::CreateStagingDirectory() const {
 
   std::error_code ec;
   if (std::filesystem::exists(staging_dir, ec)) {
-    if (std::filesystem::remove_all(staging_dir, ec) < 0) {
+    std::filesystem::remove_all(staging_dir, ec);
+    if (ec) {
       return Errorf(
           "Could not remove existing staging directory '{}': {}", staging_dir, ec.message());
     }
@@ -1016,6 +1006,35 @@ WARN_UNUSED bool OnDeviceRefresh::RemoveArtifactsDirectory() const {
   return RemoveDirectory(config_.GetArtifactDirectory());
 }
 
+bool OnDeviceRefresh::ShouldEnableProfileCode() const {
+  bool build_enabled = config_.GetSystemProperties().GetBool("dalvik.vm.allow_profile_code",
+                                                             /*default_value=*/false);
+  bool flag_enabled = com::android::art::rw::flags::enable_profile_code_rw() ||
+                      config_.GetSystemProperties().GetBool("dalvik.vm.dex2oat_enable_profile_code",
+                                                            /*default_value=*/false);
+  return flag_enabled && build_enabled;
+}
+
+bool OnDeviceRefresh::CheckOatHeader(const std::string& filename, std::string* error_msg) const {
+  std::unique_ptr<OatFile> oat_file(OatFile::Open(
+      /*zip_fd=*/-1, filename, filename, /*executable=*/false, /*low_4gb=*/false, error_msg));
+
+  if (oat_file.get() == nullptr) {
+    // This shouldn't happen except in tests. It is safe to return true here,
+    // since it isn't a valid oat file.
+    return true;
+  }
+
+  if (oat_file->GetOatHeader().IsProfileCodeEnabled() != ShouldEnableProfileCode()) {
+    *error_msg = ART_FORMAT("EnableProfileCode mismatch (oat file: {}, runtime: {})",
+                            oat_file->GetOatHeader().IsProfileCodeEnabled(),
+                            ShouldEnableProfileCode());
+    return false;
+  }
+
+  return true;
+}
+
 WARN_UNUSED bool OnDeviceRefresh::PrimaryBootImageExist(
     bool on_system,
     bool minimal,
@@ -1237,7 +1256,7 @@ WARN_UNUSED static bool CheckModuleInfo(const art_apex::ModuleInfo& cached_info,
 WARN_UNUSED PreconditionCheckResult OnDeviceRefresh::CheckPreconditionForData(
     const std::vector<com::android::apex::ApexInfo>& apex_info_list) const {
   Result<art_apex::CacheInfo> cache_info = ReadCacheInfo();
-  if (!cache_info.ok()) {
+  if (!cache_info.has_value()) {
     if (cache_info.error().code() == ENOENT) {
       // If the cache info file does not exist, it usually means it's the first boot, or the
       // dalvik-cache directory is cleared by odsign due to corrupted files. Set the trigger to be
@@ -1296,7 +1315,7 @@ WARN_UNUSED PreconditionCheckResult OnDeviceRefresh::CheckPreconditionForData(
 
   Result<void> result = CheckComponents(current_dex2oat_bcp_components,
                                         cached_dex2oat_bcp_components->getComponent());
-  if (!result.ok()) {
+  if (!result.has_value()) {
     LOG(INFO) << "Dex2OatClasspath components mismatch: " << result.error();
     return PreconditionCheckResult::NoneOk(OdrMetrics::Trigger::kDexFilesChanged);
   }
@@ -1344,7 +1363,7 @@ WARN_UNUSED PreconditionCheckResult OnDeviceRefresh::CheckPreconditionForData(
   }
 
   result = CheckComponents(current_bcp_components, cached_bcp_components->getComponent());
-  if (!result.ok()) {
+  if (!result.has_value()) {
     LOG(INFO) << "BootClasspath components mismatch: " << result.error();
     // Boot classpath components can be dependencies of system_server components, so system_server
     // components need to be recompiled if boot classpath components are changed.
@@ -1373,7 +1392,7 @@ WARN_UNUSED PreconditionCheckResult OnDeviceRefresh::CheckPreconditionForData(
 
   result = CheckSystemServerComponents(current_system_server_components,
                                        cached_system_server_components->getComponent());
-  if (!result.ok()) {
+  if (!result.has_value()) {
     LOG(INFO) << "SystemServerComponents mismatch: " << result.error();
     return PreconditionCheckResult::SystemServerNotOk(OdrMetrics::Trigger::kDexFilesChanged);
   }
@@ -1686,7 +1705,7 @@ OnDeviceRefresh::CheckArtifactsAreUpToDate(OdrMetrics& metrics,
   checked_artifacts.push_back(cache_info_filename_);
 
   Result<void> result = CleanupArtifactDirectory(metrics, checked_artifacts);
-  if (!result.ok()) {
+  if (!result.has_value()) {
     LOG(ERROR) << result.error();
     return ExitCode::kCleanupFailed;
   }
@@ -1710,15 +1729,17 @@ WARN_UNUSED CompilationResult OnDeviceRefresh::RunDex2oat(
   AddDex2OatCommonOptions(args, config_.GetSystemProperties());
   AddDex2OatDebugInfo(args);
   AddDex2OatInstructionSet(args, isa, config_.GetSystemProperties());
+  AddDex2OatAssumedValues(args, config_);
+
   Result<void> result = AddDex2OatConcurrencyArguments(
       args, config_.GetCompilationOsMode(), config_.GetSystemProperties());
-  if (!result.ok()) {
+  if (!result.has_value()) {
     return CompilationResult::Error(OdrMetrics::Status::kUnknown, result.error().message());
   }
 
   // dex2oat reads some system properties from cache-info.xml generated by odrefresh.
   result = AddCacheInfoFd(args, readonly_files_raii, cache_info_filename_);
-  if (!result.ok()) {
+  if (!result.has_value()) {
     return CompilationResult::Error(OdrMetrics::Status::kUnknown, result.error().message());
   }
 
@@ -1737,7 +1758,7 @@ WARN_UNUSED CompilationResult OnDeviceRefresh::RunDex2oat(
 
   args.AddRuntime("-Xbootclasspath:%s", Join(boot_classpath, ":"));
   result = AddBootClasspathFds(args, readonly_files_raii, boot_classpath);
-  if (!result.ok()) {
+  if (!result.has_value()) {
     return CompilationResult::Error(OdrMetrics::Status::kIoError, result.error().message());
   }
 
@@ -1745,7 +1766,7 @@ WARN_UNUSED CompilationResult OnDeviceRefresh::RunDex2oat(
     args.Add("--boot-image=%s", Join(input_boot_images, ':'));
     result = AddCompiledBootClasspathFdsIfAny(
         args, readonly_files_raii, boot_classpath, isa, input_boot_images);
-    if (!result.ok()) {
+    if (!result.has_value()) {
       return CompilationResult::Error(OdrMetrics::Status::kIoError, result.error().message());
     }
   }
@@ -1852,7 +1873,7 @@ OnDeviceRefresh::RunDex2oatForBootClasspath(const std::string& staging_dir,
     std::string framework_boot_profile_file = GetAndroidRoot() + "/etc/boot-image.prof";
     Result<int> num_added_profiles = AddDex2OatProfile(
         args, readonly_files_raii, {art_boot_profile_file, framework_boot_profile_file});
-    if (!num_added_profiles.ok()) {
+    if (!num_added_profiles.has_value()) {
       return CompilationResult::Error(OdrMetrics::Status::kIoError,
                                       num_added_profiles.error().message());
     }
@@ -1909,7 +1930,7 @@ OnDeviceRefresh::RunDex2oatForBootClasspath(const std::string& staging_dir,
       Result<int> num_added_profiles =
           AddDex2OatProfile(args, readonly_files_raii, mainline_boot_image_profiles);
 
-      if (!num_added_profiles.ok()) {
+      if (!num_added_profiles.has_value()) {
         return CompilationResult::Error(OdrMetrics::Status::kIoError,
                                         ART_FORMAT("Failed to add BCP mainline profiles: {}",
                                                    num_added_profiles.error().message()));
@@ -2059,7 +2080,7 @@ WARN_UNUSED CompilationResult OnDeviceRefresh::RunDex2oatForSystemServer(
   bool has_added_profile = false;
   if (maybe_add_profile) {
     Result<int> num_added_profiles = AddDex2OatProfile(args, readonly_files_raii, {profile});
-    if (!num_added_profiles.ok()) {
+    if (!num_added_profiles.has_value()) {
       return CompilationResult::Error(OdrMetrics::Status::kIoError,
                                       num_added_profiles.error().message());
     }
@@ -2172,7 +2193,7 @@ WARN_UNUSED ExitCode OnDeviceRefresh::Compile(OdrMetrics& metrics,
 
   if (config_.GetRefresh()) {
     Result<void> result = RefreshExistingArtifacts();
-    if (!result.ok()) {
+    if (!result.has_value()) {
       LOG(ERROR) << "Failed to refresh existing artifacts: " << result.error();
       metrics.SetStatus(OdrMetrics::Status::kIoError);
       return ExitCode::kCleanupFailed;
@@ -2181,7 +2202,7 @@ WARN_UNUSED ExitCode OnDeviceRefresh::Compile(OdrMetrics& metrics,
 
   // Emit cache info before compiling. This can be used to throttle compilation attempts later.
   Result<void> result = WriteCacheInfo();
-  if (!result.ok()) {
+  if (!result.has_value()) {
     LOG(ERROR) << result.error();
     metrics.SetStatus(OdrMetrics::Status::kIoError);
     return ExitCode::kCleanupFailed;
@@ -2194,7 +2215,7 @@ WARN_UNUSED ExitCode OnDeviceRefresh::Compile(OdrMetrics& metrics,
   } else {
     // Create staging area and assign label for generating compilation artifacts.
     Result<std::string> res = CreateStagingDirectory();
-    if (!res.ok()) {
+    if (!res.has_value()) {
       LOG(ERROR) << res.error().message();
       metrics.SetStatus(OdrMetrics::Status::kStagingFailed);
       return ExitCode::kCleanupFailed;

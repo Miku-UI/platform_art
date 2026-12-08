@@ -32,18 +32,27 @@
 #include <sys/wait.h>
 #include <time.h>
 
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <optional>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 
 #include "android-base/file.h"
 #include "android-base/logging.h"
 #include "android-base/properties.h"
+#include "android-base/unique_fd.h"
+#include "art/perfetto_hprof/proto/heap_graph.pbzero.h"
+#include "art_method-inl.h"
 #include "base/fast_exit.h"
 #include "base/systrace.h"
+#include "base/zip_archive.h"
 #include "com_android_art_rw_flags.h"
+#include "dex/code_item_accessors-inl.h"
 #include "dex/descriptors_names.h"
 #include "gc/heap-visit-objects-inl.h"
 #include "gc/heap.h"
@@ -51,37 +60,42 @@
 #include "mirror/object-refvisitor-inl.h"
 #include "nativehelper/scoped_local_ref.h"
 #include "perfetto/config/profiling/java_hprof_config.pbzero.h"
+#include "perfetto/config/profiling/smaps_config.gen.h"
+#include "perfetto/ext/profiling/smaps.h"
 #include "perfetto/profiling/parse_smaps.h"
 #include "perfetto/protozero/packed_repeated_fields.h"
 #include "perfetto/trace/interned_data/interned_data.pbzero.h"
-#include "perfetto/trace/profiling/heap_graph.pbzero.h"
+#include "perfetto/trace/profiling/art_process_metadata.pbzero.h"
 #include "perfetto/trace/profiling/profile_common.pbzero.h"
 #include "perfetto/trace/profiling/smaps.pbzero.h"
 #include "perfetto/tracing.h"
 #include "runtime-inl.h"
 #include "runtime_callbacks.h"
 #include "scoped_thread_state_change-inl.h"
+#include "stack.h"
 #include "thread_list.h"
 #include "well_known_classes.h"
 
-// There are three threads involved in this:
-// * listener thread: this is idle in the background when this plugin gets loaded, and waits
-//   for data on on g_signal_pipe_fds.
-// * signal thread: an arbitrary thread that handles the signal and writes data to
-//   g_signal_pipe_fds.
+// There are two threads involved in this:
+// * SignalCatcher thread: this thread synchronously catches the profiling signal and invokes
+//   the trigger hook (TriggerDump) to initiate the dump.
 // * perfetto producer thread: once the signal is received, the app forks. In the newly forked
 //   child, the Perfetto Client API spawns a thread to communicate with traced.
 
 namespace perfetto_hprof {
 
 constexpr int kJavaHeapprofdSignal = __SIGRTMIN + 6;
+constexpr char kByte[1] = {'x'};
+int g_signal_pipe_fds[2];
+static struct sigaction g_orig_act = {};
+static std::atomic<bool> g_runtime_shutting_down{false};
+
 constexpr time_t kWatchdogTimeoutSec = 120;
 // This needs to be lower than the maximum acceptable chunk size, because this
 // is checked *before* writing another submessage. We conservatively assume
 // submessages can be up to 100k here for a 500k chunk size.
 // DropBox has a 500k chunk limit, and each chunk needs to parse as a proto.
 constexpr uint32_t kPacketSizeThreshold = 400000;
-constexpr char kByte[1] = {'x'};
 static art::Mutex& GetStateMutex() {
   static art::Mutex state_mutex("perfetto_hprof_state_mutex", art::LockLevel::kGenericBottomLock);
   return state_mutex;
@@ -92,15 +106,17 @@ static art::ConditionVariable& GetStateCV() {
   return state_cv;
 }
 
-static int requested_tracing_session_id = 0;
+static std::atomic<int> requested_tracing_session_id{0};
 static State g_state = State::kUninitialized;
 static bool g_oome_triggered = false;
 static uint32_t g_oome_sessions_started = 0;
+struct OutOfMemoryStats {
+  size_t byte_count = 0;
+  size_t total_bytes_free = 0;
+  size_t free_bytes_until_oom = 0;
+  std::string error_msg;
+};
 
-// Pipe to signal from the signal handler into a worker thread that handles the
-// dump requests.
-int g_signal_pipe_fds[2];
-static struct sigaction g_orig_act = {};
 
 template <typename T>
 uint64_t FindOrAppend(std::map<T, uint64_t>* m, const T& s) {
@@ -137,25 +153,60 @@ void ArmWatchdogOrDie() {
 // start with /system/
 // start with /vendor/
 // start with /data/app/
-// contains "extracted in memory from Y", where Y matches any of the above
+// contains anon dalvik mappings with "extracted in memory from Y"
 bool ShouldSampleSmapsEntry(const perfetto::profiling::SmapsEntry& e) {
   if (e.pathname.starts_with("/system/") ||
       e.pathname.starts_with("/vendor/") ||
       e.pathname.starts_with("/data/app/")) {
     return true;
   }
-  if (e.pathname.starts_with("[anon:")) {
-    if (e.pathname.find("extracted in memory from /system/") != std::string::npos) {
-      return true;
-    }
-    if (e.pathname.find("extracted in memory from /vendor/") != std::string::npos) {
-      return true;
-    }
-    if (e.pathname.find("extracted in memory from /data/app/") != std::string::npos) {
-      return true;
-    }
+  if (e.pathname.starts_with("[anon:dalvik") &&
+      e.pathname.find(art::ZipEntry::kExtractedInMemoryFrom) != std::string::npos) {
+    return true;
   }
   return false;
+}
+
+android::base::unique_fd CopySmapsToMemfd() {
+  art::ScopedTrace trace("perfetto_hprof::CopySmapsToMemfd");
+
+  android::base::unique_fd smaps_fd(open("/proc/self/smaps", O_RDONLY | O_CLOEXEC));
+  if (smaps_fd == -1) {
+    PLOG(ERROR) << "failed to open /proc/self/smaps";
+    return android::base::unique_fd();
+  }
+  // Note: calling code is aware that memfd is not supported on older kernels.
+  // It's treated as any other failure.
+  android::base::unique_fd mem_fd(memfd_create("smaps_copy", MFD_CLOEXEC));
+  if (mem_fd == -1) {
+    PLOG(ERROR) << "failed to create memfd";
+    return android::base::unique_fd();
+  }
+
+  // The smaps is implemented as a seq_file in the kernel, and is therefore
+  // generated in page-sized chunks, driven by read() syscalls. During one step:
+  // the kernel acquires the mmap lock, formats and integral number of VMAs into
+  // an internal buffer, drops the lock, and then copies that buffer out to
+  // userspace in however many read syscalls are necessary. See fs/seq_file.c
+  // and fs/proc/task_mmu.c in the kernel.
+  //
+  // Therefore use a 4KB buffer to minimise syscall count. Not on-stack due to
+  // ART callframe size limits.
+  std::vector<char> buf(4096);
+  ssize_t bytes_read = 0;
+  while ((bytes_read = TEMP_FAILURE_RETRY(read(smaps_fd.get(), buf.data(), buf.size()))) > 0) {
+    if (!android::base::WriteFully(mem_fd, buf.data(), bytes_read)) {
+      PLOG(ERROR) << "Failed to write to memfd";
+      return android::base::unique_fd();
+    }
+  }
+
+  if (bytes_read == -1) {
+    PLOG(ERROR) << "error reading from /proc/self/smaps";
+    return android::base::unique_fd();
+  }
+  lseek(mem_fd.get(), 0, SEEK_SET);
+  return mem_fd;
 }
 
 uint64_t GetCurrentBootClockNs() {
@@ -169,6 +220,16 @@ uint64_t GetCurrentBootClockNs() {
 bool IsDebugBuild() {
   std::string build_type = android::base::GetProperty("ro.build.type", "");
   return !build_type.empty() && build_type != "user";
+}
+
+bool ProcessNameFromCmdline(std::string* out) {
+  std::string cmdline;
+  if (!android::base::ReadFileToString("/proc/self/cmdline", &cmdline)) {
+    return false;
+  }
+  const char* argv0 = cmdline.c_str();
+  *out = std::string(argv0);
+  return true;
 }
 
 // Verifies the manifest restrictions are respected.
@@ -198,11 +259,12 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
     if (!IsOome()) {
       uint64_t normalized_tracing_session_id =
         args.config->tracing_session_id() % std::numeric_limits<int32_t>::max();
-      if (requested_tracing_session_id < 0) {
-        LOG(ERROR) << "invalid requested tracing session id " << requested_tracing_session_id;
+      int session_id = requested_tracing_session_id.load(std::memory_order_relaxed);
+      if (session_id < 0) {
+        LOG(ERROR) << "invalid requested tracing session id " << session_id;
         return;
       }
-      if (static_cast<uint64_t>(requested_tracing_session_id) != normalized_tracing_session_id) {
+      if (static_cast<uint64_t>(session_id) != normalized_tracing_session_id) {
         return;
       }
     }
@@ -212,20 +274,32 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
         new perfetto::protos::pbzero::JavaHprofConfig::Decoder(
           args.config->java_hprof_config_raw()));
 
-    dump_smaps_ = cfg->dump_smaps();
+    dump_legacy_smaps_ = cfg->dump_smaps();
+    if (cfg->has_smaps_config()) {
+      smaps_config_pb_ = cfg->smaps_config().ToStdString();
+    }
+
     for (auto it = cfg->ignored_types(); it; ++it) {
       std::string name = (*it).ToStdString();
       ignored_types_.emplace_back(art::InversePrettyDescriptor(name));
     }
+    min_java_heap_size_kb_ = cfg->min_java_heap_size_kb();
+    dump_oome_callstack_ = cfg->dump_oome_callstack();
     // This tracing session ID matches the requesting tracing session ID, so we know heapprofd
     // has verified it targets this process.
     enabled_ = !IsOome() || (IsOomeHeapDumpAllowed(*args.config) && IsOomeDumpEnabled(*cfg.get()));
   }
 
-  bool dump_smaps() { return dump_smaps_; }
+  bool dump_legacy_smaps() { return dump_legacy_smaps_; }
+
+  const std::optional<std::string>& smaps_config_pb() { return smaps_config_pb_; }
+
+  bool dump_oome_callstack() { return dump_oome_callstack_; }
 
   // Per-DataSource enable bit. Invoked by the ::Trace method.
   bool enabled() { return enabled_; }
+
+  uint32_t min_java_heap_size_kb() const { return min_java_heap_size_kb_; }
 
   void OnStart(const StartArgs&) override {
     art::MutexLock lk(art_thread(), GetStateMutex());
@@ -286,15 +360,14 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
   bool IsOome() const { return oome_sessions_pending_ > 0; }
 
   static bool IsOomeDumpEnabled(const perfetto::protos::pbzero::JavaHprofConfig::Decoder& cfg) {
-    std::string cmdline;
-    if (!android::base::ReadFileToString("/proc/self/cmdline", &cmdline)) {
+    std::string process_name;
+    if (!ProcessNameFromCmdline(&process_name)) {
       return false;
     }
-    const char* argv0 = cmdline.c_str();
 
     for (auto it = cfg.process_cmdline(); it; ++it) {
       std::string pattern = (*it).ToStdString();
-      if (fnmatch(pattern.c_str(), argv0, FNM_NOESCAPE) == 0) {
+      if (fnmatch(pattern.c_str(), process_name.c_str(), FNM_NOESCAPE) == 0) {
         return true;
       }
     }
@@ -303,8 +376,11 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
 
   uint32_t oome_sessions_pending_ = 0;
   bool enabled_ = false;
-  bool dump_smaps_ = false;
+  bool dump_legacy_smaps_ = false;
+  std::optional<std::string> smaps_config_pb_;
   std::vector<std::string> ignored_types_;
+  uint32_t min_java_heap_size_kb_ = 0;
+  bool dump_oome_callstack_ = false;
 
   art::Mutex finish_mutex_{"perfetto_hprof_ds_mutex", art::LockLevel::kGenericBottomLock};
   bool is_finished_ = false;
@@ -359,7 +435,7 @@ class Writer {
     return !heap_graph_ || ctx_->written() - last_written_ > kPacketSizeThreshold;
   }
 
-  perfetto::protos::pbzero::HeapGraph* GetHeapGraph() {
+  com::android::art::tracing::pbzero::HeapGraph* GetHeapGraph() {
     if (will_create_new_packet()) {
       CreateNewHeapGraph();
     }
@@ -391,7 +467,9 @@ class Writer {
 
     trace_packet_ = ctx_->NewTracePacket();
     trace_packet_->set_timestamp(timestamp_);
-    heap_graph_ = trace_packet_->set_heap_graph();
+    heap_graph_ = static_cast<com::android::art::tracing::pbzero::ArtHeapGraphTracePacket*>(
+                      trace_packet_.get())
+                      ->set_heap_graph();
     heap_graph_->set_pid(pid_);
     heap_graph_->set_index(index_++);
 
@@ -406,7 +484,7 @@ class Writer {
 
   perfetto::DataSource<JavaHprofDataSource>::TraceContext::TracePacketHandle
       trace_packet_;
-  perfetto::protos::pbzero::HeapGraph* heap_graph_ = nullptr;
+  com::android::art::tracing::pbzero::HeapGraph* heap_graph_ = nullptr;
 
   uint64_t index_ = 0;
 };
@@ -428,14 +506,17 @@ class ReferredObjectsFinder {
     }
     art::mirror::Object* ref = obj->GetFieldObject<art::mirror::Object>(offset);
     art::ArtField* field;
+    art::ObjPtr<art::mirror::Class> declaring_class;
     if (is_static) {
-      field = art::ArtField::FindStaticFieldWithOffset(obj->AsClass(), offset.Uint32Value());
+      std::tie(declaring_class, field) =
+          art::ArtField::FindStaticFieldWithOffset(obj->AsClass(), offset.Uint32Value());
     } else {
-      field = art::ArtField::FindInstanceFieldWithOffset(obj->GetClass(), offset.Uint32Value());
+      std::tie(declaring_class, field) =
+          art::ArtField::FindInstanceFieldWithOffset(obj->GetClass(), offset.Uint32Value());
     }
     std::string field_name = "";
     if (field != nullptr && emit_field_ids_) {
-      field_name = field->PrettyField(/*with_type=*/true);
+      field_name = field->PrettyField(declaring_class, /*with_type=*/true);
     }
     referred_objects_->emplace_back(std::move(field_name), ref);
   }
@@ -469,8 +550,8 @@ class RootFinder : public art::SingleRootVisitor {
   std::map<art::RootType, std::vector<art::mirror::Object*>>* root_objects_;
 };
 
-perfetto::protos::pbzero::HeapGraphRoot::Type ToProtoType(art::RootType art_type) {
-  using perfetto::protos::pbzero::HeapGraphRoot;
+com::android::art::tracing::pbzero::HeapGraphRoot::Type ToProtoType(art::RootType art_type) {
+  using com::android::art::tracing::pbzero::HeapGraphRoot;
   switch (art_type) {
     case art::kRootUnknown:
       return HeapGraphRoot::ROOT_UNKNOWN;
@@ -505,8 +586,8 @@ perfetto::protos::pbzero::HeapGraphRoot::Type ToProtoType(art::RootType art_type
   }
 }
 
-perfetto::protos::pbzero::HeapGraphType::Kind ProtoClassKind(uint32_t class_flags) {
-  using perfetto::protos::pbzero::HeapGraphType;
+com::android::art::tracing::pbzero::HeapGraphType::Kind ProtoClassKind(uint32_t class_flags) {
+  using com::android::art::tracing::pbzero::HeapGraphType;
   class_flags &= ~art::mirror::kClassFlagPerfettoIgnoredFlags;
   switch (class_flags) {
     case art::mirror::kClassFlagNormal:
@@ -545,7 +626,7 @@ std::string PrettyType(art::mirror::Class* klass) NO_THREAD_SAFETY_ANALYSIS {
   return result;
 }
 
-void DumpSmaps(JavaHprofDataSource::TraceContext* ctx) {
+void DumpLegacySmaps(JavaHprofDataSource::TraceContext* ctx) {
   FILE* smaps = fopen("/proc/self/smaps", "re");
   if (smaps != nullptr) {
     auto trace_packet = ctx->NewTracePacket();
@@ -567,6 +648,53 @@ void DumpSmaps(JavaHprofDataSource::TraceContext* ctx) {
   }
 }
 
+void DumpSmaps(JavaHprofDataSource::TraceContext* ctx,
+               uint64_t timestamp,
+               pid_t pid,
+               int smaps_fd,
+               const std::string& smaps_config_pb) {
+  art::ScopedTrace trace("perfetto_hprof::DumpSmaps");
+
+  std::unique_ptr<FILE, decltype(&fclose)> smaps(nullptr, fclose);
+  // Note: the aconfig flag has already been read in the parent and therefore
+  // should be safe to read in the forked process.
+  if (com::android::art::rw::flags::hprof_copy_prefork_smaps()) {
+    // Use the fd with smaps contents constructed in the original process, before any forks.
+    if (smaps_fd == -1) {
+      return;
+    }
+    // The enclosing Trace() might be called N times (once per matching data
+    // source), so dupe and rewind the fd.
+    android::base::unique_fd local_fd(dup(smaps_fd));
+    if (local_fd.ok() && lseek(smaps_fd, 0, SEEK_SET) == 0) {
+      smaps.reset(android::base::Fdopen(std::move(local_fd), "r"));
+    }
+  } else {
+    // Open smaps in the child process, which will result in distorted
+    // private/shared/pss accounting.
+    smaps.reset(fopen("/proc/self/smaps", "re"));
+  }
+
+  if (!smaps) {
+    return;
+  }
+
+  auto trace_packet = ctx->NewTracePacket();
+  trace_packet->set_timestamp(timestamp);
+  auto* smaps_packet = trace_packet->set_smaps_packet();
+  smaps_packet->set_pid(pid);
+
+  using RT = perfetto::protos::pbzero::SmapsPacket::RecordingType;
+  smaps_packet->set_recording_type(com::android::art::rw::flags::hprof_copy_prefork_smaps()
+                                       ? RT::RECORDING_TYPE_ART_HPROF_PREFORK
+                                       : RT::RECORDING_TYPE_ART_HPROF_POSTFORK);
+
+  perfetto::protos::gen::SmapsConfig smaps_config;
+  smaps_config.ParseFromString(smaps_config_pb);
+  perfetto::profiling::ParseAndSerializeSmaps(smaps.get(), smaps_config, smaps_packet);
+}
+
+
 uint64_t GetObjectId(const art::mirror::Object* obj) {
   return reinterpret_cast<uint64_t>(obj) / std::alignment_of<art::mirror::Object>::value;
 }
@@ -574,8 +702,7 @@ uint64_t GetObjectId(const art::mirror::Object* obj) {
 template <typename F>
 void ForInstanceReferenceField(art::mirror::Class* klass, F fn) NO_THREAD_SAFETY_ANALYSIS {
   for (art::ArtField& af : klass->GetFields()) {
-    if (af.IsStatic() ||
-        af.IsPrimitiveType() ||
+    if (!af.IsValid() || af.IsStatic() || af.IsPrimitiveType(klass) ||
         af.GetOffset().Uint32Value() == art::mirror::Object::ClassOffset().Uint32Value()) {
       continue;
     }
@@ -658,7 +785,16 @@ class HeapGraphDumper {
         reference_object_ids_(std::make_unique<protozero::PackedVarInt>()) {}
 
   // Dumps a heap graph from `*runtime` and writes it to `writer`.
-  void Dump(art::Runtime* runtime, Writer& writer) REQUIRES(art::Locks::mutator_lock_) {
+  void Dump(art::Runtime* runtime, Writer& writer, uint32_t min_java_heap_size_kb)
+      REQUIRES(art::Locks::mutator_lock_) {
+    uint64_t heap_bytes = runtime->GetHeap()->GetBytesAllocated();
+    writer.GetHeapGraph()->set_heap_bytes_allocated(heap_bytes);
+
+    if (min_java_heap_size_kb > 0 &&
+        heap_bytes < static_cast<uint64_t>(min_java_heap_size_kb) * 1024) {
+      return;
+    }
+
     DumpRootObjects(runtime, writer);
 
     DumpObjects(runtime, writer);
@@ -672,12 +808,18 @@ class HeapGraphDumper {
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     std::map<art::RootType, std::vector<art::mirror::Object*>> root_objects;
     RootFinder rcf(&root_objects);
-    runtime->VisitRoots(&rcf);
+    {
+      // Pretend to hold heap-bitmap lock as Runtime::VisitRoots expects GCs to
+      // hold it when called. But here heap bitmaps are not accessed by the visitor.
+      art::FakeMutexLock mu(*art::Locks::heap_bitmap_lock_);
+      runtime->VisitRoots(&rcf);
+    }
     std::unique_ptr<protozero::PackedVarInt> object_ids(new protozero::PackedVarInt);
     for (const auto& p : root_objects) {
       const art::RootType root_type = p.first;
       const std::vector<art::mirror::Object*>& children = p.second;
-      perfetto::protos::pbzero::HeapGraphRoot* root_proto = writer.GetHeapGraph()->add_roots();
+      com::android::art::tracing::pbzero::HeapGraphRoot* root_proto =
+          writer.GetHeapGraph()->add_roots();
       root_proto->set_root_type(ToProtoType(root_type));
       for (art::mirror::Object* obj : children) {
         if (writer.will_create_new_packet()) {
@@ -746,7 +888,8 @@ class HeapGraphDumper {
     auto class_id = FindOrAppend(&interned_classes_, class_ptr);
 
     uint64_t object_id = GetObjectId(obj);
-    perfetto::protos::pbzero::HeapGraphObject* object_proto = writer.GetHeapGraph()->add_objects();
+    com::android::art::tracing::pbzero::HeapGraphObject* object_proto =
+        writer.GetHeapGraph()->add_objects();
     if (prev_object_id_ && prev_object_id_ < object_id) {
       object_proto->set_id_delta(object_id - prev_object_id_);
     } else {
@@ -762,15 +905,15 @@ class HeapGraphDumper {
 
     const art::gc::Heap* heap = art::Runtime::Current()->GetHeap();
     const auto* space = heap->FindContinuousSpaceFromObject(obj, /*fail_ok=*/true);
-    auto heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_APP;
+    auto heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_APP;
     if (space != nullptr) {
       if (space->IsZygoteSpace()) {
-        heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
+        heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
       } else if (space->IsImageSpace() && heap->ObjectIsInBootImageSpace(obj)) {
-        heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_BOOT_IMAGE;
+        heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_BOOT_IMAGE;
       }
     } else if (heap->IsZygoteLargeObject(obj)) {
-      heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
+      heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
     }
     if (heap_type != prev_heap_type_) {
       object_proto->set_heap_type_delta(heap_type);
@@ -787,7 +930,8 @@ class HeapGraphDumper {
   // Writes `*klass` into `writer`.
   void WriteClass(art::mirror::Class* klass, Writer& writer)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
-    perfetto::protos::pbzero::HeapGraphType* type_proto = writer.GetHeapGraph()->add_types();
+    com::android::art::tracing::pbzero::HeapGraphType* type_proto =
+        writer.GetHeapGraph()->add_types();
     type_proto->set_id(FindOrAppend(&interned_classes_, reinterpret_cast<uintptr_t>(klass)));
     type_proto->set_class_name(PrettyType(klass));
     type_proto->set_location_id(FindOrAppend(&interned_locations_, klass->GetLocation()));
@@ -800,9 +944,12 @@ class HeapGraphDumper {
     }
     ForInstanceReferenceField(
         klass, [klass, this](art::MemberOffset offset) NO_THREAD_SAFETY_ANALYSIS {
-          auto art_field = art::ArtField::FindInstanceFieldWithOffset(klass, offset.Uint32Value());
+          art::ArtField* art_field;
+          art::ObjPtr<art::mirror::Class> declaring_class;
+          std::tie(declaring_class, art_field) =
+              art::ArtField::FindInstanceFieldWithOffset(klass, offset.Uint32Value());
           reference_field_ids_->Append(
-              FindOrAppend(&interned_fields_, art_field->PrettyField(true)));
+              FindOrAppend(&interned_fields_, art_field->PrettyField(declaring_class, true)));
         });
     type_proto->set_reference_field_id(*reference_field_ids_);
     reference_field_ids_->Reset();
@@ -812,7 +959,8 @@ class HeapGraphDumper {
   uintptr_t WriteSyntheticClassFromObj(art::mirror::Object* obj, Writer& writer)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     CHECK(obj->IsClass());
-    perfetto::protos::pbzero::HeapGraphType* type_proto = writer.GetHeapGraph()->add_types();
+    com::android::art::tracing::pbzero::HeapGraphType* type_proto =
+        writer.GetHeapGraph()->add_types();
     // All pointers are at least multiples of two, so this way we can make sure
     // we are not colliding with a real class.
     uintptr_t class_ptr = reinterpret_cast<uintptr_t>(obj) | 1;
@@ -826,7 +974,7 @@ class HeapGraphDumper {
   // Fills `*object_proto` with all the references held by `*obj` (an object of type `*klass`).
   void FillReferences(art::mirror::Object* obj,
                       art::mirror::Class* klass,
-                      perfetto::protos::pbzero::HeapGraphObject* object_proto)
+                      com::android::art::tracing::pbzero::HeapGraphObject* object_proto)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     const uint32_t klass_flags =
         klass->GetClassFlags() & ~art::mirror::kClassFlagPerfettoIgnoredFlags;
@@ -886,7 +1034,7 @@ class HeapGraphDumper {
   // `*klass`).
   void FillRuntimeInternalObjects(art::mirror::Object* obj,
                                   art::mirror::Class* klass,
-                                  perfetto::protos::pbzero::HeapGraphObject* object_proto)
+                                  com::android::art::tracing::pbzero::HeapGraphObject* object_proto)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     if (obj->IsClass()) {
       return;
@@ -959,25 +1107,25 @@ class HeapGraphDumper {
 
   void FillBitmapFieldValues(art::mirror::Object* obj,
                              art::mirror::Class* cls,
-                             perfetto::protos::pbzero::HeapGraphObject* object_proto) const
-      REQUIRES_SHARED(art::Locks::mutator_lock_) {
+                             com::android::art::tracing::pbzero::HeapGraphObject* object_proto)
+      const REQUIRES_SHARED(art::Locks::mutator_lock_) {
     art::ArtField* id_field = cls->FindDeclaredInstanceField(
         "mId", art::Primitive::Descriptor(art::Primitive::kPrimLong));
     if (id_field) {
-      object_proto->set_bitmap_id_field(id_field->GetLong(obj));
+      object_proto->set_bitmap_id_field(id_field->GetLong(cls, obj));
     }
     art::ArtField* source_id_field = cls->FindDeclaredInstanceField(
         "mSourceId", art::Primitive::Descriptor(art::Primitive::kPrimLong));
     if (source_id_field) {
-      object_proto->set_bitmap_source_id_field(source_id_field->GetLong(obj));
+      object_proto->set_bitmap_source_id_field(source_id_field->GetLong(cls, obj));
     }
     art::ArtField* width_field = cls->FindDeclaredInstanceField(
         "mWidth", art::Primitive::Descriptor(art::Primitive::kPrimInt));
     art::ArtField* height_field = cls->FindDeclaredInstanceField(
         "mHeight", art::Primitive::Descriptor(art::Primitive::kPrimInt));
     if (width_field && height_field) {
-      object_proto->set_bitmap_width_field(width_field->GetInt(obj));
-      object_proto->set_bitmap_height_field(height_field->GetInt(obj));
+      object_proto->set_bitmap_width_field(width_field->GetInt(cls, obj));
+      object_proto->set_bitmap_height_field(height_field->GetInt(cls, obj));
     }
   }
 
@@ -985,7 +1133,7 @@ class HeapGraphDumper {
   // (an object of type `*klass`).
   void FillFieldValues(art::mirror::Object* obj,
                        art::mirror::Class* klass,
-                       perfetto::protos::pbzero::HeapGraphObject* object_proto) const
+                       com::android::art::tracing::pbzero::HeapGraphObject* object_proto) const
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     if (obj->IsClass() || klass->IsClassClass()) {
       return;
@@ -1000,11 +1148,18 @@ class HeapGraphDumper {
         art::ArtField* af = cls->FindDeclaredInstanceField(
             "size", art::Primitive::Descriptor(art::Primitive::kPrimLong));
         if (af) {
-          object_proto->set_native_allocation_registry_size_field(af->GetLong(obj));
+          object_proto->set_native_allocation_registry_size_field(af->GetLong(cls, obj));
         }
       } else if (com::android::art::rw::flags::bitmap_metadata_values() &&
                  cls->DescriptorEquals("Landroid/graphics/Bitmap;")) {
         FillBitmapFieldValues(obj, cls, object_proto);
+      } else if (com::android::art::rw::flags::hprof_process_metadata() &&
+                 cls->DescriptorEquals("Landroid/content/pm/ApplicationInfo;")) {
+        art::ArtField* af = cls->FindDeclaredInstanceField(
+            "longVersionCode", art::Primitive::Descriptor(art::Primitive::kPrimLong));
+        if (af) {
+          object_proto->set_application_info_long_version_code_field(af->GetLong(cls, obj));
+        }
       }
     }
   }
@@ -1040,8 +1195,8 @@ class HeapGraphDumper {
   // Id of the previous object that was dumped. Used for delta encoding.
   uint64_t prev_object_id_ = 0;
   // Heap type of the previous object that was dumped. Used for delta encoding.
-  perfetto::protos::pbzero::HeapGraphObject::HeapType prev_heap_type_ =
-      perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_UNKNOWN;
+  com::android::art::tracing::pbzero::HeapGraphObject::HeapType prev_heap_type_ =
+      com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_UNKNOWN;
 };
 
 // waitpid with a timeout implemented by ~busy-waiting
@@ -1086,10 +1241,11 @@ pid_t ForkUnderLocks(art::Thread* self) {
   return fork();
 }
 
-void ForkAndRun(art::Thread* self,
-                ResumeParentPolicy resume_parent_policy,
-                const std::function<void(pid_t child)>& parent_runnable,
-                const std::function<void(pid_t parent, uint64_t timestamp)>& child_runnable) {
+void ForkAndRun(
+    art::Thread* self,
+    ResumeParentPolicy resume_parent_policy,
+    const std::function<void(pid_t child)>& parent_runnable,
+    const std::function<void(pid_t parent, uint64_t timestamp, int smaps_fd)>& child_runnable) {
   pid_t parent_pid = getpid();
   LOG(INFO) << "forking for " << parent_pid;
   // Need to take a heap dump while GC isn't running. See the comment in
@@ -1109,6 +1265,15 @@ void ForkAndRun(art::Thread* self,
                                                       art::gc::kCollectorTypeHprof);
 
   std::optional<art::ScopedSuspendAll> ssa(std::in_place, __FUNCTION__, /* long_suspend=*/ true);
+
+  // The plugin can also optionally write /proc/self/smaps of the process.
+  // To preserve accurate private/shared/pss accounting, this needs to be
+  // calculated before the plugin forks (as that will increment the refcount of
+  // all pages).
+  android::base::unique_fd smaps_fd;
+  if (com::android::art::rw::flags::hprof_copy_prefork_smaps()) {
+    smaps_fd = CopySmapsToMemfd();
+  }
 
   // Optimistically acquire critical sections to avoid the child process deadlocking or in
   // inconsistent states.
@@ -1133,28 +1298,95 @@ void ForkAndRun(art::Thread* self,
     }
     return;
   }
-  // The following code is only executed by the child of the original process.
-  // Uninstall signal handler, so we don't trigger a profile on it.
-  if (sigaction(kJavaHeapprofdSignal, &g_orig_act, nullptr) != 0) {
-    close(g_signal_pipe_fds[0]);
-    close(g_signal_pipe_fds[1]);
-    PLOG(FATAL) << "Failed to sigaction";
-    return;
+
+  if (!com::android::art::rw::flags::eliminate_perfetto_hprof_listener_thread()) {
+    // The following code is only executed by the child of the original process.
+    // Uninstall signal handler, so we don't trigger a profile on it.
+    if (sigaction(kJavaHeapprofdSignal, &g_orig_act, nullptr) != 0) {
+      close(g_signal_pipe_fds[0]);
+      close(g_signal_pipe_fds[1]);
+      PLOG(FATAL) << "Failed to sigaction";
+      return;
+    }
+  }
+
+  art::jit::Jit* jit = art::Runtime::Current()->GetJit();
+  if (jit != nullptr) {
+    // Reset JIT's writable mappings with `MADV_DONTFORK`. When visiting JIT code cache roots,
+    // we shall use the R/X mappings. Perfetto root visitors must not write to the root tables.
+    jit->GetCodeCache()->PostPerfettoForkChildAction(self);
   }
 
   uint64_t ts = GetCurrentBootClockNs();
-  child_runnable(parent_pid, ts);
+  child_runnable(parent_pid, ts, smaps_fd.get());
   // Prevent the `atexit` handlers from running. We do not want to call cleanup
   // functions the parent process has registered.
   art::FastExit(0);
 }
 
-void WriteHeapPackets(pid_t parent_pid, uint64_t timestamp) {
+// We need a structured format for the stack trace (for aggregated analysis,
+// deobfuscation, auditability). We therefore avoid using other helper methods
+// (e.g. Thread::DumpJavaStack) which serialize into a string format and would
+// require additional effort to parse.
+void DumpJavaStack(art::Thread* thread, perfetto::protos::pbzero::JavaStack* java_stack)
+    REQUIRES_SHARED(art::Locks::mutator_lock_) {
+  art::StackVisitor::WalkStack(
+      [java_stack](const art::StackVisitor* visitor) REQUIRES_SHARED(art::Locks::mutator_lock_) {
+        art::ArtMethod* m = visitor->GetMethod();
+        if (m == nullptr || m->IsRuntimeMethod()) {
+          return true;
+        }
+        m = m->GetInterfaceMethodIfProxy(art::kRuntimePointerSize);
+        auto* frame_proto = java_stack->add_frames();
+        frame_proto->set_method_name(m->PrettyMethod());
+
+        if (m->IsNative()) {
+          // No source files or line numbers available.
+          frame_proto->set_source_file("Native method");
+          return true;
+        }
+        const char* source_file = m->GetDeclaringClassSourceFile();
+        if (source_file != nullptr) {
+          frame_proto->set_source_file(source_file);
+        }
+
+        uint32_t line_number = std::numeric_limits<uint32_t>::max();
+        const art::dex::CodeItem* code_item = m->GetCodeItem();
+        if (code_item != nullptr) {
+          uint32_t dex_pc = visitor->GetDexPc(/*abort_on_failure=*/false);
+          art::CodeItemDebugInfoAccessor accessor(
+              *m->GetDexFile(), code_item, m->GetDexMethodIndex());
+          accessor.GetLineNumForPc(dex_pc, &line_number);
+        }
+        if (line_number != std::numeric_limits<uint32_t>::max()) {
+          frame_proto->set_line_number(line_number);
+        }
+        return true;
+      },
+      thread,
+      /*context=*/nullptr,
+      art::StackVisitor::StackWalkKind::kIncludeInlinedFrames,
+      /*check_suspended=*/false);
+}
+
+void WriteHeapPackets(pid_t parent_pid,
+                      uint64_t timestamp,
+                      int smaps_fd,
+                      const std::optional<OutOfMemoryStats>& oome_stats = std::nullopt,
+                      art::Thread* self = nullptr) {
   JavaHprofDataSource::Trace(
-      [parent_pid, timestamp](JavaHprofDataSource::TraceContext ctx)
-          NO_THREAD_SAFETY_ANALYSIS {
-            bool dump_smaps;
+      [parent_pid, timestamp, smaps_fd, oome_stats, self](
+              JavaHprofDataSource::TraceContext ctx) {
+            // This lambda is only called in the forked child. At this point there are
+            // no other runtime threads and we have already acquired the mutator_lock_ pre-fork
+            // via ScopedSuspendAll
+            art::FakeMutexLock mu(*art::Locks::mutator_lock_);
+
             std::vector<std::string> ignored_types;
+            bool dump_legacy_smaps;
+            std::optional<std::string> smaps_config_pb;
+            uint32_t min_java_heap_size_kb = 0;
+            bool dump_oome_callstack = false;
             {
               auto ds = ctx.GetDataSourceLocked();
               if (!ds || !ds->enabled()) {
@@ -1162,17 +1394,50 @@ void WriteHeapPackets(pid_t parent_pid, uint64_t timestamp) {
                 LOG(INFO) << "skipping irrelevant data source.";
                 return;
               }
-              dump_smaps = ds->dump_smaps();
               ignored_types = ds->ignored_types();
+              dump_legacy_smaps = ds->dump_legacy_smaps();
+              smaps_config_pb = ds->smaps_config_pb();
+              min_java_heap_size_kb = ds->min_java_heap_size_kb();
+              dump_oome_callstack = ds->dump_oome_callstack();
             }
             art::ScopedTrace trace("ART heap dump for " + std::to_string(parent_pid));
-            if (dump_smaps) {
-              DumpSmaps(&ctx);
+            if (com::android::art::rw::flags::hprof_process_metadata()) {
+              auto metadata_packet = ctx.NewTracePacket();
+              metadata_packet->set_timestamp(timestamp);
+              auto* proc_metadata = metadata_packet->set_art_process_metadata();
+              // This runs in the context of the forked process. Use the original process pid
+              // and match what the heap graph writer does.
+              proc_metadata->set_pid(parent_pid);
+              proc_metadata->set_uid(getuid());
+              proc_metadata->set_package_name(art::Runtime::Current()->GetProcessPackageName());
+              std::string process_name;
+              if (ProcessNameFromCmdline(&process_name)) {
+                proc_metadata->set_process_name(process_name);
+              }
+              if (oome_stats.has_value()) {
+                proc_metadata->set_oom_allocation_size(oome_stats->byte_count);
+                proc_metadata->set_oom_total_bytes_free(oome_stats->total_bytes_free);
+                proc_metadata->set_oom_free_bytes_until_oom(oome_stats->free_bytes_until_oom);
+                proc_metadata->set_oom_error_msg(oome_stats->error_msg);
+              }
+              if (self != nullptr && dump_oome_callstack) {
+                perfetto::protos::pbzero::JavaStack* java_stack =
+                    proc_metadata->set_oom_thread_java_stack();
+                DumpJavaStack(self, java_stack);
+              }
             }
+
+            if (dump_legacy_smaps) {
+              DumpLegacySmaps(&ctx);
+            }
+            if (smaps_config_pb.has_value()) {
+              DumpSmaps(&ctx, timestamp, parent_pid, smaps_fd, smaps_config_pb.value());
+            }
+
             Writer writer(parent_pid, &ctx, timestamp);
             HeapGraphDumper dumper(ignored_types);
 
-            dumper.Dump(art::Runtime::Current(), writer);
+            dumper.Dump(art::Runtime::Current(), writer, min_java_heap_size_kb);
 
             writer.Finalize();
             ctx.Flush([] {
@@ -1222,17 +1487,15 @@ void DumpPerfetto(art::Thread* self) {
   ForkAndRun(
     self,
     ResumeParentPolicy::IMMEDIATELY,
-    // parent thread
+    // SignalCatcher thread in the original process
     [](pid_t child) {
       // Busy waiting here will introduce some extra latency, but that is okay because we have
-      // already unsuspended all other threads. This runs on the perfetto_hprof_listener, which
-      // is not needed for progress of the app itself.
-      // We daemonize the child process, so effectively we only need to wait
-      // for it to fork and exit.
+      // already unsuspended all other threads. We daemonize the child process, so effectively we
+      // only need to wait for it to fork and exit.
       BusyWaitpid(child, 1000);
     },
-    // child thread
-    [self](pid_t dumped_pid, uint64_t timestamp) {
+    // child process
+    [self](pid_t dumped_pid, uint64_t timestamp, int smaps_fd) {
       // Daemon creates a new process that is the grand-child of the original process, and exits.
       if (daemon(0, 0) == -1) {
         PLOG(FATAL) << "daemon";
@@ -1244,18 +1507,21 @@ void DumpPerfetto(art::Thread* self) {
       ArmWatchdogOrDie();
       SetupDataSource("android.java_hprof", /* oome_sessions_pending= */ 0);
       WaitForDataSource(self);
-      WriteHeapPackets(dumped_pid, timestamp);
+      WriteHeapPackets(dumped_pid, timestamp, smaps_fd);
       LOG(INFO) << "finished dumping heap for " << dumped_pid;
     });
 }
 
-void DumpPerfettoOutOfMemory() REQUIRES_SHARED(art::Locks::mutator_lock_) {
-  art::Thread* self = art::Thread::Current();
+void DumpPerfettoOutOfMemory(art::Thread* self,
+                             size_t byte_count,
+                             size_t total_bytes_free,
+                             size_t free_bytes_until_oom,
+                             const std::string& error_msg)
+    REQUIRES_SHARED(art::Locks::mutator_lock_) {
   if (!self) {
     LOG(FATAL_WITHOUT_ABORT) << "no thread in DumpPerfettoOutOfMemory";
     return;
   }
-
   // Ensure that there is an active, armed tracing session
   uint32_t session_cnt =
       android::base::GetUintProperty<uint32_t>("traced.oome_heap_session.count", 0);
@@ -1264,13 +1530,24 @@ void DumpPerfettoOutOfMemory() REQUIRES_SHARED(art::Locks::mutator_lock_) {
   }
   {
     // OutOfMemoryErrors are reentrant, make sure we do not fork and process
-    // more than once.
+    // more than once. Also reject if the plugin is uninitialized.
     art::MutexLock lk(self, GetStateMutex());
+    if (g_state == State::kUninitialized) {
+      LOG(INFO) << "Rejecting OOM dump request because perfetto_hprof is not initialized.";
+      return;
+    }
     if (g_oome_triggered) {
       return;
     }
     g_oome_triggered = true;
   }
+
+  OutOfMemoryStats oome_stats{
+      .byte_count = byte_count,
+      .total_bytes_free = total_bytes_free,
+      .free_bytes_until_oom = free_bytes_until_oom,
+      .error_msg = error_msg,
+  };
 
   art::ScopedThreadSuspension sts(self, art::ThreadState::kSuspended);
   // If we fork & resume the original process execution it will most likely exit
@@ -1295,7 +1572,8 @@ void DumpPerfettoOutOfMemory() REQUIRES_SHARED(art::Locks::mutator_lock_) {
       BusyWaitpid(child, kWatchdogTimeoutSec * 1000);
     },
     // child process
-    [self, session_cnt](pid_t dumped_pid, uint64_t timestamp) {
+    [self, session_cnt, oome_stats](pid_t dumped_pid, uint64_t timestamp, int smaps_fd)
+        REQUIRES_SHARED(art::Locks::mutator_lock_) {
       ArmWatchdogOrDie();
       art::SetThreadName("perfetto_oome_hprof");
       art::ScopedTrace trace("perfetto_hprof oome");
@@ -1307,7 +1585,7 @@ void DumpPerfettoOutOfMemory() REQUIRES_SHARED(art::Locks::mutator_lock_) {
       // We should wait for a limited amount of time and still flush to established sessions.
       TimedWaitForDataSource(self, 1000);
       if (g_oome_sessions_started > 0) {
-        WriteHeapPackets(dumped_pid, timestamp);
+        WriteHeapPackets(dumped_pid, timestamp, smaps_fd, oome_stats, self);
         LOG(INFO) << "OOME hprof complete for " << dumped_pid << ", written to "
                   << g_oome_sessions_started << "/" << session_cnt << " sessions";
       } else {
@@ -1317,91 +1595,131 @@ void DumpPerfettoOutOfMemory() REQUIRES_SHARED(art::Locks::mutator_lock_) {
     });
 }
 
+void TriggerDump(art::Thread* self) {
+  {
+    art::MutexLock lk(self, GetStateMutex());
+    if (g_state == State::kUninitialized) {
+      LOG(INFO) << "Rejecting trigger dump request because perfetto_hprof is not initialized.";
+      return;
+    }
+  }
+  DumpPerfetto(self);
+}
+
 // The plugin initialization function.
 extern "C" bool ArtPlugin_Initialize() {
   if (art::Runtime::Current() == nullptr) {
     return false;
   }
   art::Thread* self = art::Thread::Current();
+
+  const bool eliminate_thread = com::android::art::rw::flags::eliminate_perfetto_hprof_listener_thread();
+
   {
     art::MutexLock lk(self, GetStateMutex());
     if (g_state != State::kUninitialized) {
       LOG(ERROR) << "perfetto_hprof already initialized. state: " << g_state;
       return false;
     }
-    g_state = State::kWaitForListener;
+    g_state = eliminate_thread ? State::kWaitForStart : State::kWaitForListener;
   }
 
-  if (pipe2(g_signal_pipe_fds, O_CLOEXEC) == -1) {
-    PLOG(ERROR) << "Failed to pipe";
-    return false;
-  }
+  if (eliminate_thread) {
+    // Register the hook.
+    art::Runtime::Current()->SetJavaHeapDumpTriggerHook(perfetto_hprof::TriggerDump);
 
-  struct sigaction act = {};
-  act.sa_flags = SA_SIGINFO | SA_RESTART;
-  act.sa_sigaction = [](int, siginfo_t* si, void*) {
-    requested_tracing_session_id = si->si_value.sival_int;
-    if (write(g_signal_pipe_fds[1], kByte, sizeof(kByte)) == -1) {
-      PLOG(ERROR) << "Failed to trigger heap dump";
+    // Register signal handler to forward to SignalCatcher
+    struct sigaction act = {};
+    act.sa_flags = SA_SIGINFO | SA_RESTART;
+    act.sa_sigaction = [](int, siginfo_t* si, void*) {
+      int session_id = si->si_value.sival_int;
+      requested_tracing_session_id.store(session_id, std::memory_order_relaxed);
+      sigval value;
+      value.sival_int = 1;  // Tag 1 for Perfetto
+      if (sigqueue(getpid(), SIGUSR1, value) == -1) {
+        PLOG(ERROR) << "Failed to forward perfetto dump signal to SignalCatcher";
+      }
+    };
+    if (sigaction(kJavaHeapprofdSignal, &act, &g_orig_act) != 0) {
+      PLOG(ERROR) << "Failed to sigaction for perfetto trigger";
+      return false;
     }
-  };
-
-  // TODO(fmayer): We can probably use the SignalCatcher thread here to not
-  // have an idle thread.
-  if (sigaction(kJavaHeapprofdSignal, &act, &g_orig_act) != 0) {
-    close(g_signal_pipe_fds[0]);
-    close(g_signal_pipe_fds[1]);
-    PLOG(ERROR) << "Failed to sigaction";
-    return false;
-  }
-
-  std::thread th([] {
-    art::Runtime* runtime = art::Runtime::Current();
-    if (!runtime) {
-      LOG(FATAL_WITHOUT_ABORT) << "no runtime in perfetto_hprof_listener";
-      return;
+  } else {
+    // Legacy path
+    if (pipe2(g_signal_pipe_fds, O_CLOEXEC) == -1) {
+      PLOG(ERROR) << "Failed to pipe";
+      return false;
     }
-    if (!runtime->AttachCurrentThread("perfetto_hprof_listener", /*as_daemon=*/ true,
-                                      runtime->GetSystemThreadGroup(), /*create_peer=*/ false)) {
-      LOG(ERROR) << "failed to attach thread.";
+
+    struct sigaction act = {};
+    act.sa_flags = SA_SIGINFO | SA_RESTART;
+    act.sa_sigaction = [](int, siginfo_t* si, void*) {
+      requested_tracing_session_id.store(si->si_value.sival_int, std::memory_order_relaxed);
+      if (write(g_signal_pipe_fds[1], kByte, sizeof(kByte)) == -1) {
+        PLOG(ERROR) << "Failed to trigger heap dump";
+      }
+    };
+
+    if (sigaction(kJavaHeapprofdSignal, &act, &g_orig_act) != 0) {
+      close(g_signal_pipe_fds[0]);
+      close(g_signal_pipe_fds[1]);
+      PLOG(ERROR) << "Failed to sigaction";
+      return false;
+    }
+
+    std::thread th([] {
       {
-        art::MutexLock lk(nullptr, GetStateMutex());
-        g_state = State::kUninitialized;
-        GetStateCV().Broadcast(nullptr);
-      }
-      return;
-    }
-    // After attaching, any early thread exit must be paired with DetachCurrentThread.
-    art::Thread* self = art::Thread::Current();
-    if (!self) {
-      LOG(FATAL) << "no thread in perfetto_hprof_listener";
-      return;
-    }
-    {
-      art::MutexLock lk(self, GetStateMutex());
-      if (g_state == State::kWaitForListener) {
-        g_state = State::kWaitForStart;
-        GetStateCV().Broadcast(self);
-      }
-    }
-    char buf[1];
-    for (;;) {
-      int res = TEMP_FAILURE_RETRY(read(g_signal_pipe_fds[0], buf, sizeof(buf)));
-      if (res <= 0) {
-        if (res == -1) {
-          PLOG(ERROR) << "hprof pipe read failed";
+        art::Runtime* runtime = art::Runtime::Current();
+        if (runtime == nullptr) {
+          LOG(FATAL_WITHOUT_ABORT) << "no runtime in perfetto_hprof_listener";
+          return;
         }
-        close(g_signal_pipe_fds[0]);
-        if (!runtime->IsShuttingDown(self)) {
-          runtime->DetachCurrentThread();
+        if (!runtime->AttachCurrentThread("perfetto_hprof_listener",
+                                          /*as_daemon=*/true,
+                                          runtime->GetSystemThreadGroup(),
+                                          /*create_peer=*/false)) {
+          LOG(ERROR) << "failed to attach thread.";
+          {
+            art::MutexLock lk(nullptr, GetStateMutex());
+            g_state = State::kUninitialized;
+            GetStateCV().Broadcast(nullptr);
+          }
+          return;
         }
+      }
+      art::Thread* self = art::Thread::Current();
+      if (!self) {
+        LOG(FATAL) << "no thread in perfetto_hprof_listener";
         return;
       }
-
-      perfetto_hprof::DumpPerfetto(self);
-    }
-  });
-  th.detach();
+      {
+        art::MutexLock lk(self, GetStateMutex());
+        if (g_state == State::kWaitForListener) {
+          g_state = State::kWaitForStart;
+          GetStateCV().Broadcast(self);
+        }
+      }
+      char buf[1];
+      for (;;) {
+        int res = TEMP_FAILURE_RETRY(read(g_signal_pipe_fds[0], buf, sizeof(buf)));
+        if (res <= 0) {
+          if (res == -1) {
+            PLOG(ERROR) << "hprof pipe read failed";
+          }
+          close(g_signal_pipe_fds[0]);
+          if (!g_runtime_shutting_down.load()) {
+            art::Runtime* runtime = art::Runtime::Current();
+            if (runtime != nullptr) {
+              runtime->DetachCurrentThread();
+            }
+          }
+          return;
+        }
+        perfetto_hprof::DumpPerfetto(self);
+      }
+    });
+    th.detach();
+  }
 
   // Register the OOM error handler.
   art::Runtime::Current()->SetOutOfMemoryErrorHook(perfetto_hprof::DumpPerfettoOutOfMemory);
@@ -1410,23 +1728,35 @@ extern "C" bool ArtPlugin_Initialize() {
 }
 
 extern "C" bool ArtPlugin_Deinitialize() {
+  art::Thread* self = art::Thread::Current();
+
+  const bool eliminate_thread = com::android::art::rw::flags::eliminate_perfetto_hprof_listener_thread();
+
+  g_runtime_shutting_down.store(art::Runtime::Current()->IsShuttingDown(self));
   art::Runtime::Current()->SetOutOfMemoryErrorHook(nullptr);
 
-  if (sigaction(kJavaHeapprofdSignal, &g_orig_act, nullptr) != 0) {
-    PLOG(ERROR) << "failed to reset signal handler";
-    // We cannot close the pipe if the signal handler wasn't unregistered,
-    // to avoid receiving SIGPIPE.
-    return false;
+  if (eliminate_thread) {
+    art::Runtime::Current()->SetJavaHeapDumpTriggerHook(nullptr);
+    art::Runtime::Current()->WaitForHeapDumpHookToFinish();
+    if (sigaction(kJavaHeapprofdSignal, &g_orig_act, nullptr) != 0) {
+      PLOG(ERROR) << "failed to reset signal handler";
+      return false;
+    }
+  } else {
+    if (sigaction(kJavaHeapprofdSignal, &g_orig_act, nullptr) != 0) {
+      PLOG(ERROR) << "failed to reset signal handler";
+      // We cannot close the pipe if the signal handler wasn't unregistered,
+      // to avoid receiving SIGPIPE.
+      return false;
+    }
+    close(g_signal_pipe_fds[1]);
   }
-  close(g_signal_pipe_fds[1]);
 
-  art::Thread* self = art::Thread::Current();
   art::MutexLock lk(self, GetStateMutex());
-  // Wait until after the thread was registered to the runtime. This is so
-  // we do not attempt to register it with the runtime after it had been torn
-  // down (ArtPlugin_Deinitialize gets called in the Runtime dtor).
-  while (g_state == State::kWaitForListener) {
-    GetStateCV().Wait(art::Thread::Current());
+  if (!eliminate_thread) {
+    while (g_state == State::kWaitForListener) {
+      GetStateCV().Wait(self);
+    }
   }
   g_state = State::kUninitialized;
   GetStateCV().Broadcast(self);

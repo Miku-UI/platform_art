@@ -15,6 +15,7 @@
  */
 
 #include "code_generator.h"
+
 #include "base/globals.h"
 #include "mirror/method_type.h"
 
@@ -62,8 +63,8 @@
 #include "ssa_liveness_analysis.h"
 #include "oat/image.h"
 #include "oat/stack_map.h"
+#include "oat/string_builder_append.h"
 #include "stack_map_stream.h"
-#include "string_builder_append.h"
 #include "thread-current-inl.h"
 #include "utils/assembler.h"
 
@@ -141,6 +142,10 @@ bool CodeGenerator::CheckTypeConsistency(HInstruction* instruction) {
   return true;
 }
 
+bool CodeGenerator::IsNativeDebuggable() const {
+  return GetCompilerOptions().GetNativeDebuggable();
+}
+
 bool CodeGenerator::EmitReadBarrier() const {
   return GetCompilerOptions().EmitReadBarrier();
 }
@@ -178,8 +183,8 @@ bool CodeGenerator::ShouldCheckGCCard(DataType::Type type,
 }
 
 ScopedArenaAllocator* CodeGenerator::GetScopedAllocator() {
-  DCHECK(code_generation_data_ != nullptr);
-  return code_generation_data_->GetScopedAllocator();
+  DCHECK(code_generation_data_allocator_.has_value());
+  return std::addressof(*code_generation_data_allocator_);
 }
 
 StackMapStream* CodeGenerator::GetStackMapStream() {
@@ -246,14 +251,6 @@ bool CodeGenerator::GoesToNextBlock(HBasicBlock* current, HBasicBlock* next) con
   return GetNextBlockToEmit() == FirstNonEmptyBlock(next);
 }
 
-// Returns true if the `block` emits nothing but a jump.
-inline bool IsSingleJump(HBasicBlock* block) {
-  HLoopInformation* loop_info = block->GetLoopInformation();
-  return (block->IsSingleGoto() || block->IsSingleTryBoundary())
-         // Back edges generate a suspend check.
-         && (loop_info == nullptr || !loop_info->IsBackEdge(*block));
-}
-
 HBasicBlock* CodeGenerator::GetNextBlockToEmit() const {
   for (size_t i = current_block_index_ + 1; i < block_order_->size(); ++i) {
     HBasicBlock* block = (*block_order_)[i];
@@ -270,30 +267,6 @@ HBasicBlock* CodeGenerator::FirstNonEmptyBlock(HBasicBlock* block) const {
   }
   return block;
 }
-
-class DisassemblyScope {
- public:
-  DisassemblyScope(HInstruction* instruction, const CodeGenerator& codegen)
-      : codegen_(codegen), instruction_(instruction), start_offset_(static_cast<size_t>(-1)) {
-    if (codegen_.GetDisassemblyInformation() != nullptr) {
-      start_offset_ = codegen_.GetAssembler().CodeSize();
-    }
-  }
-
-  ~DisassemblyScope() {
-    // We avoid building this data when we know it will not be used.
-    if (codegen_.GetDisassemblyInformation() != nullptr) {
-      codegen_.GetDisassemblyInformation()->AddInstructionInterval(
-          instruction_, start_offset_, codegen_.GetAssembler().CodeSize());
-    }
-  }
-
- private:
-  const CodeGenerator& codegen_;
-  HInstruction* instruction_;
-  size_t start_offset_;
-};
-
 
 void CodeGenerator::GenerateSlowPaths() {
   DCHECK(code_generation_data_ != nullptr);
@@ -315,8 +288,11 @@ void CodeGenerator::GenerateSlowPaths() {
 }
 
 void CodeGenerator::InitializeCodeGenerationData() {
+  DCHECK(!code_generation_data_allocator_.has_value());
+  code_generation_data_allocator_.emplace(graph_->GetArenaStack());
+  ScopedArenaAllocator* allocator = std::addressof(*code_generation_data_allocator_);
   DCHECK(code_generation_data_ == nullptr);
-  code_generation_data_ = CodeGenerationData::Create(graph_->GetArenaStack(), GetInstructionSet());
+  code_generation_data_.reset(new (allocator) CodeGenerationData(allocator, GetInstructionSet()));
 }
 
 void CodeGenerator::DumpVectorRegister([[maybe_unused]] std::ostream& stream,
@@ -332,8 +308,6 @@ void CodeGenerator::Compile() {
   // where the frame size has been computed.
   DCHECK(block_order_ != nullptr);
   Initialize();
-
-  HGraphVisitor* instruction_visitor = GetInstructionVisitor();
   DCHECK_EQ(current_block_index_, 0u);
 
   GetStackMapStream()->BeginMethod(HasEmptyFrame() ? 0 : frame_size_,
@@ -344,45 +318,7 @@ void CodeGenerator::Compile() {
                                    GetGraph()->IsDebuggable(),
                                    GetGraph()->HasShouldDeoptimizeFlag());
 
-  size_t frame_start = GetAssembler()->CodeSize();
-  GenerateFrameEntry();
-  DCHECK_EQ(GetAssembler()->cfi().GetCurrentCFAOffset(), static_cast<int>(frame_size_));
-  if (disasm_info_ != nullptr) {
-    disasm_info_->SetFrameEntryInterval(frame_start, GetAssembler()->CodeSize());
-  }
-
-  for (size_t e = block_order_->size(); current_block_index_ < e; ++current_block_index_) {
-    HBasicBlock* block = (*block_order_)[current_block_index_];
-    // Don't generate code for an empty block. Its predecessors will branch to its successor
-    // directly. Also, the label of that block will not be emitted, so this helps catch
-    // errors where we reference that label.
-    if (IsSingleJump(block)) {
-      continue;
-    }
-    Bind(block);
-    // This ensures that we have correct native line mapping for all native instructions.
-    // It is necessary to make stepping over a statement work. Otherwise, any initial
-    // instructions (e.g. moves) would be assumed to be the start of next statement.
-    MaybeRecordNativeDebugInfoForBlockEntry(block->GetDexPc());
-    for (HInstructionIteratorPrefetchNext it(block->GetInstructions()); !it.Done(); it.Advance()) {
-      HInstruction* current = it.Current();
-      if (current->HasEnvironment()) {
-        // Catch StackMaps are dealt with later on in `RecordCatchBlockInfo`.
-        if (block->IsCatchBlock() && block->GetFirstInstruction() == current) {
-          DCHECK(current->IsNop());
-          continue;
-        }
-
-        // Create stackmap for HNop or any instruction which calls native code.
-        // Note that we need correct mapping for the native PC of the call instruction,
-        // so the runtime's stackmap is not sufficient since it is at PC after the call.
-        MaybeRecordNativeDebugInfo(current, block->GetDexPc());
-      }
-      DisassemblyScope disassembly_scope(current, *this);
-      DCHECK(CheckTypeConsistency(current));
-      instruction_visitor->Dispatch(current);
-    }
-  }
+  EmitInstructions();
 
   GenerateSlowPaths();
 
@@ -533,56 +469,13 @@ void CodeGenerator::GenerateInvokeStaticOrDirectRuntimeCall(
   // extra entrypoints for the codegens that do not support some
   // invoke type and fall back to the runtime call.
 
-  // Initialize to anything to silent compiler warnings.
-  QuickEntrypointEnum entrypoint = kQuickInvokeStaticTrampolineWithAccessCheck;
-  switch (invoke->GetInvokeType()) {
-    case kStatic:
-      entrypoint = kQuickInvokeStaticTrampolineWithAccessCheck;
-      break;
-    case kDirect:
-      entrypoint = kQuickInvokeDirectTrampolineWithAccessCheck;
-      break;
-    case kSuper:
-      entrypoint = kQuickInvokeSuperTrampolineWithAccessCheck;
-      break;
-    case kVirtual:
-    case kInterface:
-    case kPolymorphic:
-    case kCustom:
-      LOG(FATAL) << "Unexpected invoke type: " << invoke->GetInvokeType();
-      UNREACHABLE();
-  }
-
-  InvokeRuntime(entrypoint, invoke, slow_path);
+  InvokeRuntime(kQuickInvokeWithAccessCheck, invoke, slow_path);
 }
 void CodeGenerator::GenerateInvokeUnresolvedRuntimeCall(HInvokeUnresolved* invoke) {
   MethodReference method_reference(invoke->GetMethodReference());
   MoveConstant(invoke->GetLocations()->GetTemp(0), method_reference.index);
 
-  // Initialize to anything to silent compiler warnings.
-  QuickEntrypointEnum entrypoint = kQuickInvokeStaticTrampolineWithAccessCheck;
-  switch (invoke->GetInvokeType()) {
-    case kStatic:
-      entrypoint = kQuickInvokeStaticTrampolineWithAccessCheck;
-      break;
-    case kDirect:
-      entrypoint = kQuickInvokeDirectTrampolineWithAccessCheck;
-      break;
-    case kVirtual:
-      entrypoint = kQuickInvokeVirtualTrampolineWithAccessCheck;
-      break;
-    case kSuper:
-      entrypoint = kQuickInvokeSuperTrampolineWithAccessCheck;
-      break;
-    case kInterface:
-      entrypoint = kQuickInvokeInterfaceTrampolineWithAccessCheck;
-      break;
-    case kPolymorphic:
-    case kCustom:
-      LOG(FATAL) << "Unexpected invoke type: " << invoke->GetInvokeType();
-      UNREACHABLE();
-  }
-  InvokeRuntime(entrypoint, invoke);
+  InvokeRuntime(kQuickInvokeWithAccessCheck, invoke);
 }
 
 void CodeGenerator::GenerateInvokePolymorphicCall(HInvokePolymorphic* invoke,
@@ -609,6 +502,7 @@ void CodeGenerator::CreateStringBuilderAppendLocations(HStringBuilderAppend* ins
   instruction->GetLocations()->SetInAt(instruction->FormatIndex(),
                                        Location::ConstantLocation(instruction->GetFormat()));
 
+  BitVector* stack_mask = locations->GetStackMask();
   uint32_t format = static_cast<uint32_t>(instruction->GetFormat()->GetValue());
   uint32_t f = format;
   PointerSize pointer_size = InstructionSetPointerSize(GetInstructionSet());
@@ -620,6 +514,11 @@ void CodeGenerator::CreateStringBuilderAppendLocations(HStringBuilderAppend* ins
       case StringBuilderAppend::Argument::kStringBuilder:
       case StringBuilderAppend::Argument::kString:
       case StringBuilderAppend::Argument::kCharArray:
+        // Mark reference arguments in the stack mask. The runtime entrypoint shall not
+        // need to wrap these references in `Handle<>`s before allocating the `String`.
+        // They will be visited and updated by moving GCs as needed.
+        DCHECK_EQ(stack_offset % kVRegSize, 0u);
+        stack_mask->SetBit(stack_offset / kVRegSize);
         static_assert(sizeof(StackReference<mirror::Object>) == sizeof(uint32_t), "Size check.");
         FALLTHROUGH_INTENDED;
       case StringBuilderAppend::Argument::kBoolean:
@@ -781,15 +680,16 @@ void CodeGenerator::CreateLoadClassRuntimeCallLocationSummary(HLoadClass* cls,
   LocationSummary* locations =
       LocationSummary::Create(allocator, cls, LocationSummary::kCallOnMainOnly);
   locations->SetInAt(0, Location::NoLocation());
-  locations->AddTemp(runtime_type_index_location);
+  if (runtime_type_index_location.IsValid()) {
+    locations->AddTemp(runtime_type_index_location);
+  }
   locations->SetOut(runtime_return_location);
 }
 
-void CodeGenerator::GenerateLoadClassRuntimeCall(HLoadClass* cls) {
+void CodeGenerator::GenerateLoadClassRuntimeCall(HLoadClass* cls, Location temp) {
   DCHECK_EQ(cls->GetLoadKind(), HLoadClass::LoadKind::kRuntimeCall);
   DCHECK(!cls->MustGenerateClinitCheck());
-  LocationSummary* locations = cls->GetLocations();
-  MoveConstant(locations->GetTemp(0), cls->GetTypeIndex().index_);
+  MoveConstant(temp, cls->GetTypeIndex().index_);
   if (cls->NeedsAccessCheck()) {
     CheckEntrypointTypes<kQuickResolveTypeAndVerifyAccess, void*, uint32_t>();
     InvokeRuntime(kQuickResolveTypeAndVerifyAccess, cls);
@@ -808,13 +708,15 @@ void CodeGenerator::CreateLoadMethodHandleRuntimeCallLocationSummary(
   LocationSummary* locations =
       LocationSummary::Create(allocator, method_handle, LocationSummary::kCallOnMainOnly);
   locations->SetInAt(0, Location::NoLocation());
-  locations->AddTemp(runtime_proto_index_location);
+  if (runtime_proto_index_location.IsValid()) {
+    locations->AddTemp(runtime_proto_index_location);
+  }
   locations->SetOut(runtime_return_location);
 }
 
-void CodeGenerator::GenerateLoadMethodHandleRuntimeCall(HLoadMethodHandle* method_handle) {
-  LocationSummary* locations = method_handle->GetLocations();
-  MoveConstant(locations->GetTemp(0), method_handle->GetMethodHandleIndex());
+void CodeGenerator::GenerateLoadMethodHandleRuntimeCall(HLoadMethodHandle* method_handle,
+                                                        Location temp) {
+  MoveConstant(temp, method_handle->GetMethodHandleIndex());
   CheckEntrypointTypes<kQuickResolveMethodHandle, void*, uint32_t>();
   InvokeRuntime(kQuickResolveMethodHandle, method_handle);
 }
@@ -828,13 +730,14 @@ void CodeGenerator::CreateLoadMethodTypeRuntimeCallLocationSummary(
   LocationSummary* locations =
       LocationSummary::Create(allocator, method_type, LocationSummary::kCallOnMainOnly);
   locations->SetInAt(0, Location::NoLocation());
-  locations->AddTemp(runtime_proto_index_location);
+  if (runtime_proto_index_location.IsValid()) {
+    locations->AddTemp(runtime_proto_index_location);
+  }
   locations->SetOut(runtime_return_location);
 }
 
-void CodeGenerator::GenerateLoadMethodTypeRuntimeCall(HLoadMethodType* method_type) {
-  LocationSummary* locations = method_type->GetLocations();
-  MoveConstant(locations->GetTemp(0), method_type->GetProtoIndex().index_);
+void CodeGenerator::GenerateLoadMethodTypeRuntimeCall(HLoadMethodType* method_type, Location temp) {
+  MoveConstant(temp, method_type->GetProtoIndex().index_);
   CheckEntrypointTypes<kQuickResolveMethodType, void*, uint32_t>();
   InvokeRuntime(kQuickResolveMethodType, method_type);
 }
@@ -912,8 +815,7 @@ std::unique_ptr<CodeGenerator> CodeGenerator::Create(HGraph* graph,
 #endif
 #ifdef ART_ENABLE_CODEGEN_arm64
     case InstructionSet::kArm64: {
-      return std::unique_ptr<CodeGenerator>(
-          new (allocator) arm64::CodeGeneratorARM64(graph, compiler_options, stats));
+      return arm64::CodeGeneratorARM64::Create(graph, compiler_options, stats);
     }
 #endif
 #ifdef ART_ENABLE_CODEGEN_riscv64
@@ -962,6 +864,8 @@ CodeGenerator::CodeGenerator(HGraph* graph,
       number_of_vector_registers_(number_of_vector_registers),
       block_order_(nullptr),
       disasm_info_(nullptr),
+      invoke_interface_slow_paths_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
+      invoke_static_or_direct_slow_paths_(graph->GetAllocator()->Adapter(kArenaAllocCodeGenerator)),
       stats_(stats),
       graph_(graph),
       compiler_options_(compiler_options),
@@ -1078,7 +982,7 @@ void CodeGenerator::RecordPcInfo(HInstruction* instruction,
                                  bool native_debug_info) {
   // Only for native debuggable apps we take a look at the dex_pc from the instruction itself. For
   // the regular case, we retrieve the dex_pc from the instruction's environment.
-  DCHECK_IMPLIES(native_debug_info, GetCompilerOptions().GetNativeDebuggable());
+  DCHECK_IMPLIES(native_debug_info, IsNativeDebuggable());
   DCHECK_IMPLIES(!native_debug_info, instruction->HasEnvironment()) << *instruction;
   RecordPcInfo(instruction,
                native_debug_info ? instruction->GetDexPc() : kNoDexPc,
@@ -1095,7 +999,7 @@ void CodeGenerator::RecordPcInfo(HInstruction* instruction,
   DCHECK(instruction != nullptr);
   // Only for native debuggable apps we take a look at the dex_pc from the instruction itself. For
   // the regular case, we retrieve the dex_pc from the instruction's environment.
-  DCHECK_IMPLIES(native_debug_info, GetCompilerOptions().GetNativeDebuggable());
+  DCHECK_IMPLIES(native_debug_info, IsNativeDebuggable());
   DCHECK_IMPLIES(!native_debug_info, instruction->HasEnvironment()) << *instruction;
 
   LocationSummary* locations = instruction->GetLocations();
@@ -1182,7 +1086,7 @@ bool CodeGenerator::HasStackMapAtCurrentPc() {
 }
 
 void CodeGenerator::MaybeRecordNativeDebugInfoForBlockEntry(uint32_t dex_pc) {
-  if (GetCompilerOptions().GetNativeDebuggable() && dex_pc != kNoDexPc) {
+  if (IsNativeDebuggable() && dex_pc != kNoDexPc) {
     if (HasStackMapAtCurrentPc()) {
       // Ensure that we do not collide with the stack map of the previous instruction.
       GenerateNop();
@@ -1194,7 +1098,7 @@ void CodeGenerator::MaybeRecordNativeDebugInfoForBlockEntry(uint32_t dex_pc) {
 void CodeGenerator::MaybeRecordNativeDebugInfo(HInstruction* instruction,
                                                uint32_t dex_pc,
                                                SlowPathCode* slow_path) {
-  if (GetCompilerOptions().GetNativeDebuggable() && dex_pc != kNoDexPc) {
+  if (IsNativeDebuggable() && dex_pc != kNoDexPc) {
     if (HasStackMapAtCurrentPc()) {
       // Ensure that we do not collide with the stack map of the previous instruction.
       GenerateNop();
@@ -1753,7 +1657,7 @@ LocationSummary* CodeGenerator::CreateSystemArrayCopyLocationSummary(
   locations->SetInAt(4, Location::RegisterOrConstant(invoke->InputAt(4)));
 
   if (num_temps != 0u) {
-    locations->AddRegisterTemps(num_temps);
+    locations->AddCoreRegisterTemps(num_temps);
   }
   return locations;
 }
@@ -1801,34 +1705,6 @@ ScaleFactor CodeGenerator::ScaleFactorForType(DataType::Type type) {
       return TIMES_8;
     case DataType::Type::kVoid:
       LOG(FATAL) << "Unreachable type " << type;
-      UNREACHABLE();
-  }
-}
-
-void CodeGenerator::CopyConstantTableData(HLoadConstantTableEntry* load, /*out*/ uint8_t* buffer) {
-  ArrayRef<const int64_t> entries = load->GetEntries();
-  size_t entry_size = DataType::Size(load->GetType());
-  auto emit_data = [&]<typename T>([[maybe_unused]] T t) {
-    T* typed_buffer = reinterpret_cast<T*>(buffer);
-    for (size_t i : Range(entries.size())) {
-      typed_buffer[i] = static_cast<T>(entries[i]);
-    }
-  };  // NOLINT b/487466605
-  switch (entry_size) {
-    case 1:
-      emit_data(static_cast<uint8_t>(0));
-      break;
-    case 2:
-      emit_data(static_cast<uint16_t>(0));
-      break;
-    case 4:
-      emit_data(static_cast<uint32_t>(0));
-      break;
-    case 8:
-      emit_data(static_cast<uint64_t>(0));
-      break;
-    default:
-      LOG(FATAL) << "Unexpected entry size: " << entry_size;
       UNREACHABLE();
   }
 }

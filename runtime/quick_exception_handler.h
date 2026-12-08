@@ -86,6 +86,8 @@ class QuickExceptionHandler {
   }
 
   void SetHandlerQuickFramePc(uintptr_t handler_quick_frame_pc) {
+    // We should always set the PC to something we can jump to.
+    CHECK_NE(handler_quick_frame_pc, 0u);
     handler_quick_frame_pc_ = handler_quick_frame_pc;
   }
 
@@ -138,6 +140,8 @@ class QuickExceptionHandler {
     full_fragment_done_ = full_fragment_done;
   }
 
+  void SetUnwindInterrupted(bool interrupted) { unwind_interrupted_ = interrupted; }
+
   // Walk the stack frames of the given thread, printing out non-runtime methods with their types
   // of frames. Helps to verify that partial-fragment deopt really works as expected.
   static void DumpFramesWithType(Thread* self, bool details = false)
@@ -170,6 +174,10 @@ class QuickExceptionHandler {
   // by some code that's not deoptimizeable)? Even single-frame deoptimization
   // can set this to true if the fragment contains only one quick frame.
   bool full_fragment_done_;
+  // When unwinding the stack we may call method unwind callbacks which could throw. If they throw,
+  // we abort finding a catch block and start finding the catch block for the newly thrown
+  // exception. This boolean will tell if the unwind was interrupted by a new exception.
+  bool unwind_interrupted_ = false;
 
   void PrepareForLongJumpToInvokeStubOrInterpreterBridge()
       REQUIRES_SHARED(Locks::mutator_lock_);

@@ -16,14 +16,14 @@
 
 #include "compiler_driver.h"
 
+#include <android-base/logging.h>
+#include <android-base/strings.h>
 #include <malloc.h>  // For mallinfo
 #include <unistd.h>
 
 #include <string_view>
+#include <tuple>
 #include <vector>
-
-#include <android-base/logging.h>
-#include <android-base/strings.h>
 
 #include "aot_class_linker.h"
 #include "art_field-inl.h"
@@ -60,7 +60,7 @@
 #include "gc/space/image_space.h"
 #include "gc/space/space.h"
 #include "handle_scope-inl.h"
-#include "intern_table.h"
+#include "intern_table-inl.h"
 #include "intrinsics_enum.h"
 #include "intrinsics_list.h"
 #include "jni/jni_internal.h"
@@ -228,7 +228,9 @@ CompilerDriver::CompilerDriver(
       parallel_thread_count_(thread_count),
       stats_(new AOTCompilationStats()),
       compiled_method_storage_(swap_fd),
-      max_arena_alloc_(0) {
+      max_arena_alloc_(0),
+      num_strong_intern_tables_(std::numeric_limits<size_t>::max()),
+      last_strong_intern_table_size_(std::numeric_limits<size_t>::max()) {
   DCHECK(compiler_options_ != nullptr);
 
   compiled_method_storage_.SetDedupeEnabled(compiler_options_->DeduplicateCode());
@@ -409,13 +411,8 @@ static bool ShouldCompileBasedOnProfile(const CompilerOptions& compiler_options,
         compiler_options.GetProfileCompilationInfo();
     DCHECK(profile_compilation_info != nullptr);
 
-    bool result = profile_compilation_info->IsHotMethod(profile_index, method_ref.index);
-
-    // On non-low RAM devices, compile startup methods to potentially speed up
-    // startup.
-    if (!result && !Runtime::Current()->GetHeap()->IsLowMemoryMode()) {
-      result = profile_compilation_info->IsStartupMethod(profile_index, method_ref.index);
-    }
+    bool result = profile_compilation_info->IsMethodForCompilation(
+        profile_index, method_ref.index, Runtime::Current()->GetHeap()->IsLowMemoryMode());
 
     if (kDebugProfileGuidedCompilation) {
       LOG(INFO) << "[ProfileGuidedCompilation] "
@@ -601,7 +598,7 @@ void CompilerDriver::CollectStringsForLinkerPatches(
 void CompilerDriver::InternStrings(const DexFileStringReferences& dex_file_string_references,
                                    /*inout*/ TimingLogger* timings) {
   TimingLogger::ScopedTiming t("Intern const-string Strings", timings);
-  InternTable* intern_table = Runtime::Current()->GetClassLinker()->GetInternTable();
+  InternTable* intern_table = Runtime::Current()->GetInternTable();
   ScopedObjectAccess soa(Thread::Current());
   for (const auto& pair : dex_file_string_references) {
     const DexFile* dex_file = pair.first;
@@ -617,9 +614,42 @@ void CompilerDriver::InternStrings(const DexFileStringReferences& dex_file_strin
   }
 }
 
+void CompilerDriver::DowngradeUnreferencedStringsToWeakInterns(
+    const DexFileStringReferences& dex_file_string_references, /*inout*/ TimingLogger* timings) {
+  TimingLogger::ScopedTiming t("Downgrade unreferenced Strings to weak interns", timings);
+  InternTable* intern_table = Runtime::Current()->GetInternTable();
+  ScopedObjectAccess soa(Thread::Current());
+  MutexLock mu(Thread::Current(), *Locks::intern_table_lock_);
+  CHECK_EQ(num_strong_intern_tables_, intern_table->strong_interns_.tables_.size());
+  CHECK_EQ(last_strong_intern_table_size_, intern_table->strong_interns_.tables_.back().Size());
+  InternTable::UnorderedSet* last_strong_set = &intern_table->strong_interns_.tables_.back().set_;
+  DCHECK_EQ(intern_table->weak_interns_.tables_.size(), 1u);
+  InternTable::UnorderedSet* weak_set = &intern_table->weak_interns_.tables_.back().set_;
+
+  DCHECK(weak_set->empty());
+  last_strong_set->swap(*weak_set);
+  for (const auto& pair : dex_file_string_references) {
+    const DexFile* dex_file = pair.first;
+    BitVectorView<size_t> string_indexes(pair.second.get(), dex_file->NumStringIds());
+    for (size_t index : string_indexes.Indexes()) {
+      dex::StringIndex string_index(index);
+      uint32_t utf16_length;
+      const char* utf8_data = dex_file->GetStringDataAndUtf16Length(string_index, &utf16_length);
+      uint32_t hash = InternTable::Utf8String::Hash(utf16_length, utf8_data);
+      auto it = weak_set->FindWithHash(InternTable::Utf8String(utf16_length, utf8_data), hash);
+      if (it != weak_set->end()) {
+        DCHECK_EQ(InternTable::StringHash()(*it), hash);
+        last_strong_set->InsertWithHash(*it, hash);
+        weak_set->erase(it);
+      }
+    }
+  }
+}
+
 void CompilerDriver::ResolveConstStrings(
     const std::vector<const DexFile*>& dex_files,
     bool only_startup_strings,
+    bool only_non_compiled_methods,
     /*inout*/ DexFileStringReferences* dex_file_string_references,
     /*inout*/ TimingLogger* timings) {
   TimingLogger::ScopedTiming t("Resolve const-string Strings", timings);
@@ -639,8 +669,10 @@ void CompilerDriver::ResolveConstStrings(
 
   for (const DexFile* dex_file : dex_files) {
     BitVectorView<size_t> string_indexes;
+    const CompiledMethodArray* compiled_method_array = nullptr;
     if (com::android::art::flags::weak_const_string()) {
       string_indexes = StringIndexesForDexFile(dex_file, dex_file_string_references);
+      compiled_method_array = only_non_compiled_methods ? GetCompiledMethods(dex_file) : nullptr;
     } else {
       dex_cache.Assign(class_linker->FindDexCache(soa.Self(), *dex_file));
     }
@@ -674,12 +706,19 @@ void CompilerDriver::ResolveConstStrings(
               (method.GetAccessFlags() & kMask) == kMask &&
               profile_compilation_info->ContainsClass(profile_index, accessor.GetClassIdx());
 
+          // TODO: Do not process class initializers for classes that are already initialized
+          // in a required image. Let GC collect temporary strings used by `<clinit>()`s.
           if (!is_startup_clinit) {
             uint32_t method_index = method.GetIndex();
             bool process_method = only_startup_strings
                 ? profile_compilation_info->IsStartupMethod(profile_index, method_index)
                 : profile_compilation_info->IsMethodInProfile(profile_index, method_index);
             if (!process_method) {
+              continue;
+            }
+            DCHECK_IMPLIES(!only_non_compiled_methods, compiled_method_array == nullptr);
+            if (compiled_method_array != nullptr &&
+                (*compiled_method_array)[method_index] != nullptr) {
               continue;
             }
           }
@@ -814,8 +853,9 @@ void CompilerDriver::PrepareDexFilesForOatFile([[maybe_unused]] TimingLogger* ti
 
 class CreateConflictTablesVisitor : public ClassVisitor {
  public:
-  explicit CreateConflictTablesVisitor(VariableSizedHandleScope& hs)
-      : hs_(hs) {}
+  explicit CreateConflictTablesVisitor(VariableSizedHandleScope& hs,
+                                      const ProfileCompilationInfo* profile_info = nullptr)
+      : hs_(hs), profile_info_(profile_info) {}
 
   bool operator()(ObjPtr<mirror::Class> klass) override
       REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -848,7 +888,7 @@ class CreateConflictTablesVisitor : public ClassVisitor {
       FillIMTAndConflictTables(klass->GetSuperClass());
     }
     if (!klass->IsTemp()) {
-      Runtime::Current()->GetClassLinker()->FillIMTAndConflictTables(klass);
+      Runtime::Current()->GetClassLinker()->FillIMTAndConflictTables(klass, profile_info_);
     }
     visited_classes_.insert(klass.Ptr());
   }
@@ -856,6 +896,7 @@ class CreateConflictTablesVisitor : public ClassVisitor {
   VariableSizedHandleScope& hs_;
   std::vector<Handle<mirror::Class>> to_visit_;
   HashSet<mirror::Class*> visited_classes_;
+  const ProfileCompilationInfo* profile_info_;
 };
 
 void CompilerDriver::PreCompile(jobject class_loader,
@@ -914,12 +955,14 @@ void CompilerDriver::PreCompile(jobject class_loader,
         // Resolve strings from const-string. Do this now to have a deterministic image.
         ResolveConstStrings(dex_files,
                             /*only_startup_strings=*/ false,
+                            /*only_non_compiled_methods=*/ false,
                             /*dex_file_string_references=*/ nullptr,
                             timings);
         VLOG(compiler) << "Resolve const-strings: " << GetMemoryUsageString(false);
       } else if (GetCompilerOptions().ResolveStartupConstStrings()) {
         ResolveConstStrings(dex_files,
                             /*only_startup_strings=*/ true,
+                            /*only_non_compiled_methods=*/ false,
                             /*dex_file_string_references=*/ nullptr,
                             timings);
       }
@@ -961,12 +1004,13 @@ void CompilerDriver::PreCompile(jobject class_loader,
       // always have their conflict tables filled.
       ScopedObjectAccess soa(Thread::Current());
       VariableSizedHandleScope hs(soa.Self());
-      CreateConflictTablesVisitor visitor(hs);
+      CreateConflictTablesVisitor visitor(hs, GetCompilerOptions().GetProfileCompilationInfo());
       Runtime::Current()->GetClassLinker()->VisitClassesWithoutClassesLock(&visitor);
       visitor.FillAllIMTAndConflictTables();
     }
 
-    if (GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension()) {
+    if (GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension() ||
+        GetCompilerOptions().InitializeAppImageClasses()) {
       UpdateImageClasses(timings, image_classes);
       VLOG(compiler) << "UpdateImageClasses: " << GetMemoryUsageString(false);
     }
@@ -979,6 +1023,64 @@ void CompilerDriver::PreCompile(jobject class_loader,
       // classes to be final.
       InitializeTypeCheckBitstrings(this, dex_files, timings);
     }
+
+    if (com::android::art::flags::weak_const_string()) {
+      // For boot image or extension, we shall collect strings referenced by
+      // the compiled code's `LinkerPatch`es and intern them in `PostCompile()`.
+      // Sharpening allows referencing boot image strings without previously
+      // resolving them.
+      //
+      // For app images, collect and intern strings referenced by startup
+      // methods now. Sharpening allows referencing required app image's strings
+      // directly only when they have been previously resolved.
+      //
+      // For required app image, `PostCompile()` shall collect strings
+      // referenced by the compiled code's `LinkerPatch`es as well as from code
+      // of methods that were not actually compiled and keep them strongly
+      // interned; other strings (referenced by code that was eliminated) shall
+      // be downgraded to weak interns and possibly collected.
+      //
+      // For optional app image, we do not have the live strings information in
+      // the `LinkerPatch`es, so we do not perform the downgrade to weak interns
+      // in `PostCompile()` or the temporary upgrade to strong interns here.
+      if (compiler_options_->IsAppImage()) {
+        // Collect startup strings in a separate `InternTable::Table`. For the
+        // demotion to weak interns in `PostCompile()` we do this last in
+        // `PreCompile()` to avoid other work adding entries to this table.
+        Thread* self = Thread::Current();
+        InternTable* intern_table = Runtime::Current()->GetInternTable();
+        if (com::android::art::flags::load_string_img_rel_ro() &&
+            compiler_options_->IsRequiredAppImage()){
+          MutexLock mu(self, *Locks::intern_table_lock_);
+          if (!intern_table->strong_interns_.tables_.back().Empty()) {
+            intern_table->strong_interns_.tables_.emplace_back();
+          }
+          DCHECK(intern_table->strong_interns_.tables_.back().Empty());
+          num_strong_intern_tables_ = intern_table->strong_interns_.tables_.size();
+          // Temporarily promote all weak interns to strong.
+          DCHECK_EQ(intern_table->weak_interns_.tables_.size(), 1u);
+          intern_table->strong_interns_.tables_.back().set_.swap(
+              intern_table->weak_interns_.tables_.back().set_);
+          last_strong_intern_table_size_ = intern_table->strong_interns_.tables_.back().Size();
+        }
+        if (compiler_options_->ResolveStartupConstStrings()) {
+          DexFileStringReferences dex_file_string_references;
+          ResolveConstStrings(dex_files,
+                              /*only_startup_strings=*/ true,
+                              /*only_non_compiled_methods=*/ false,
+                              &dex_file_string_references,
+                              timings);
+          InternStrings(dex_file_string_references, timings);
+
+          if (com::android::art::flags::load_string_img_rel_ro() &&
+              compiler_options_->IsRequiredAppImage()){
+            MutexLock mu(self, *Locks::intern_table_lock_);
+            DCHECK_EQ(intern_table->strong_interns_.tables_.size(), num_strong_intern_tables_);
+            last_strong_intern_table_size_ = intern_table->strong_interns_.tables_.back().Size();
+          }
+        }
+      }
+    }
   }
 }
 
@@ -987,18 +1089,36 @@ void CompilerDriver::PostCompile(const std::vector<const DexFile*>& dex_files,
   if (!com::android::art::flags::weak_const_string()) {
     return;
   }
-  CheckThreadPools();
+  if (!GetCompilerOptions().IsRequiredImage() ||
+      !GetCompilerOptions().IsAnyCompilationEnabled() ||
+      (!com::android::art::flags::load_string_img_rel_ro() &&
+          GetCompilerOptions().IsRequiredAppImage())) {
+    if (kIsDebugBuild) {
+      DexFileStringReferences dex_file_string_references;
+      CollectStringsForLinkerPatches(&dex_file_string_references, timings);
+      CHECK(dex_file_string_references.empty());
+    }
+    return;
+  }
   DexFileStringReferences dex_file_string_references;
-  if (GetCompilerOptions().IsAnyCompilationEnabled() &&
-      (GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension())) {
-    CollectStringsForLinkerPatches(&dex_file_string_references, timings);
-  }
-  if (GetCompilerOptions().ResolveStartupConstStrings()) {
-    ResolveConstStrings(
-        dex_files, /*only_startup_strings=*/ true, &dex_file_string_references, timings);
-  }
-  if (!dex_file_string_references.empty()) {
-    InternStrings(dex_file_string_references, timings);
+  CollectStringsForLinkerPatches(&dex_file_string_references, timings);
+  if (GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension()) {
+    ResolveConstStrings(dex_files,
+                        /*only_startup_strings=*/ false,
+                        /*only_non_compiled_methods=*/ true,
+                        &dex_file_string_references,
+                        timings);
+    if (!dex_file_string_references.empty()) {
+      InternStrings(dex_file_string_references, timings);
+    }
+  } else {
+    DCHECK(GetCompilerOptions().IsRequiredAppImage());
+    ResolveConstStrings(dex_files,
+                        /*only_startup_strings=*/ true,
+                        /*only_non_compiled_methods=*/ true,
+                        &dex_file_string_references,
+                        timings);
+    DowngradeUnreferencedStringsToWeakInterns(dex_file_string_references, timings);
   }
 }
 
@@ -1118,7 +1238,13 @@ class ResolveCatchBlockExceptionsClassVisitor : public ClassVisitor {
             << dex_cache->GetDexFile()->GetTypeDescriptorView(exception_type_idx);
         self->ClearException();
       } else {
-        DCHECK(GetClassRoot<mirror::Throwable>(class_linker)->IsAssignableFrom(exception_class));
+        if (!GetClassRoot<mirror::Throwable>(class_linker)->IsAssignableFrom(exception_class)) {
+          // We can encounter non-Throwable exception classes here because verification
+          // runs after this phase. A malformed dex file can cause an exception type
+          // to resolve to a non-Throwable class, which the verifier will subsequently reject.
+          LOG(WARNING) << "Exception class " << exception_class->PrettyDescriptor()
+                       << " is not a subclass of Throwable";
+        }
       }
     }
     exception_types_to_resolve_.clear();
@@ -1278,16 +1404,20 @@ static void AddClassLoaderClasses(/* out */ ImageClassMap* image_classes) {
   // Well known classes have been loaded and shall be added to image classes
   // by the `RecordImageClassesVisitor`. However, there are fields with array
   // types which we need to add to the image classes explicitly.
-  std::pair<ArtField*, ObjPtr<mirror::Class>> class_loader_array_fields[] = {
-      { WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders,
-        WellKnownClasses::java_lang_ClassLoader.Get() },
-      // BaseDexClassLoader.sharedLibraryLoadersAfter has the same array type as above.
-      { WellKnownClasses::dalvik_system_DexPathList_dexElements,
-        WellKnownClasses::dalvik_system_DexPathList__Element.Get() },
-  };
-  for (auto [array_field, component_type] : class_loader_array_fields) {
-    DCHECK(array_field->GetTypeDescriptorView().starts_with('['));
-    DCHECK_EQ(array_field->GetTypeDescriptorView().substr(1u), component_type->GetDescriptorView());
+  std::tuple<ArtField*, ObjPtr<mirror::Class>, ObjPtr<mirror::Class>> class_loader_array_fields[] =
+      {
+          {WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders,
+           WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+           WellKnownClasses::java_lang_ClassLoader.Get()},
+          // BaseDexClassLoader.sharedLibraryLoadersAfter has the same array type as above.
+          {WellKnownClasses::dalvik_system_DexPathList_dexElements,
+           WellKnownClasses::dalvik_system_DexPathList.Get(),
+           WellKnownClasses::dalvik_system_DexPathList__Element.Get()},
+      };
+  for (auto [array_field, declaring_class, component_type] : class_loader_array_fields) {
+    DCHECK(array_field->GetTypeDescriptorView(declaring_class).starts_with('['));
+    DCHECK_EQ(array_field->GetTypeDescriptorView(declaring_class).substr(1u),
+              component_type->GetDescriptorView());
     TypeReference type_ref(&component_type->GetDexFile(), component_type->GetDexTypeIndex());
     image_classes->Add(type_ref, /*array_dim=*/ 1u);
   }
@@ -1312,26 +1442,34 @@ static void VerifyClassLoaderClassesAreImageClasses(/* out */ ImageClassMap* ima
     TypeReference type_ref(&klass->GetDexFile(), klass->GetDexTypeIndex());
     CHECK(image_classes->Contains(type_ref, /*array_dim=*/ 0u));
   }
-  std::pair<ArtField*, ObjPtr<mirror::Class>> class_loader_fields[] = {
-      { WellKnownClasses::dalvik_system_BaseDexClassLoader_pathList,
-        WellKnownClasses::dalvik_system_DexPathList.Get() },
-      { WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders,
-        WellKnownClasses::java_lang_ClassLoader.Get() },
-      { WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoadersAfter,
-        WellKnownClasses::java_lang_ClassLoader.Get() },
-      { WellKnownClasses::dalvik_system_DexFile_cookie,
-        GetClassRoot<mirror::Object>() },
-      { WellKnownClasses::dalvik_system_DexFile_fileName,
-        GetClassRoot<mirror::String>() },
-      { WellKnownClasses::dalvik_system_DexPathList_dexElements,
-        WellKnownClasses::dalvik_system_DexPathList__Element.Get() },
-      { WellKnownClasses::dalvik_system_DexPathList__Element_dexFile,
-        WellKnownClasses::dalvik_system_DexFile.Get() },
-      { WellKnownClasses::java_lang_ClassLoader_parent,
-        WellKnownClasses::java_lang_ClassLoader.Get() },
+  std::tuple<ArtField*, ObjPtr<mirror::Class>, ObjPtr<mirror::Class>> class_loader_fields[] = {
+      {WellKnownClasses::dalvik_system_BaseDexClassLoader_pathList,
+       WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+       WellKnownClasses::dalvik_system_DexPathList.Get()},
+      {WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders,
+       WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+       WellKnownClasses::java_lang_ClassLoader.Get()},
+      {WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoadersAfter,
+       WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+       WellKnownClasses::java_lang_ClassLoader.Get()},
+      {WellKnownClasses::dalvik_system_DexFile_cookie,
+       WellKnownClasses::dalvik_system_DexFile.Get(),
+       GetClassRoot<mirror::Object>()},
+      {WellKnownClasses::dalvik_system_DexFile_fileName,
+       WellKnownClasses::dalvik_system_DexFile.Get(),
+       GetClassRoot<mirror::String>()},
+      {WellKnownClasses::dalvik_system_DexPathList_dexElements,
+       WellKnownClasses::dalvik_system_DexPathList.Get(),
+       WellKnownClasses::dalvik_system_DexPathList__Element.Get()},
+      {WellKnownClasses::dalvik_system_DexPathList__Element_dexFile,
+       WellKnownClasses::dalvik_system_DexPathList__Element.Get(),
+       WellKnownClasses::dalvik_system_DexFile.Get()},
+      {WellKnownClasses::java_lang_ClassLoader_parent,
+       WellKnownClasses::java_lang_ClassLoader.Get(),
+       WellKnownClasses::java_lang_ClassLoader.Get()},
   };
-  for (auto [field, component_type] : class_loader_fields) {
-    std::string_view field_type_descriptor = field->GetTypeDescriptor();
+  for (auto [field, declaring_class, component_type] : class_loader_fields) {
+    std::string_view field_type_descriptor = field->GetTypeDescriptor(declaring_class);
     size_t array_dim = field_type_descriptor.find_first_not_of('[');
     CHECK_NE(array_dim, std::string_view::npos);
     field_type_descriptor.remove_prefix(array_dim);
@@ -1977,16 +2115,8 @@ bool CompilerDriver::FastVerify(jobject jclass_loader,
       ClassStatus status = verified_classes[accessor.GetClassDefIndex()]
           ? ClassStatus::kVerifiedNeedsAccessChecks
           : ClassStatus::kRetryVerificationAtRuntime;
-      if (compiler_only_verifies) {
-        // Just update the compiled_classes_ map. The compiler doesn't need to resolve
-        // the type.
-        ClassReference ref(dex_file, accessor.GetClassDefIndex());
-        const ClassStatus existing = ClassStatus::kNotReady;
-        // Note: when dex files are compiled inidividually, the class may have
-        // been verified in a previous stage. This means this insertion can
-        // fail, but that's OK.
-        compiled_classes_.Insert(ref, existing, status);
-      } else {
+      // The compiler doesn't need to resolve the type for verification.
+      if (!compiler_only_verifies) {
         if (is_generating_image &&
             status == ClassStatus::kVerifiedNeedsAccessChecks &&
             GetCompilerOptions().IsImageClass(TypeReference(dex_file, accessor.GetClassIdx()),
@@ -2003,6 +2133,13 @@ bool CompilerDriver::FastVerify(jobject jclass_loader,
         LoadAndUpdateStatus(accessor, status, class_loader, soa.Self());
       }
 
+      ClassReference ref(dex_file, accessor.GetClassDefIndex());
+      // Update the compiled_classes_ map.
+      // Note: when dex files are compiled inidividually, the class may have
+      // been verified in a previous stage. This means this insertion can
+      // fail, but that's OK.
+      compiled_classes_.Insert(ref, ClassStatus::kNotReady, status);
+
       // Vdex marks class as unverified for two reasons only:
       // 1. It has a hard failure, or
       // 2. One of its method needs lock counting.
@@ -2011,7 +2148,6 @@ bool CompilerDriver::FastVerify(jobject jclass_loader,
       // compiling it, so for simplicity just disable any compilation of methods
       // of these classes.
       if (status == ClassStatus::kRetryVerificationAtRuntime) {
-        ClassReference ref(dex_file, accessor.GetClassDefIndex());
         callbacks->AddUncompilableClass(ref);
       }
     }
@@ -2047,17 +2183,12 @@ void CompilerDriver::Verify(jobject jclass_loader,
 
   {
     TimingLogger::ScopedTiming t("Verify Classes", timings);
-    // Verification updates VerifierDeps and needs to run single-threaded to be deterministic.
-    bool force_determinism = GetCompilerOptions().IsForceDeterminism();
-    ThreadPool* verify_thread_pool =
-        force_determinism ? single_thread_pool_.get() : parallel_thread_pool_.get();
-    size_t verify_thread_count = force_determinism ? 1U : parallel_thread_count_;
     for (const DexFile* dex_file : dex_files) {
       CHECK(dex_file != nullptr);
       VerifyDexFile(jclass_loader,
                     *dex_file,
-                    verify_thread_pool,
-                    verify_thread_count,
+                    parallel_thread_pool_.get(),
+                    parallel_thread_count_,
                     timings);
     }
   }
@@ -2071,6 +2202,7 @@ void CompilerDriver::Verify(jobject jclass_loader,
                                     GetCompilerOptions().GetDexFilesForOatFile());
     }
     Thread::Current()->SetVerifierDeps(nullptr);
+    main_verifier_deps->SortExtraStrings();  // For deterministic output.
   }
 }
 
@@ -2531,7 +2663,7 @@ class InitializeClassVisitor : public CompilationVisitor {
     }
 
     if (!klass->IsInitialized() && (is_boot_image || is_boot_image_extension) &&
-        compiler_options.IsNoPreloadClass(klass)) {
+        compiler_options.IsNoPreloadClass(klass, descriptor)) {
       klass->SetInBootImageAndNotInPreloadedClasses();
     }
 

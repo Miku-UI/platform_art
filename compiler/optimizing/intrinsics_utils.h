@@ -211,9 +211,8 @@ static inline DataType::Type GetVarHandleExpectedValueType(HInvoke* invoke,
   }
 }
 
-static inline ArtField* GetImageVarHandleField(HInvoke* invoke)
+static inline ObjPtr<mirror::FieldVarHandle> GetImageVarHandle(HInvoke* invoke)
     REQUIRES_SHARED(Locks::mutator_lock_) {
-  DCHECK_LE(GetExpectedVarHandleCoordinatesCount(invoke), 1u);
   DCHECK(VarHandleOptimizations(invoke).GetUseKnownImageVarHandle());
   HInstruction* var_handle_instruction = invoke->InputAt(0);
   if (var_handle_instruction->IsNullCheck()) {
@@ -223,14 +222,16 @@ static inline ArtField* GetImageVarHandleField(HInvoke* invoke)
   ArtField* field = var_handle_instruction->AsStaticFieldGet()->GetFieldInfo().GetField();
   DCHECK(field->IsStatic());
   DCHECK(field->IsFinal());
-  DCHECK(var_handle_instruction->InputAt(0)->AsLoadClass()->IsInImage());
-  ObjPtr<mirror::Object> var_handle = field->GetObject(field->GetDeclaringClass());
+  HLoadClass* load_class = var_handle_instruction->AsStaticFieldGet()->GetLoadClass();
+  DCHECK(load_class->IsInImage());
+  ObjPtr<mirror::Object> var_handle =
+      field->GetObject(load_class->GetClass().Get(), load_class->GetClass().Get());
   DCHECK(var_handle->GetClass() ==
          (GetExpectedVarHandleCoordinatesCount(invoke) == 0u
              ? GetClassRoot<mirror::StaticFieldVarHandle>()
              : GetClassRoot<mirror::FieldVarHandle>()));
   static_assert(std::is_base_of_v<mirror::FieldVarHandle, mirror::StaticFieldVarHandle>);
-  return ObjPtr<mirror::FieldVarHandle>::DownCast(var_handle)->GetArtField();
+  return ObjPtr<mirror::FieldVarHandle>::DownCast(var_handle);
 }
 
 }  // namespace art

@@ -45,6 +45,38 @@ class ScopedOverrideDalvikCacheSubDirectory {
 
 class FileUtilsTest : public CommonArtTest {};
 
+TEST_F(FileUtilsTest, PathStartsWith) {
+  EXPECT_TRUE(PathStartsWith("/a/b", "/a"));
+  EXPECT_TRUE(PathStartsWith("/a/b", "/a/"));
+
+  EXPECT_FALSE(PathStartsWith("/a/c", "/a/b"));
+  EXPECT_FALSE(PathStartsWith("/ab", "/a"));
+
+  EXPECT_TRUE(PathStartsWith("/a", "/a"));
+  EXPECT_TRUE(PathStartsWith("/a/", "/a"));
+  EXPECT_TRUE(PathStartsWith("/a", "/a/"));
+
+  EXPECT_TRUE(PathStartsWith("/a", "/"));
+  EXPECT_TRUE(PathStartsWith("/", "/"));
+  EXPECT_FALSE(PathStartsWith("/", "/a"));
+
+  // Empty paths.
+  EXPECT_FALSE(PathStartsWith("", "/a"));
+  EXPECT_FALSE(PathStartsWith("/a", ""));
+
+  // Mixed absolute vs relative paths.
+  EXPECT_FALSE(PathStartsWith("/a", "a"));
+  EXPECT_FALSE(PathStartsWith("a", "/a"));
+
+  // Relative paths.
+  EXPECT_TRUE(PathStartsWith("a/b", "a"));
+  EXPECT_TRUE(PathStartsWith("a/b", "a/"));
+  EXPECT_FALSE(PathStartsWith("a/c", "a/b"));
+  EXPECT_TRUE(PathStartsWith("a", "a"));
+  EXPECT_TRUE(PathStartsWith("a/", "a"));
+  EXPECT_TRUE(PathStartsWith("a", "a/"));
+}
+
 TEST_F(FileUtilsTest, GetDalvikCacheFilename) {
   std::string name;
   std::string error;
@@ -313,6 +345,47 @@ TEST_F(FileUtilsTest, ApexNameFromLocation) {
   EXPECT_EQ("foo", ApexNameFromLocation("/apex/foo/something.jar"));
   EXPECT_EQ("", ApexNameFromLocation("/bar/foo/baz"));
   EXPECT_EQ("", ApexNameFromLocation("/apexx/foo/baz"));
+}
+
+TEST_F(FileUtilsTest, CanonicalizeOrNormalizeDirectory) {
+  EXPECT_EQ("", CanonicalizeOrNormalizeDirectory(""));
+  EXPECT_EQ(".", CanonicalizeOrNormalizeDirectory("foo.jar"));
+  EXPECT_EQ("/", CanonicalizeOrNormalizeDirectory("/foo.jar"));
+  EXPECT_EQ("/system/framework",
+            CanonicalizeOrNormalizeDirectory("/system/framework/foo.jar"));
+  EXPECT_EQ("/system/framework",
+            CanonicalizeOrNormalizeDirectory("/system/./framework/foo.jar"));
+  EXPECT_EQ("/system/framework/",
+            CanonicalizeOrNormalizeDirectory("/system/framework/./foo.jar"));
+  EXPECT_EQ("/data",
+            CanonicalizeOrNormalizeDirectory("/system/framework/../../data/foo.jar"));
+  EXPECT_EQ("/system/framework",
+            CanonicalizeOrNormalizeDirectory("/system/framework/foo.jar!classes2.dex"));
+  EXPECT_EQ("/data",
+            CanonicalizeOrNormalizeDirectory("/system/framework/../../data/foo.jar!1"));
+}
+
+TEST_F(FileUtilsTest, LocationIsOnSystemFramework) {
+  EXPECT_TRUE(LocationIsOnSystemFramework("/system/framework/foo.jar"));
+  EXPECT_TRUE(LocationIsOnSystemFramework("/system/framework/./foo.jar"));
+  EXPECT_TRUE(LocationIsOnSystemFramework("/system/framework/foo.jar!classes2.dex"));
+  EXPECT_FALSE(LocationIsOnSystemFramework("/system/framework/../../data/foo.jar"));
+  EXPECT_FALSE(LocationIsOnSystemFramework("/system/framework/../../data/foo.jar!1"));
+  EXPECT_FALSE(LocationIsOnSystemFramework("/system/framework_extra/foo.jar"));
+}
+
+TEST_F(FileUtilsTest, LocationIsOnApex) {
+  EXPECT_TRUE(LocationIsOnApex("/apex/com.android.art/javalib/core.jar"));
+  EXPECT_TRUE(LocationIsOnApex("/apex/com.android.art@123/javalib/core.jar"));
+  EXPECT_FALSE(LocationIsOnApex("/apex/../data/foo.jar"));
+  EXPECT_FALSE(LocationIsOnApex("/apexx/foo.jar"));
+}
+
+TEST_F(FileUtilsTest, LocationIsOnArtModule) {
+  EXPECT_TRUE(LocationIsOnArtModule("/apex/com.android.art/javalib/core.jar"));
+  EXPECT_TRUE(LocationIsOnArtModule("/apex/com.android.art@123/javalib/core.jar"));
+  EXPECT_FALSE(LocationIsOnArtModule("/apex/com.android.art_other/foo.jar"));
+  EXPECT_FALSE(LocationIsOnArtModule("/apex/com.android.art/../../data/other.jar"));
 }
 
 }  // namespace art

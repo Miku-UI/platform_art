@@ -17,6 +17,7 @@
 #include "intrinsics_arm_vixl.h"
 
 #include "aarch32/constants-aarch32.h"
+#include "aarch32/instructions-aarch32.h"
 #include "aarch32/operands-aarch32.h"
 #include "arch/arm/callee_save_frame_arm.h"
 #include "arch/arm/instruction_set_features_arm.h"
@@ -222,6 +223,41 @@ void IntrinsicCodeGeneratorARMVIXL::VisitFloatFloatToRawIntBits(HInvoke* invoke)
 }
 void IntrinsicCodeGeneratorARMVIXL::VisitFloatIntBitsToFloat(HInvoke* invoke) {
   MoveIntToFP(invoke->GetLocations(), /* is64bit= */ false, GetAssembler());
+}
+
+void IntrinsicLocationsBuilderARMVIXL::VisitIdentityHashCode(HInvoke* invoke) {
+  LocationSummary* locations =
+      LocationSummary::Create(allocator_, invoke, LocationSummary::kCallOnSlowPath, kIntrinsified);
+  locations->SetInAt(0, Location::RequiresCoreRegister());
+  locations->SetOut(Location::RequiresCoreRegister(), Location::kOutputOverlap);
+}
+
+void IntrinsicCodeGeneratorARMVIXL::VisitIdentityHashCode(HInvoke* invoke) {
+  ArmVIXLAssembler* assembler = GetAssembler();
+  LocationSummary* locations = invoke->GetLocations();
+  vixl32::Register obj = RegisterFrom(locations->InAt(0));
+  vixl32::Register out = RegisterFrom(locations->Out());
+
+  UseScratchRegisterScope temps(assembler->GetVIXLAssembler());
+  vixl32::Register lock_word = temps.Acquire();
+
+  // Load monitor field.
+  __ Ldr(lock_word, MemOperand(obj, mirror::Object::MonitorOffset().Int32Value()));
+
+  SlowPathCodeARMVIXL* slow_path =
+      new (codegen_->GetScopedAllocator()) IntrinsicSlowPathARMVIXL(invoke);
+  codegen_->AddSlowPath(slow_path);
+  // Check state.
+  vixl32::Label end;
+  __ And(out, lock_word, LockWord::kStateMaskShifted);
+  __ Lsr(out, out, LockWord::kStateShift);
+  __ Cmp(out, LockWord::kStateHash);
+  __ B(ne, slow_path->GetEntryLabel());
+
+  // Extract hash if lock word is in kStateHash.
+  __ And(out, lock_word, LockWord::kHashMask);
+
+  __ Bind(slow_path->GetExitLabel());
 }
 
 static void CreateIntToIntLocations(ArenaAllocator* allocator, HInvoke* invoke) {
@@ -531,11 +567,7 @@ void IntrinsicLocationsBuilderARMVIXL::VisitStringCompareTo(HInvoke* invoke) {
       kIntrinsified);
   locations->SetInAt(0, Location::RequiresCoreRegister());
   locations->SetInAt(1, Location::RequiresCoreRegister());
-  locations->AddRegisterTemps(3);
-  // Need temporary registers for String compression's feature.
-  if (mirror::kUseStringCompression) {
-    locations->AddTemp(Location::RequiresCoreRegister());
-  }
+  locations->AddCoreRegisterTemps(4);
   locations->SetOut(Location::RequiresCoreRegister(), Location::kOutputOverlap);
 }
 
@@ -561,10 +593,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringCompareTo(HInvoke* invoke) {
   const vixl32::Register temp0 = RegisterFrom(locations->GetTemp(0));
   const vixl32::Register temp1 = RegisterFrom(locations->GetTemp(1));
   const vixl32::Register temp2 = RegisterFrom(locations->GetTemp(2));
-  vixl32::Register temp3;
-  if (mirror::kUseStringCompression) {
-    temp3 = RegisterFrom(locations->GetTemp(3));
-  }
+  vixl32::Register temp3 = RegisterFrom(locations->GetTemp(3));
 
   vixl32::Label end;
   vixl32::Label different_compression;
@@ -588,22 +617,15 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringCompareTo(HInvoke* invoke) {
   __ Subs(out, str, arg);
   __ B(eq, &end);
 
-  if (mirror::kUseStringCompression) {
-    // Load `count` fields of this and argument strings.
-    __ Ldr(temp3, MemOperand(str, count_offset));
-    __ Ldr(temp2, MemOperand(arg, count_offset));
-    // Extract lengths from the `count` fields.
-    __ Lsr(temp0, temp3, 1u);
-    __ Lsr(temp1, temp2, 1u);
-  } else {
-    // Load lengths of this and argument strings.
-    __ Ldr(temp0, MemOperand(str, count_offset));
-    __ Ldr(temp1, MemOperand(arg, count_offset));
-  }
+  // Load `count` fields of this and argument strings.
+  __ Ldr(temp3, MemOperand(str, count_offset));
+  __ Ldr(temp2, MemOperand(arg, count_offset));
+  // Extract lengths from the `count` fields.
+  __ Lsr(temp0, temp3, 1u);
+  __ Lsr(temp1, temp2, 1u);
   // out = length diff.
   __ Subs(out, temp0, temp1);
   // temp0 = min(len(str), len(arg)).
-
   {
     ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
                            2 * kMaxInstructionSizeInBytes,
@@ -614,19 +636,18 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringCompareTo(HInvoke* invoke) {
   }
 
   // Shorter string is empty?
-  // Note that mirror::kUseStringCompression==true introduces lots of instructions,
+  // Note that string compression introduces lots of instructions,
   // which makes &end label far away from this branch and makes it not 'CBZ-encodable'.
-  __ CompareAndBranchIfZero(temp0, &end, mirror::kUseStringCompression);
+  __ CompareAndBranchIfZero(temp0, &end, /* is_far_target= */ true);
 
-  if (mirror::kUseStringCompression) {
-    // Check if both strings using same compression style to use this comparison loop.
-    __ Eors(temp2, temp2, temp3);
-    __ Lsrs(temp2, temp2, 1u);
-    __ B(cs, &different_compression);
-    // For string compression, calculate the number of bytes to compare (not chars).
-    // This could in theory exceed INT32_MAX, so treat temp0 as unsigned.
-    __ Lsls(temp3, temp3, 31u);  // Extract purely the compression flag.
-
+  // Check if both strings are using the same compression style to use this comparison loop.
+  __ Eors(temp2, temp2, temp3);
+  __ Lsrs(temp2, temp2, 1u);
+  __ B(cs, &different_compression);
+  // Calculate the number of bytes to compare (not chars).
+  // This could in theory exceed INT32_MAX, so treat temp0 as unsigned.
+  __ Lsls(temp3, temp3, 31u);  // Extract purely the compression flag.
+  {
     ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
                            2 * kMaxInstructionSizeInBytes,
                            CodeBufferCheckScope::kMaximumSize);
@@ -658,10 +679,7 @@ static void GenerateStringCompareToLoop(ArmVIXLAssembler* assembler,
   const vixl32::Register temp0 = RegisterFrom(locations->GetTemp(0));
   const vixl32::Register temp1 = RegisterFrom(locations->GetTemp(1));
   const vixl32::Register temp2 = RegisterFrom(locations->GetTemp(2));
-  vixl32::Register temp3;
-  if (mirror::kUseStringCompression) {
-    temp3 = RegisterFrom(locations->GetTemp(3));
-  }
+  vixl32::Register temp3 = RegisterFrom(locations->GetTemp(3));
 
   vixl32::Label loop;
   vixl32::Label find_char_diff;
@@ -695,20 +713,13 @@ static void GenerateStringCompareToLoop(ArmVIXLAssembler* assembler,
   __ Cmp(temp_reg, temp2);
   __ B(ne, &find_char_diff_2nd_cmp, /* is_far_target= */ false);
   __ Add(temp1, temp1, char_size * 2);
-  // With string compression, we have compared 8 bytes, otherwise 4 chars.
-  __ Subs(temp0, temp0, (mirror::kUseStringCompression ? 8 : 4));
+  __ Subs(temp0, temp0, 8);  // We have compared 8 bytes.
   __ B(hi, &loop, /* is_far_target= */ false);
   __ B(end);
 
   __ Bind(&find_char_diff_2nd_cmp);
-  if (mirror::kUseStringCompression) {
-    __ Subs(temp0, temp0, 4);  // 4 bytes previously compared.
-    __ B(ls, end, /* is_far_target= */ false);  // Was the second comparison fully beyond the end?
-  } else {
-    // Without string compression, we can start treating temp0 as signed
-    // and rely on the signed comparison below.
-    __ Sub(temp0, temp0, 2);
-  }
+  __ Subs(temp0, temp0, 4);  // 4 bytes previously compared.
+  __ B(ls, end, /* is_far_target= */ false);  // Was the second comparison fully beyond the end?
 
   // Find the single character difference.
   __ Bind(&find_char_diff);
@@ -717,108 +728,87 @@ static void GenerateStringCompareToLoop(ArmVIXLAssembler* assembler,
   __ Rbit(temp1, temp1);
   __ Clz(temp1, temp1);
 
-  // temp0 = number of characters remaining to compare.
-  // (Without string compression, it could be < 1 if a difference is found by the second CMP
-  // in the comparison loop, and after the end of the shorter string data).
-
-  // Without string compression (temp1 >> 4) = character where difference occurs between the last
-  // two words compared, in the interval [0,1].
-  // (0 for low half-word different, 1 for high half-word different).
-  // With string compression, (temp1 << 3) = byte where the difference occurs,
-  // in the interval [0,3].
-
-  // If temp0 <= (temp1 >> (kUseStringCompression ? 3 : 4)), the difference occurs outside
-  // the remaining string data, so just return length diff (out).
-  // The comparison is unsigned for string compression, otherwise signed.
-  __ Cmp(temp0, Operand(temp1, vixl32::LSR, (mirror::kUseStringCompression ? 3 : 4)));
-  __ B((mirror::kUseStringCompression ? ls : le), end, /* is_far_target= */ false);
+  // If the number of bytes remaining <= the byte where the difference occurs (0-3), then
+  // the difference occurs outside the remaining string data, so just return length diff (out).
+  __ Cmp(temp0, Operand(temp1, vixl32::LSR, 3));
+  __ B(ls, end, /* is_far_target= */ false);
 
   // Extract the characters and calculate the difference.
-  if (mirror::kUseStringCompression) {
-    // For compressed strings we need to clear 0x7 from temp1, for uncompressed we need to clear
-    // 0xf. We also need to prepare the character extraction mask `uncompressed ? 0xffffu : 0xffu`.
-    // The compression flag is now in the highest bit of temp3, so let's play some tricks.
-    __ Orr(temp3, temp3, 0xffu << 23);                  // uncompressed ? 0xff800000u : 0x7ff80000u
-    __ Bic(temp1, temp1, Operand(temp3, vixl32::LSR, 31 - 3));  // &= ~(uncompressed ? 0xfu : 0x7u)
-    __ Asr(temp3, temp3, 7u);                           // uncompressed ? 0xffff0000u : 0xff0000u.
-    __ Lsr(temp2, temp2, temp1);                        // Extract second character.
-    __ Lsr(temp3, temp3, 16u);                          // uncompressed ? 0xffffu : 0xffu
-    __ Lsr(out, temp_reg, temp1);                       // Extract first character.
-    __ And(temp2, temp2, temp3);
-    __ And(out, out, temp3);
-  } else {
-    __ Bic(temp1, temp1, 0xf);
-    __ Lsr(temp2, temp2, temp1);
-    __ Lsr(out, temp_reg, temp1);
-    __ Movt(temp2, 0);
-    __ Movt(out, 0);
-  }
+  // For compressed strings we need to clear 0x7 from temp1, for uncompressed we need to clear
+  // 0xf. We also need to prepare the character extraction mask `uncompressed ? 0xffffu : 0xffu`.
+  // The compression flag is now in the highest bit of temp3, so let's play some tricks.
+  __ Orr(temp3, temp3, 0xffu << 23);                  // uncompressed ? 0xff800000u : 0x7ff80000u
+  __ Bic(temp1, temp1, Operand(temp3, vixl32::LSR, 31 - 3));  // &= ~(uncompressed ? 0xfu : 0x7u)
+  __ Asr(temp3, temp3, 7u);                           // uncompressed ? 0xffff0000u : 0xff0000u.
+  __ Lsr(temp2, temp2, temp1);                        // Extract second character.
+  __ Lsr(temp3, temp3, 16u);                          // uncompressed ? 0xffffu : 0xffu
+  __ Lsr(out, temp_reg, temp1);                       // Extract first character.
+  __ And(temp2, temp2, temp3);
+  __ And(out, out, temp3);
 
   __ Sub(out, out, temp2);
   temps.Release(temp_reg);
+  __ B(end);
 
-  if (mirror::kUseStringCompression) {
-    __ B(end);
-    __ Bind(different_compression);
+  __ Bind(different_compression);
 
-    // Comparison for different compression style.
-    const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
-    DCHECK_EQ(c_char_size, 1u);
+  // Comparison for different compression style.
+  const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
+  DCHECK_EQ(c_char_size, 1u);
 
-    // We want to free up the temp3, currently holding `str.count`, for comparison.
-    // So, we move it to the bottom bit of the iteration count `temp0` which we tnen
-    // need to treat as unsigned. Start by freeing the bit with an ADD and continue
-    // further down by a LSRS+SBC which will flip the meaning of the flag but allow
-    // `subs temp0, #2; bhi different_compression_loop` to serve as the loop condition.
-    __ Add(temp0, temp0, temp0);              // Unlike LSL, this ADD is always 16-bit.
-    // `temp1` will hold the compressed data pointer, `temp2` the uncompressed data pointer.
-    __ Mov(temp1, str);
-    __ Mov(temp2, arg);
-    __ Lsrs(temp3, temp3, 1u);                // Continue the move of the compression flag.
-    {
-      ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
-                             3 * kMaxInstructionSizeInBytes,
-                             CodeBufferCheckScope::kMaximumSize);
-      __ itt(cs);                             // Interleave with selection of temp1 and temp2.
-      __ mov(cs, temp1, arg);                 // Preserves flags.
-      __ mov(cs, temp2, str);                 // Preserves flags.
-    }
-    __ Sbc(temp0, temp0, 0);                  // Complete the move of the compression flag.
-
-    // Adjust temp1 and temp2 from string pointers to data pointers.
-    __ Add(temp1, temp1, value_offset);
-    __ Add(temp2, temp2, value_offset);
-
-    vixl32::Label different_compression_loop;
-    vixl32::Label different_compression_diff;
-
-    // Main loop for different compression.
-    temp_reg = temps.Acquire();
-    __ Bind(&different_compression_loop);
-    __ Ldrb(temp_reg, MemOperand(temp1, c_char_size, PostIndex));
-    __ Ldrh(temp3, MemOperand(temp2, char_size, PostIndex));
-    __ Cmp(temp_reg, temp3);
-    __ B(ne, &different_compression_diff, /* is_far_target= */ false);
-    __ Subs(temp0, temp0, 2);
-    __ B(hi, &different_compression_loop, /* is_far_target= */ false);
-    __ B(end);
-
-    // Calculate the difference.
-    __ Bind(&different_compression_diff);
-    __ Sub(out, temp_reg, temp3);
-    temps.Release(temp_reg);
-    // Flip the difference if the `arg` is compressed.
-    // `temp0` contains inverted `str` compression flag, i.e the same as `arg` compression flag.
-    __ Lsrs(temp0, temp0, 1u);
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-
+  // We want to free up the temp3, currently holding `str.count`, for comparison.
+  // So, we move it to the bottom bit of the iteration count `temp0` which we tnen
+  // need to treat as unsigned. Start by freeing the bit with an ADD and continue
+  // further down by a LSRS+SBC which will flip the meaning of the flag but allow
+  // `subs temp0, #2; bhi different_compression_loop` to serve as the loop condition.
+  __ Add(temp0, temp0, temp0);              // Unlike LSL, this ADD is always 16-bit.
+  // `temp1` will hold the compressed data pointer, `temp2` the uncompressed data pointer.
+  __ Mov(temp1, str);
+  __ Mov(temp2, arg);
+  __ Lsrs(temp3, temp3, 1u);                // Continue the move of the compression flag.
+  {
     ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
-                           2 * kMaxInstructionSizeInBytes,
+                           3 * kMaxInstructionSizeInBytes,
                            CodeBufferCheckScope::kMaximumSize);
-    __ it(cc);
-    __ rsb(cc, out, out, 0);
+    __ itt(cs);                             // Interleave with selection of temp1 and temp2.
+    __ mov(cs, temp1, arg);                 // Preserves flags.
+    __ mov(cs, temp2, str);                 // Preserves flags.
   }
+  __ Sbc(temp0, temp0, 0);                  // Complete the move of the compression flag.
+
+  // Adjust temp1 and temp2 from string pointers to data pointers.
+  __ Add(temp1, temp1, value_offset);
+  __ Add(temp2, temp2, value_offset);
+
+  vixl32::Label different_compression_loop;
+  vixl32::Label different_compression_diff;
+
+  // Main loop for different compression.
+  temp_reg = temps.Acquire();
+  __ Bind(&different_compression_loop);
+  __ Ldrb(temp_reg, MemOperand(temp1, c_char_size, PostIndex));
+  __ Ldrh(temp3, MemOperand(temp2, char_size, PostIndex));
+  __ Cmp(temp_reg, temp3);
+  __ B(ne, &different_compression_diff, /* is_far_target= */ false);
+  __ Subs(temp0, temp0, 2);
+  __ B(hi, &different_compression_loop, /* is_far_target= */ false);
+  __ B(end);
+
+  // Calculate the difference.
+  __ Bind(&different_compression_diff);
+  __ Sub(out, temp_reg, temp3);
+  temps.Release(temp_reg);
+  // Flip the difference if the `arg` is compressed.
+  // `temp0` contains inverted `str` compression flag, i.e. the same as `arg` compression flag.
+  __ Lsrs(temp0, temp0, 1u);
+  static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                "Expecting 0=compressed, 1=uncompressed");
+
+  ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
+                         2 * kMaxInstructionSizeInBytes,
+                         CodeBufferCheckScope::kMaximumSize);
+  __ it(cc);
+  __ rsb(cc, out, out, 0);
 }
 
 // The cut off for unrolling the loop in String.equals() intrinsic for const strings.
@@ -855,7 +845,6 @@ void IntrinsicLocationsBuilderARMVIXL::VisitStringEquals(HInvoke* invoke) {
     const_string = GetConstString(invoke->InputAt(1), &const_string_length);
   }
   bool is_compressed =
-      mirror::kUseStringCompression &&
       const_string != nullptr &&
       mirror::String::DexFileStringAllASCII(const_string, const_string_length);
   if (const_string == nullptr || const_string_length > (is_compressed ? 4u : 2u)) {
@@ -932,7 +921,6 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringEquals(HInvoke* invoke) {
     }
   }
   bool is_compressed =
-      mirror::kUseStringCompression &&
       const_string != nullptr &&
       mirror::String::DexFileStringAllASCII(const_string, const_string_length);
 
@@ -985,15 +973,24 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringEquals(HInvoke* invoke) {
       __ B(ne, &return_false, /* is_far_target= */ false);
     }
   } else {
-    // Return true if both strings are empty. Even with string compression `count == 0` means empty.
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-    __ CompareAndBranchIfZero(temp, &return_true, /* is_far_target= */ false);
+    if (const_string != nullptr) {
+      // Do not check for zero length. Zero-length constant string is handled above.
+      // Use the known compression flag for calculating the number of bytes to compare (not chars).
+      if (is_compressed) {
+        __ Lsr(temp, temp, 1u);           // Extract length in bytes.
+      } else {
+        __ Add(temp, temp, -1);           // Clear compression flag to get length in bytes.
+      }
+    } else {
+      // Return true if both strings are empty.
+      // Even with string compression `count == 0` means empty.
+      static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                    "Expecting 0=compressed, 1=uncompressed");
+      __ CompareAndBranchIfZero(temp, &return_true, /* is_far_target= */ false);
 
-    if (mirror::kUseStringCompression) {
-      // For string compression, calculate the number of bytes to compare (not chars).
+      // Calculate the number of bytes to compare (not chars).
       // This could in theory exceed INT32_MAX, so treat temp as unsigned.
-      __ Lsrs(temp, temp, 1u);                        // Extract length and check compression flag.
+      __ Lsrs(temp, temp, 1u);  // Extract length and check compression flag.
       ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
                              2 * kMaxInstructionSizeInBytes,
                              CodeBufferCheckScope::kMaximumSize);
@@ -1015,8 +1012,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringEquals(HInvoke* invoke) {
     __ Add(temp1, temp1, Operand::From(sizeof(uint32_t)));
     __ Cmp(out, temp2);
     __ B(ne, &return_false, /* is_far_target= */ false);
-    // With string compression, we have compared 4 bytes, otherwise 2 chars.
-    __ Subs(temp, temp, mirror::kUseStringCompression ? 4 : 2);
+    __ Subs(temp, temp, 4);  // We have compared 4 bytes.
     __ B(hi, &loop, /* is_far_target= */ false);
   }
 
@@ -2382,7 +2378,7 @@ void IntrinsicLocationsBuilderARMVIXL::VisitStringGetCharsNoCheck(HInvoke* invok
   locations->SetInAt(4, Location::RequiresCoreRegister());
 
   // Temporary registers to store lengths of strings and for calculations.
-  locations->AddRegisterTemps(3);
+  locations->AddCoreRegisterTemps(3);
 }
 
 void IntrinsicCodeGeneratorARMVIXL::VisitStringGetCharsNoCheck(HInvoke* invoke) {
@@ -2427,16 +2423,14 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringGetCharsNoCheck(HInvoke* invoke) 
   UseScratchRegisterScope temps(assembler->GetVIXLAssembler());
   vixl32::Register temp;
   vixl32::Label compressed_string_preloop;
-  if (mirror::kUseStringCompression) {
-    // Location of count in string.
-    const uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
-    temp = temps.Acquire();
-    // String's length.
-    __ Ldr(temp, MemOperand(srcObj, count_offset));
-    __ Tst(temp, 1);
-    temps.Release(temp);
-    __ B(eq, &compressed_string_preloop, /* is_far_target= */ false);
-  }
+  // Location of count in string.
+  const uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
+  temp = temps.Acquire();
+  // Check for compressed string.
+  __ Ldr(temp, MemOperand(srcObj, count_offset));
+  __ Tst(temp, 1);
+  temps.Release(temp);
+  __ B(eq, &compressed_string_preloop, /* is_far_target= */ false);
   __ Add(src_ptr, src_ptr, Operand(srcBegin, vixl32::LSL, 1));
 
   // Do the copy.
@@ -2474,23 +2468,20 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringGetCharsNoCheck(HInvoke* invoke) 
   __ Strh(temp, MemOperand(dst_ptr, char_size, PostIndex));
   temps.Release(temp);
   __ B(gt, &remainder, /* is_far_target= */ false);
+  __ B(final_label);
 
-  if (mirror::kUseStringCompression) {
-    __ B(final_label);
-
-    const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
-    DCHECK_EQ(c_char_size, 1u);
-    // Copy loop for compressed src, copying 1 character (8-bit) to (16-bit) at a time.
-    __ Bind(&compressed_string_preloop);
-    __ Add(src_ptr, src_ptr, srcBegin);
-    __ Bind(&compressed_string_loop);
-    temp = temps.Acquire();
-    __ Ldrb(temp, MemOperand(src_ptr, c_char_size, PostIndex));
-    __ Strh(temp, MemOperand(dst_ptr, char_size, PostIndex));
-    temps.Release(temp);
-    __ Subs(num_chr, num_chr, 1);
-    __ B(gt, &compressed_string_loop, /* is_far_target= */ false);
-  }
+  const size_t c_char_size = DataType::Size(DataType::Type::kInt8);
+  DCHECK_EQ(c_char_size, 1u);
+  // Copy loop for compressed src, copying 1 character (8-bit) to (16-bit) at a time.
+  __ Bind(&compressed_string_preloop);
+  __ Add(src_ptr, src_ptr, srcBegin);
+  __ Bind(&compressed_string_loop);
+  temp = temps.Acquire();
+  __ Ldrb(temp, MemOperand(src_ptr, c_char_size, PostIndex));
+  __ Strh(temp, MemOperand(dst_ptr, char_size, PostIndex));
+  temps.Release(temp);
+  __ Subs(num_chr, num_chr, 1);
+  __ B(gt, &compressed_string_loop, /* is_far_target= */ false);
 
   if (done.IsReferenced()) {
     __ Bind(&done);
@@ -2831,6 +2822,7 @@ static void GenerateIntrinsicGet(HInvoke* invoke,
                                  DataType::Type type,
                                  std::memory_order order,
                                  bool atomic,
+                                 bool unaligned,
                                  vixl32::Register base,
                                  vixl32::Register offset,
                                  Location out,
@@ -2841,6 +2833,14 @@ static void GenerateIntrinsicGet(HInvoke* invoke,
   bool acquire_barrier = seq_cst_barrier || (order == std::memory_order_acquire);
   DCHECK(acquire_barrier || order == std::memory_order_relaxed);
   DCHECK(atomic || order == std::memory_order_relaxed);
+
+  if (kIsDebugBuild && unaligned) {
+    CHECK(!atomic);
+    CHECK(order == std::memory_order_relaxed);
+    CHECK_EQ(type, DataType::Type::kInt64);
+    CHECK(invoke->GetIntrinsic() == Intrinsics::kJdkUnsafeGetLongUnaligned ||
+          invoke->GetIntrinsic() == Intrinsics::kVarHandleGet);
+  }
 
   ArmVIXLAssembler* assembler = codegen->GetAssembler();
   MemOperand address(base);
@@ -2866,7 +2866,12 @@ static void GenerateIntrinsicGet(HInvoke* invoke,
       __ Ldr(RegisterFrom(out), address);
       break;
     case DataType::Type::kInt64: {
-      if (Use64BitExclusiveLoadStore(atomic, codegen)) {
+      if (unaligned) {
+        vixl32::Register tmp = HighRegisterFrom(out);
+        __ Add(tmp, base, offset);
+        __ Ldr(LowRegisterFrom(out), MemOperand(tmp));
+        __ Ldr(HighRegisterFrom(out), MemOperand(tmp, DataType::Size(DataType::Type::kInt32)));
+      } else if (Use64BitExclusiveLoadStore(atomic, codegen)) {
         UseScratchRegisterScope temps(assembler->GetVIXLAssembler());
         if (offset.IsValid()) {
           vixl32::Register temp_reg = temps.Acquire();
@@ -2986,7 +2991,8 @@ static void GenUnsafeGet(HInvoke* invoke,
                          CodeGeneratorARMVIXL* codegen,
                          DataType::Type type,
                          std::memory_order order,
-                         bool atomic) {
+                         bool atomic,
+                         bool unaligned = false) {
   LocationSummary* locations = invoke->GetLocations();
   vixl32::Register base = InputRegisterAt(invoke, 1);     // Object pointer.
   vixl32::Register offset = LowRegisterFrom(locations->InAt(2));  // Long offset, lo part only.
@@ -3001,6 +3007,7 @@ static void GenUnsafeGet(HInvoke* invoke,
                        type,
                        order,
                        atomic,
+                       unaligned,
                        base,
                        offset,
                        out,
@@ -3026,6 +3033,7 @@ static void GenUnsafeGetAbsolute(HInvoke* invoke,
                        type,
                        order,
                        atomic,
+                       /*unaligned=*/ false,
                        address,
                        NoReg,  // No offset.
                        out,
@@ -3134,6 +3142,15 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafeGetAcquire(HInvoke* invoke) {
       invoke, codegen_, DataType::Type::kInt32, std::memory_order_acquire, /*atomic=*/ true);
 }
 
+void IntrinsicLocationsBuilderARMVIXL::VisitJdkUnsafeGetUnaligned(HInvoke* invoke) {
+  CreateUnsafeGetLocations(invoke, codegen_, DataType::Type::kInt32, /*atomic=*/ false);
+}
+
+void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafeGetUnaligned(HInvoke* invoke) {
+  GenUnsafeGet(
+      invoke, codegen_, DataType::Type::kInt32, std::memory_order_relaxed, /*atomic=*/ false);
+}
+
 void IntrinsicLocationsBuilderARMVIXL::VisitJdkUnsafeGetLong(HInvoke* invoke) {
   CreateUnsafeGetLocations(invoke, codegen_, DataType::Type::kInt64, /*atomic=*/ false);
 }
@@ -3159,6 +3176,20 @@ void IntrinsicLocationsBuilderARMVIXL::VisitJdkUnsafeGetLongAcquire(HInvoke* inv
 void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafeGetLongAcquire(HInvoke* invoke) {
   GenUnsafeGet(
       invoke, codegen_, DataType::Type::kInt64, std::memory_order_acquire, /*atomic=*/ true);
+}
+
+void IntrinsicLocationsBuilderARMVIXL::VisitJdkUnsafeGetLongUnaligned(HInvoke* invoke) {
+  CreateUnsafeGetLocations(invoke, codegen_, DataType::Type::kInt64, /*atomic=*/ false);
+}
+
+void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafeGetLongUnaligned(HInvoke* invoke) {
+  GenUnsafeGet(
+      invoke,
+      codegen_,
+      DataType::Type::kInt64,
+      std::memory_order_relaxed,
+      /*atomic=*/ false,
+      /*unaligned=*/ true);
 }
 
 void IntrinsicLocationsBuilderARMVIXL::VisitJdkUnsafeGetReference(HInvoke* invoke) {
@@ -3201,6 +3232,7 @@ static void GenerateIntrinsicSetStore(CodeGeneratorARMVIXL* codegen,
                                       ArmVIXLAssembler* assembler,
                                       DataType::Type type,
                                       bool atomic,
+                                      bool unaligned,
                                       vixl32::MemOperand address,
                                       Location value,
                                       bool seq_cst_barrier,
@@ -3221,7 +3253,15 @@ static void GenerateIntrinsicSetStore(CodeGeneratorARMVIXL* codegen,
       __ Str(RegisterFrom(value), address);
       break;
     case DataType::Type::kInt64:
-      if (Use64BitExclusiveLoadStore(atomic, codegen)) {
+      if (unaligned) {
+        // Using the fact that `address` is plain register storing `base + offset`.
+        DCHECK_EQ(address.GetShiftAmount(), 0u);
+        DCHECK_EQ(address.GetOffsetImmediate(), 0);
+        DCHECK(address.GetOffsetRegister().Is(vixl::aarch32::NoReg));
+        __ Str(LowRegisterFrom(value), address);
+        __ Str(HighRegisterFrom(value),
+               MemOperand(address.GetBaseRegister(), DataType::Size(DataType::Type::kInt32)));
+      } else if (Use64BitExclusiveLoadStore(atomic, codegen)) {
         vixl32::Register lo_tmp = RegisterFrom(maybe_temp);
         vixl32::Register hi_tmp = RegisterFrom(maybe_temp2);
         vixl32::Label loop;
@@ -3286,6 +3326,7 @@ static void GenerateIntrinsicSet(CodeGeneratorARMVIXL* codegen,
                             assembler,
                             type,
                             atomic,
+                            /*unaligned=*/ false,
                             MemOperand(address),
                             value,
                             seq_cst_barrier,
@@ -3298,6 +3339,7 @@ static void GenerateIntrinsicSet(CodeGeneratorARMVIXL* codegen,
                                  DataType::Type type,
                                  std::memory_order order,
                                  bool atomic,
+                                 bool unaligned,
                                  vixl32::Register base,
                                  vixl32::Register offset,
                                  Location value,
@@ -3330,6 +3372,7 @@ static void GenerateIntrinsicSet(CodeGeneratorARMVIXL* codegen,
                             assembler,
                             type,
                             atomic,
+                            unaligned,
                             address,
                             value,
                             seq_cst_barrier,
@@ -3383,7 +3426,14 @@ static void GenUnsafePut(HInvoke* invoke,
                          DataType::Type type,
                          std::memory_order order,
                          bool atomic,
+                         bool unaligned,
                          CodeGeneratorARMVIXL* codegen) {
+  if (kIsDebugBuild && unaligned) {
+    CHECK(!atomic);
+    CHECK(order == std::memory_order_relaxed);
+    CHECK_EQ(type, DataType::Type::kInt64);
+    CHECK_EQ(invoke->GetIntrinsic(), Intrinsics::kJdkUnsafePutLongUnaligned);
+  }
   ArmVIXLAssembler* assembler = codegen->GetAssembler();
 
   LocationSummary* locations = invoke->GetLocations();
@@ -3401,6 +3451,7 @@ static void GenUnsafePut(HInvoke* invoke,
                        type,
                        order,
                        atomic,
+                       unaligned,
                        base,
                        offset,
                        value,
@@ -3468,6 +3519,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitUnsafePutOrderedInt(HInvoke* invoke) {
                DataType::Type::kInt32,
                std::memory_order_release,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3495,6 +3547,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitUnsafePutOrderedObject(HInvoke* invoke)
                DataType::Type::kReference,
                std::memory_order_release,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3523,6 +3576,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitUnsafePutLongOrdered(HInvoke* invoke) {
                DataType::Type::kInt64,
                std::memory_order_release,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3555,6 +3609,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePut(HInvoke* invoke) {
                DataType::Type::kInt32,
                std::memory_order_relaxed,
                /*atomic=*/ false,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3575,6 +3630,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutByte(HInvoke* invoke) {
                DataType::Type::kInt8,
                std::memory_order_relaxed,
                /*atomic=*/ false,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3587,6 +3643,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutVolatile(HInvoke* invoke) {
                DataType::Type::kInt32,
                std::memory_order_seq_cst,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3599,6 +3656,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutRelease(HInvoke* invoke) {
                DataType::Type::kInt32,
                std::memory_order_release,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3611,6 +3669,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutReference(HInvoke* invoke) 
                DataType::Type::kReference,
                std::memory_order_relaxed,
                /*atomic=*/ false,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3623,6 +3682,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutReferenceVolatile(HInvoke* 
                DataType::Type::kReference,
                std::memory_order_seq_cst,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3635,6 +3695,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutReferenceRelease(HInvoke* i
                DataType::Type::kReference,
                std::memory_order_release,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3647,6 +3708,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutLong(HInvoke* invoke) {
                DataType::Type::kInt64,
                std::memory_order_relaxed,
                /*atomic=*/ false,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3659,6 +3721,7 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutLongVolatile(HInvoke* invok
                DataType::Type::kInt64,
                std::memory_order_seq_cst,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
                codegen_);
 }
 
@@ -3671,6 +3734,20 @@ void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutLongRelease(HInvoke* invoke
                DataType::Type::kInt64,
                std::memory_order_release,
                /*atomic=*/ true,
+               /*unaligned=*/ false,
+               codegen_);
+}
+
+void IntrinsicLocationsBuilderARMVIXL::VisitJdkUnsafePutLongUnaligned(HInvoke* invoke) {
+  CreateUnsafePutLocations(invoke, codegen_, DataType::Type::kInt64, /*atomic=*/ false);
+}
+
+void IntrinsicCodeGeneratorARMVIXL::VisitJdkUnsafePutLongUnaligned(HInvoke* invoke) {
+  GenUnsafePut(invoke,
+               DataType::Type::kInt64,
+               std::memory_order_relaxed,
+               /*atomic=*/ false,
+               /*unaligned=*/ true,
                codegen_);
 }
 
@@ -4296,7 +4373,7 @@ static void CreateUnsafeGetAndUpdateLocations(HInvoke* invoke,
       locations->UpdateOut(LocationFrom(r0, r1));
     }
   }
-  locations->AddRegisterTemps(num_temps);
+  locations->AddCoreRegisterTemps(num_temps);
 }
 
 static void GenUnsafeGetAndUpdate(HInvoke* invoke,
@@ -4472,6 +4549,13 @@ class VarHandleSlowPathARMVIXL : public IntrinsicSlowPathARMVIXL {
   void SetGetAndUpdateOp(GetAndUpdateOp get_and_update_op) {
     DCHECK(GetAccessModeTemplate() == mirror::VarHandle::AccessModeTemplate::kGetAndUpdate);
     get_and_update_op_ = get_and_update_op;
+  }
+
+  bool IsPlainAccess() {
+    mirror::VarHandle::AccessMode access_mode =
+        mirror::VarHandle::GetAccessModeByIntrinsic(GetInvoke()->GetIntrinsic());
+    return access_mode == mirror::VarHandle::AccessMode::kGet ||
+           access_mode == mirror::VarHandle::AccessMode::kSet;
   }
 
   void EmitNativeCode(CodeGenerator* codegen_in) override {
@@ -4810,9 +4894,11 @@ static void GenerateVarHandleTarget(HInvoke* invoke,
   if (expected_coordinates_count <= 1u) {
     if (VarHandleOptimizations(invoke).GetUseKnownImageVarHandle()) {
       ScopedObjectAccess soa(Thread::Current());
-      ArtField* target_field = GetImageVarHandleField(invoke);
+      ObjPtr<mirror::FieldVarHandle> var_handle = GetImageVarHandle(invoke);
+      ArtField* target_field = var_handle->GetArtField();
       if (expected_coordinates_count == 0u) {
-        ObjPtr<mirror::Class> declaring_class = target_field->GetDeclaringClass();
+        ObjPtr<mirror::Class> declaring_class =
+            ObjPtr<mirror::StaticFieldVarHandle>::DownCast(var_handle)->GetDeclaringClass();
         if (Runtime::Current()->GetHeap()->ObjectIsInBootImageSpace(declaring_class)) {
           uint32_t boot_image_offset = CodeGenerator::GetBootImageOffset(declaring_class);
           codegen->LoadBootImageRelRoEntry(target.object, boot_image_offset);
@@ -4937,7 +5023,7 @@ static void CreateVarHandleGetLocations(HInvoke* invoke,
     // declaring class (if present) and offset temporary.
     DCHECK_EQ(locations->GetTempCount(),
               (GetExpectedVarHandleCoordinatesCount(invoke) == 0) ? 2u : 1u);
-    locations->AddRegisterTemps(3u - locations->GetTempCount());
+    locations->AddCoreRegisterTemps(3u - locations->GetTempCount());
   }
 }
 
@@ -4948,6 +5034,14 @@ static void GenerateVarHandleGet(HInvoke* invoke,
                                  bool byte_swap = false) {
   DataType::Type type = invoke->GetType();
   DCHECK_NE(type, DataType::Type::kVoid);
+  size_t coordinates_count = GetExpectedVarHandleCoordinatesCount(invoke);
+  // Unaligned access is needed for ByteArrayViewVarHandle only, but the latter uses the main path
+  // in the little-endian case. Hence treating them both as unaligned.
+  bool unaligned = invoke->GetType() == DataType::Type::kInt64 &&
+                   invoke->GetIntrinsic() == Intrinsics::kVarHandleGet &&
+                   coordinates_count == 2;
+  DCHECK_IMPLIES(unaligned, !atomic);
+  DCHECK_IMPLIES(unaligned, order == std::memory_order_relaxed);
 
   LocationSummary* locations = invoke->GetLocations();
   ArmVIXLAssembler* assembler = codegen->GetAssembler();
@@ -5011,6 +5105,7 @@ static void GenerateVarHandleGet(HInvoke* invoke,
                        load_type,
                        order,
                        atomic,
+                       unaligned,
                        target.object,
                        target.offset,
                        loaded_value,
@@ -5090,7 +5185,7 @@ static void CreateVarHandleSetLocations(HInvoke* invoke,
       size_t temps_needed = has_reverse_bytes_slow_path
           ? 4u
           : ((value_type == DataType::Type::kFloat64) ? 3u : 2u);
-      locations->AddRegisterTemps(temps_needed - locations->GetTempCount());
+      locations->AddCoreRegisterTemps(temps_needed - locations->GetTempCount());
     } else if (has_reverse_bytes_slow_path) {
       // We need 2 temps for the value with reversed bytes in the byte array view slow path.
       // We can reuse the offset temporary.
@@ -5107,6 +5202,15 @@ static void GenerateVarHandleSet(HInvoke* invoke,
                                  bool byte_swap = false) {
   uint32_t value_index = invoke->GetNumberOfArguments() - 1;
   DataType::Type value_type = GetDataTypeFromShorty(invoke, value_index);
+  size_t coordinates_count = GetExpectedVarHandleCoordinatesCount(invoke);
+  // Unaligned access is needed for ByteArrayViewVarHandle only, but the latter uses the main path
+  // in the little-endian and zero-bit pattern big-endian cases. Hence treating them both as
+  // unaligned.
+  bool unaligned = value_type == DataType::Type::kInt64 &&
+                   invoke->GetIntrinsic() == Intrinsics::kVarHandleSet &&
+                   coordinates_count == 2;
+  DCHECK_IMPLIES(unaligned, !atomic);
+  DCHECK_IMPLIES(unaligned, order == std::memory_order_relaxed);
 
   ArmVIXLAssembler* assembler = codegen->GetAssembler();
   LocationSummary* locations = invoke->GetLocations();
@@ -5179,6 +5283,7 @@ static void GenerateVarHandleSet(HInvoke* invoke,
                        value_type,
                        order,
                        atomic,
+                       unaligned,
                        target.object,
                        target.offset,
                        value,
@@ -5281,7 +5386,7 @@ static void CreateVarHandleCompareAndSetOrExchangeLocations(HInvoke* invoke,
     size_t temps_needed = (value_type == DataType::Type::kFloat64)
         ? (return_success ? 5u : 7u)
         : (return_success ? 3u : 4u);
-    locations->AddRegisterTemps(temps_needed - locations->GetTempCount());
+    locations->AddCoreRegisterTemps(temps_needed - locations->GetTempCount());
   } else if (GetExpectedVarHandleCoordinatesCount(invoke) == 2u) {
     // Add temps for the byte-reversed `expected` and `new_value` in the byte array view slow path.
     DCHECK_EQ(locations->GetTempCount(), 1u);
@@ -5289,7 +5394,7 @@ static void CreateVarHandleCompareAndSetOrExchangeLocations(HInvoke* invoke,
       // We would ideally add 4 temps for Int64 but that would simply run out of registers,
       // so we instead need to reverse bytes in actual arguments and undo it at the end.
     } else {
-      locations->AddRegisterTemps(2u);
+      locations->AddCoreRegisterTemps(2u);
     }
   }
   if (value_type == DataType::Type::kReference && codegen->EmitReadBarrier()) {
@@ -5602,7 +5707,7 @@ static void CreateVarHandleGetAndUpdateLocations(HInvoke* invoke,
     if (DataType::IsFloatingPointType(value_type)) {
       // Add temps needed to do the GenerateGetAndUpdate() with core registers.
       size_t temps_needed = (value_type == DataType::Type::kFloat64) ? 5u : 3u;
-      locations->AddRegisterTemps(temps_needed - locations->GetTempCount());
+      locations->AddCoreRegisterTemps(temps_needed - locations->GetTempCount());
     } else if (value_type == DataType::Type::kReference && codegen->EmitNonBakerReadBarrier()) {
       // We need to preserve the declaring class (if present) and offset for read barrier
       // slow paths, so we must use a separate temporary for the exclusive store result.
@@ -5610,7 +5715,7 @@ static void CreateVarHandleGetAndUpdateLocations(HInvoke* invoke,
     } else if (GetExpectedVarHandleCoordinatesCount(invoke) == 2u) {
       // Add temps for the byte-reversed `arg` in the byte array view slow path.
       DCHECK_EQ(locations->GetTempCount(), 1u);
-      locations->AddRegisterTemps((value_type == DataType::Type::kInt64) ? 2u : 1u);
+      locations->AddCoreRegisterTemps((value_type == DataType::Type::kInt64) ? 2u : 1u);
     }
   } else {
     // We need temporaries for the new value and exclusive store result.
@@ -5625,7 +5730,7 @@ static void CreateVarHandleGetAndUpdateLocations(HInvoke* invoke,
         temps_needed += 1u;
       }
     }
-    locations->AddRegisterTemps(temps_needed - locations->GetTempCount());
+    locations->AddCoreRegisterTemps(temps_needed - locations->GetTempCount());
     if (DataType::IsFloatingPointType(value_type)) {
       // Note: This shall allocate a D register. There is no way to request an S register.
       locations->AddTemp(Location::RequiresFpuRegister());
@@ -6052,10 +6157,13 @@ void VarHandleSlowPathARMVIXL::EmitByteArrayViewCode(CodeGenerator* codegen_in) 
     // Construct the target.
     __ Add(target.offset, index, data_offset.Int32Value());  // Note: `temp` cannot be used below.
 
-    // Alignment check. For unaligned access, go to the runtime.
-    DCHECK(IsPowerOfTwo(size));
-    __ Tst(target.offset, dchecked_integral_cast<int32_t>(size - 1u));
-    __ B(ne, GetEntryLabel());
+    // Fast path handles unaligned plain accesses.
+    if (!IsPlainAccess()) {
+      // Alignment check. For unaligned access, go to the runtime.
+      DCHECK(IsPowerOfTwo(size));
+      __ Tst(target.offset, dchecked_integral_cast<int32_t>(size - 1u));
+      __ B(ne, GetEntryLabel());
+    }
 
     // Byte order check. For native byte order return to the main path.
     if (access_mode_template == mirror::VarHandle::AccessModeTemplate::kSet) {

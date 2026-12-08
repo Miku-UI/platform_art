@@ -15,6 +15,7 @@
  */
 
 #include "jni_internal.h"
+#include "com_android_art_rw_flags.h"
 
 #include "android-base/stringprintf.h"
 
@@ -273,7 +274,9 @@ class JniInternalTest : public CommonRuntimeTest {
       EXPECT_EQ(field, nullptr);
       check_jni_abort_catcher.Check("ToReflectedField received NULL jclass");
     } else {
-      EXPECT_NE(field, nullptr);
+      // With offset JNI IDs, we cannot support null class even when check_jni is false.
+      // So we now return nullptr.
+      EXPECT_EQ(field, nullptr);
     }
 
     field = env_->ToReflectedField(c, nullptr, JNI_FALSE);
@@ -779,6 +782,33 @@ TEST_F(JniInternalTest, GetStaticFieldID) {
   GetStaticFieldIdBadArgumentTest(true);
 }
 
+TEST_F(JniInternalTest, GetStaticFieldID_NonMoving) {
+  jclass c = env_->FindClass("java/lang/String");
+  ASSERT_NE(c, nullptr);
+  jfieldID fid = env_->GetStaticFieldID(c, "CASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;");
+  ASSERT_NE(fid, nullptr);
+
+  ScopedObjectAccess soa(Thread::Current());
+
+  ObjPtr<mirror::Class> klass = soa.Decode<mirror::Class>(c);
+  auto [cls, field] = jni::DecodeArtField(fid, klass);
+  if (com::android::art::rw::flags::jfield_id_change() &&
+      jni::CanEncodeAsDirectFieldPointer(klass, field) &&
+      Runtime::Current()->GetJniIdType() != JniIdType::kIndices) {
+    EXPECT_TRUE(jni::IsDirectFieldPointer(fid));
+    uintptr_t untagged_fid_val = jni::DecodeDirectFieldPointer(fid);
+    uintptr_t klass_start = reinterpret_cast<uintptr_t>(klass.Ptr());
+    uintptr_t klass_end = klass_start + klass->SizeOf();
+    EXPECT_GE(untagged_fid_val, klass_start);
+    EXPECT_LT(untagged_fid_val, klass_end);
+  } else {
+    EXPECT_FALSE(jni::IsDirectFieldPointer(fid));
+  }
+
+  jobject obj = env_->GetStaticObjectField(c, fid);
+  EXPECT_NE(obj, nullptr);
+}
+
 TEST_F(JniInternalTest, GetMethodID) {
   jclass jlobject = env_->FindClass("java/lang/Object");
   jclass jlstring = env_->FindClass("java/lang/String");
@@ -961,16 +991,12 @@ TEST_F(JniInternalTest, FromReflectedField_ToReflectedField) {
   ASSERT_NE(fid2, nullptr);
   // Make sure we can actually use it.
   jstring s = env_->NewStringUTF("poop");
-  if (mirror::kUseStringCompression) {
-    ASSERT_EQ(mirror::String::GetFlaggedCount(4, /* compressible= */ true),
-              env_->GetIntField(s, fid2));
-    // Create incompressible string
-    jstring s_16 = env_->NewStringUTF("\u0444\u0444");
-    ASSERT_EQ(mirror::String::GetFlaggedCount(2, /* compressible= */ false),
-              env_->GetIntField(s_16, fid2));
-  } else {
-    ASSERT_EQ(4, env_->GetIntField(s, fid2));
-  }
+  ASSERT_EQ(mirror::String::GetFlaggedCount(4, /* compressible= */ true),
+            env_->GetIntField(s, fid2));
+  // Create incompressible string
+  jstring s_16 = env_->NewStringUTF("\u0444\u0444");
+  ASSERT_EQ(mirror::String::GetFlaggedCount(2, /* compressible= */ false),
+            env_->GetIntField(s_16, fid2));
   // Bad arguments.
   GetFromReflectedField_ToReflectedFieldBadArgumentTest(false);
   GetFromReflectedField_ToReflectedFieldBadArgumentTest(true);
@@ -1829,7 +1855,7 @@ TEST_F(JniInternalTest, GetStringChars_ReleaseStringChars) {
 
   jboolean is_copy = JNI_FALSE;
   chars = env_->GetStringChars(s, &is_copy);
-  if (Runtime::Current()->GetHeap()->IsMovableObject(s_m)) {
+  if (Runtime::Current()->GetHeap()->ObjectMayMove(s_m)) {
     EXPECT_EQ(JNI_TRUE, is_copy);
   } else {
     EXPECT_EQ(JNI_FALSE, is_copy);
@@ -1857,12 +1883,8 @@ TEST_F(JniInternalTest, GetStringCritical_ReleaseStringCritical) {
 
   jboolean is_copy = JNI_TRUE;
   chars = env_->GetStringCritical(s, &is_copy);
-  if (mirror::kUseStringCompression) {
-    // is_copy has to be JNI_TRUE because "hello" is all-ASCII
-    EXPECT_EQ(JNI_TRUE, is_copy);
-  } else {
-    EXPECT_EQ(JNI_FALSE, is_copy);
-  }
+  // is_copy has to be JNI_TRUE because "hello" is all-ASCII
+  EXPECT_EQ(JNI_TRUE, is_copy);
   EXPECT_EQ(expected[0], chars[0]);
   EXPECT_EQ(expected[1], chars[1]);
   EXPECT_EQ(expected[2], chars[2]);
@@ -1870,15 +1892,14 @@ TEST_F(JniInternalTest, GetStringCritical_ReleaseStringCritical) {
   EXPECT_EQ(expected[4], chars[4]);
   env_->ReleaseStringCritical(s, chars);
 
-  if (mirror::kUseStringCompression) {
-    // is_copy has to be JNI_FALSE because "\xed\xa0\x81\xed\xb0\x80" is incompressible
-    jboolean is_copy_16 = JNI_TRUE;
-    jstring s_16 = env_->NewStringUTF("\xed\xa0\x81\xed\xb0\x80");
-    chars = env_->GetStringCritical(s_16, &is_copy_16);
-    EXPECT_EQ(2, env_->GetStringLength(s_16));
-    EXPECT_EQ(4, env_->GetStringUTFLength(s_16));
-    env_->ReleaseStringCritical(s_16, chars);
-  }
+  // is_copy has to be JNI_FALSE because "\xed\xa0\x81\xed\xb0\x80" is incompressible
+  jboolean is_copy_16 = JNI_TRUE;
+  jstring s_16 = env_->NewStringUTF("\xed\xa0\x81\xed\xb0\x80");
+  chars = env_->GetStringCritical(s_16, &is_copy_16);
+  EXPECT_EQ(JNI_FALSE, is_copy_16);
+  EXPECT_EQ(2, env_->GetStringLength(s_16));
+  EXPECT_EQ(4, env_->GetStringUTFLength(s_16));
+  env_->ReleaseStringCritical(s_16, chars);
 }
 
 TEST_F(JniInternalTest, GetObjectArrayElement_SetObjectArrayElement) {
@@ -2020,6 +2041,34 @@ TEST_F(JniInternalTest, GetPrimitiveField_SetPrimitiveField_Subclass) {
   TEST_PRIMITIVE_FIELD_FOR_CLASS("AllFieldsSub");
 }
 
+#define TEST_VOLATILE_PRIMITIVE_FIELD_FOR_CLASS(cname) \
+  do {  \
+    Thread::Current()->TransitionFromSuspendedToRunnable(); \
+    LoadDex("AllFields"); \
+    bool started = runtime_->Start(); \
+    ASSERT_TRUE(started); \
+    jclass c = env_->FindClass(cname); \
+    ASSERT_NE(c, nullptr); \
+    \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_EQ, Boolean, "sVolatileZ", "Z", JNI_TRUE, JNI_FALSE); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_EQ, Byte, "sVolatileB", "B", 1, 2); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_EQ, Char, "sVolatileC", "C", 'a', 'b'); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_DOUBLE_EQ, Double, "sVolatileD", "D", 1.0, 2.0); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_FLOAT_EQ, Float, "sVolatileF", "F", 1.0, 2.0); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_EQ, Int, "sVolatileI", "I", 1, 2); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_EQ, Long, "sVolatileJ", "J", 1, 2); \
+    EXPECT_STATIC_PRIMITIVE_FIELD(EXPECT_EQ, Short, "sVolatileS", "S", 1, 2); \
+  } while (false)
+
+TEST_F(JniInternalTest, GetPrimitiveField_SetPrimitiveField_Volatile) {
+  TEST_VOLATILE_PRIMITIVE_FIELD_FOR_CLASS("AllFields");
+}
+
+TEST_F(JniInternalTest, GetPrimitiveField_SetPrimitiveField_Volatile_Subclass) {
+  TEST_VOLATILE_PRIMITIVE_FIELD_FOR_CLASS("AllFieldsSub");
+}
+
+
 #define EXPECT_UNRELATED_FIELD_FAILURE(type, field_name, sig, value1) \
   do { \
     jfieldID fid = env_->GetStaticFieldID(c, field_name, sig); \
@@ -2079,10 +2128,18 @@ TEST_F(JniInternalTest, GetField_SetField_unrelated) {
     env_->SetStaticObjectField(c, s_fid, s2); \
     ASSERT_TRUE(env_->IsSameObject(s2, env_->GetStaticObjectField(c, s_fid))); \
     \
+    /* Test setting static object field to null */ \
+    env_->SetStaticObjectField(c, s_fid, nullptr); \
+    ASSERT_TRUE(env_->IsSameObject(nullptr, env_->GetStaticObjectField(c, s_fid))); \
+    \
     env_->SetObjectField(o, i_fid, s1); \
     ASSERT_TRUE(env_->IsSameObject(s1, env_->GetObjectField(o, i_fid))); \
     env_->SetObjectField(o, i_fid, s2); \
     ASSERT_TRUE(env_->IsSameObject(s2, env_->GetObjectField(o, i_fid))); \
+    \
+    /* Test setting instance object field to null (exercises fast path with null) */ \
+    env_->SetObjectField(o, i_fid, nullptr); \
+    ASSERT_TRUE(env_->IsSameObject(nullptr, env_->GetObjectField(o, i_fid))); \
   } while (false)
 
 TEST_F(JniInternalTest, GetObjectField_SetObjectField) {

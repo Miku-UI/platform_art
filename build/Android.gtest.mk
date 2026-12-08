@@ -45,8 +45,14 @@ my_files += \
   $(foreach jar,$(CORE_IMG_JARS),\
     $(OUT_DIR)/soong/dexpreopt_$(TARGET_ARCH)/dex_artjars_input/$(jar).jar:apex/com.android.art/javalib/$(jar).jar) \
   $(OUT_DIR)/soong/dexpreopt_$(TARGET_ARCH)/dex_artjars_input/conscrypt.jar:apex/com.android.conscrypt/javalib/conscrypt.jar\
-  $(OUT_DIR)/soong/dexpreopt_$(TARGET_ARCH)/dex_artjars_input/core-icu4j.jar:apex/com.android.i18n/javalib/core-icu4j.jar \
-  $(icu_data_file):com.android.i18n/etc/icu/$(notdir $(icu_data_file))
+  $(OUT_DIR)/soong/dexpreopt_$(TARGET_ARCH)/dex_artjars_input/core-icu4j.jar:apex/com.android.i18n/javalib/core-icu4j.jar
+
+# icu_data_file might be empty in reduced manifest checkouts (e.g. master-art)
+# where external/icu is not present. Guard it to avoid adding malformed
+# entries (like ':com.android.i18n/... ') to my_files.
+ifneq ($(icu_data_file),)
+my_files += $(icu_data_file):com.android.i18n/etc/icu/$(notdir $(icu_data_file))
+endif
 
 # Create phony module that will copy all the data files into testcases directory.
 # For now, this copies everything to "out/host/linux-x86/" subdirectory, since it
@@ -194,6 +200,12 @@ ifneq ($(ART_TEST_ANDROID_TZDATA_ROOT),)
   ART_GTEST_TARGET_ANDROID_TZDATA_ROOT := $(ART_TEST_ANDROID_TZDATA_ROOT)
 endif
 
+ifeq ($(SOONG_ONLY),true)
+  gtest_deps_jars := test-art-host-boot-image-jars
+else
+  gtest_deps_jars := $(HOST_BOOT_IMAGE_JARS)
+endif
+
 # Define make rules for a host gtests.
 # $(1): gtest name - the name of the test we're building such as leb128_test.
 # $(2): path relative to $OUT to the test binary
@@ -210,7 +222,7 @@ define define-art-gtest-rule-host
   gtest_deps := $$(ART_HOST_DEX_DEPENDENCIES) \
     $$(ART_TEST_HOST_GTEST_DEPENDENCIES) \
     $$(HOST_OUT)/$$(I18N_APEX)/timestamp \
-    $$(HOST_BOOT_IMAGE_JARS) \
+    $$(gtest_deps_jars) \
     $$($(3)ART_HOST_OUT_SHARED_LIBRARIES)/libicu_jni$$(ART_HOST_SHLIB_EXTENSION) \
     $$($(3)ART_HOST_OUT_SHARED_LIBRARIES)/libjavacore$$(ART_HOST_SHLIB_EXTENSION) \
     $$($(3)ART_HOST_OUT_SHARED_LIBRARIES)/libopenjdkd$$(ART_HOST_SHLIB_EXTENSION) \

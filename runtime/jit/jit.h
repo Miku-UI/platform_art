@@ -211,7 +211,8 @@ class Jit {
                             bool dynamic_instrumentation = false)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
-  void VisitRoots(RootVisitor* visitor);
+  void VisitRoots(RootVisitor* visitor, VisitRootFlags flags)
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_);
 
   const JitCodeCache* GetCodeCache() const {
     return code_cache_;
@@ -414,7 +415,9 @@ class Jit {
     // Check for java debuggable here, as we can change to java debuggable and back. For example,
     // when a precise method trace is requested we move to java debuggable and transition back
     // once tracing is stopped.
-    return use_fast_compiler_ && !Runtime::Current()->IsJavaDebuggable();
+    return (use_fast_compiler_
+            || options_->UseFastCompilerOnly())
+        && !Runtime::Current()->IsJavaDebuggable();
   }
   static uint16_t GetInitialHotnessThreshold();
 

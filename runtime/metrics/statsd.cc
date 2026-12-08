@@ -214,6 +214,18 @@ constexpr std::optional<int32_t> EncodeDatumId(DatumId datum_id) {
     case DatumId::kAppStaticFinalFieldOverwrite:
       return std::make_optional(
           statsd::ART_DATUM_DELTA_REPORTED__KIND__ART_DATUM_DELTA_APP_STATIC_FINAL_FIELD_OVERWRITE_COUNT);
+    case DatumId::kStableFieldOverwrite:
+      return std::make_optional(
+          statsd::ART_DATUM_DELTA_REPORTED__KIND__ART_DATUM_DELTA_STABLE_FIELD_OVERWRITE);
+    case DatumId::kSynchronizationOnValueClass:
+      return std::make_optional(
+          statsd::ART_DATUM_DELTA_REPORTED__KIND__ART_DATUM_DELTA_SYNCHRONIZATION_ON_VALUE_CLASS);
+    case DatumId::kHiddenApiExemptionsOverwrite:
+      return std::make_optional(
+          statsd::ART_DATUM_DELTA_REPORTED__KIND__ART_DATUM_DELTA_HIDDEN_API_EXEMPTIONS_OVERWRITE);
+    case DatumId::kSpecialStaticFinalFieldOverwrite:
+      return std::make_optional(
+          statsd::ART_DATUM_DELTA_REPORTED__KIND__ART_DATUM_DELTA_SPECIAL_STATIC_FINAL_OVERWRITE_COUNT);
   }
 }
 
@@ -308,6 +320,8 @@ constexpr int32_t EncodeCompilationReason(CompilationReason reason) {
       return statsd::ART_DATUM_REPORTED__COMPILATION_REASON__ART_COMPILATION_REASON_DEF_DEXOPT;
     case CompilationReason::kPostUr:
       return statsd::ART_DATUM_REPORTED__COMPILATION_REASON__ART_COMPILATION_REASON_POST_UR;
+    case CompilationReason::kAbOtaSync:
+      return statsd::ART_DATUM_REPORTED__COMPILATION_REASON__ART_COMPILATION_REASON_AB_OTA_SYNC;
   }
 }
 

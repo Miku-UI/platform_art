@@ -638,17 +638,29 @@ public class Main {
   /// CHECK:     IntermediateAddress
   /// CHECK:     ArrayGet
   /// CHECK:     LessThanOrEqual
-  /// CHECK:     Select
+  /// CHECK:     Sub
+  /// CHECK:     Shl
   /// CHECK:     IntermediateAddress
   /// CHECK:     ArraySet
   /// CHECK:     Add
 
-  /// CHECK-START-{ARM,ARM64}: void Main.testNoSelfDependantSchedNode(int) scheduler (after)
+  /// CHECK-START-ARM: void Main.testNoSelfDependantSchedNode(int) scheduler (after)
   /// CHECK:     IntermediateAddress
   /// CHECK:     ArrayGet
-  /// CHECK:     IntermediateAddress
   /// CHECK:     LessThanOrEqual
-  /// CHECK:     Select
+  /// CHECK:     Sub
+  /// CHECK:     IntermediateAddress
+  /// CHECK:     Shl
+  /// CHECK:     ArraySet
+  /// CHECK:     Add
+
+  /// CHECK-START-ARM64: void Main.testNoSelfDependantSchedNode(int) scheduler (after)
+  /// CHECK:     IntermediateAddress
+  /// CHECK:     ArrayGet
+  /// CHECK:     LessThanOrEqual
+  /// CHECK:     IntermediateAddress
+  /// CHECK:     Sub
+  /// CHECK:     Shl
   /// CHECK:     ArraySet
   /// CHECK:     Add
   //

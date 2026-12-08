@@ -51,7 +51,7 @@
 #include "mirror/class-alloc-inl.h"
 #include "mirror/class.h"
 #include "mirror/executable-inl.h"
-#include "mirror/field.h"
+#include "mirror/field-inl.h"
 #include "mirror/method.h"
 #include "mirror/object-inl.h"
 #include "mirror/object_array-alloc-inl.h"
@@ -217,11 +217,14 @@ static std::function<hiddenapi::AccessContext()> GetHiddenapiAccessContextFuncti
 }
 
 template<typename T>
-static ALWAYS_INLINE bool ShouldDenyAccessToMember(T* member, ShadowFrame* frame)
+static ALWAYS_INLINE bool ShouldDenyAccessToMember(Handle<mirror::Class> declaring_class,
+                                                   T* member,
+                                                   ShadowFrame* frame)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   // All uses in this file are from reflection
   constexpr hiddenapi::AccessMethod kAccessMethod = hiddenapi::AccessMethod::kReflection;
-  return hiddenapi::ShouldDenyAccessToMember(member,
+  return hiddenapi::ShouldDenyAccessToMember(declaring_class,
+                                             member,
                                              GetHiddenapiAccessContextFunction(frame),
                                              kAccessMethod);
 }
@@ -326,7 +329,7 @@ void UnstartedRuntime::UnstartedClassNewInstance(
   auto* cl = runtime->GetClassLinker();
   if (cl->EnsureInitialized(self, h_klass, true, true)) {
     ArtMethod* cons = h_klass->FindConstructor("()V", cl->GetImagePointerSize());
-    if (cons != nullptr && ShouldDenyAccessToMember(cons, shadow_frame)) {
+    if (cons != nullptr && ShouldDenyAccessToMember(h_klass, cons, shadow_frame)) {
       cons = nullptr;
     }
     if (cons != nullptr) {
@@ -358,12 +361,14 @@ void UnstartedRuntime::UnstartedClassGetDeclaredField(
   ObjPtr<mirror::String> name2 = shadow_frame->GetVRegReference(arg_offset + 1)->AsString();
   ArtField* found = nullptr;
   for (ArtField& field : klass->GetFields()) {
-    if (name2->Equals(field.GetName())) {
+    if (field.IsValid() && name2->Equals(field.GetName(klass))) {
       found = &field;
       break;
     }
   }
-  if (found != nullptr && ShouldDenyAccessToMember(found, shadow_frame)) {
+  StackHandleScope<1> hs(self);
+  Handle<mirror::Class> declaring_class = hs.NewHandle(klass);
+  if (found != nullptr && ShouldDenyAccessToMember(declaring_class, found, shadow_frame)) {
     found = nullptr;
   }
   if (found == nullptr) {
@@ -372,7 +377,8 @@ void UnstartedRuntime::UnstartedClassGetDeclaredField(
                            klass->PrettyDescriptor().c_str());
     return;
   }
-  ObjPtr<mirror::Field> field = mirror::Field::CreateFromArtField(self, found, true);
+  ObjPtr<mirror::Field> field =
+      mirror::Field::CreateFromArtField(self, declaring_class, found, true);
   result->SetL(field);
 }
 
@@ -404,7 +410,9 @@ void UnstartedRuntime::UnstartedClassGetPublicDeclaredFields(
 void UnstartedRuntime::UnstartedClassGetDeclaredMethod(
     Thread* self, ShadowFrame* shadow_frame, JValue* result, size_t arg_offset) {
   // Special managed code cut-out to allow method lookup in a un-started runtime.
-  ObjPtr<mirror::Class> klass = shadow_frame->GetVRegReference(arg_offset)->AsClass();
+  StackHandleScope<1> hs(self);
+  Handle<mirror::Class> klass(hs.NewHandle(
+      reinterpret_cast<mirror::Class*>(shadow_frame->GetVRegReference(arg_offset))));
   if (klass == nullptr) {
     ThrowNullPointerExceptionForMethodAccess(shadow_frame->GetMethod(), InvokeType::kVirtual);
     return;
@@ -416,10 +424,10 @@ void UnstartedRuntime::UnstartedClassGetDeclaredMethod(
   auto fn_hiddenapi_access_context = GetHiddenapiAccessContextFunction(shadow_frame);
   ObjPtr<mirror::Method> method = (pointer_size == PointerSize::k64)
       ? mirror::Class::GetDeclaredMethodInternal<PointerSize::k64>(
-            self, klass, name, args, fn_hiddenapi_access_context)
+            self, klass.Get(), name, args, fn_hiddenapi_access_context)
       : mirror::Class::GetDeclaredMethodInternal<PointerSize::k32>(
-            self, klass, name, args, fn_hiddenapi_access_context);
-  if (method != nullptr && ShouldDenyAccessToMember(method->GetArtMethod(), shadow_frame)) {
+            self, klass.Get(), name, args, fn_hiddenapi_access_context);
+  if (method != nullptr && ShouldDenyAccessToMember(klass, method->GetArtMethod(), shadow_frame)) {
     method = nullptr;
   }
   result->SetL(method);
@@ -428,7 +436,9 @@ void UnstartedRuntime::UnstartedClassGetDeclaredMethod(
 // Special managed code cut-out to allow constructor lookup in a un-started runtime.
 void UnstartedRuntime::UnstartedClassGetDeclaredConstructor(
     Thread* self, ShadowFrame* shadow_frame, JValue* result, size_t arg_offset) {
-  ObjPtr<mirror::Class> klass = shadow_frame->GetVRegReference(arg_offset)->AsClass();
+  StackHandleScope<1> hs(self);
+  Handle<mirror::Class> klass(hs.NewHandle(
+      reinterpret_cast<mirror::Class*>(shadow_frame->GetVRegReference(arg_offset))));
   if (klass == nullptr) {
     ThrowNullPointerExceptionForMethodAccess(shadow_frame->GetMethod(), InvokeType::kVirtual);
     return;
@@ -437,10 +447,10 @@ void UnstartedRuntime::UnstartedClassGetDeclaredConstructor(
       shadow_frame->GetVRegReference(arg_offset + 1)->AsObjectArray<mirror::Class>();
   PointerSize pointer_size = Runtime::Current()->GetClassLinker()->GetImagePointerSize();
   ObjPtr<mirror::Constructor> constructor = (pointer_size == PointerSize::k64)
-      ? mirror::Class::GetDeclaredConstructorInternal<PointerSize::k64>(self, klass, args)
-      : mirror::Class::GetDeclaredConstructorInternal<PointerSize::k32>(self, klass, args);
+      ? mirror::Class::GetDeclaredConstructorInternal<PointerSize::k64>(self, klass.Get(), args)
+      : mirror::Class::GetDeclaredConstructorInternal<PointerSize::k32>(self, klass.Get(), args);
   if (constructor != nullptr &&
-      ShouldDenyAccessToMember(constructor->GetArtMethod(), shadow_frame)) {
+      ShouldDenyAccessToMember(klass, constructor->GetArtMethod(), shadow_frame)) {
     constructor = nullptr;
   }
   result->SetL(constructor);
@@ -1031,7 +1041,8 @@ static void GetSystemProperty(Thread* self,
                            kAndroidHardcodedSystemPropertiesFieldName);
     return;
   }
-  ObjPtr<mirror::Object> props = static_properties->GetObject(h_props_class.Get());
+  ObjPtr<mirror::Object> props =
+      static_properties->GetObject(h_props_class.Get(), h_props_class.Get());
   Handle<mirror::ObjectArray<mirror::ObjectArray<mirror::String>>> h_2string_array(hs.NewHandle(
       props->AsObjectArray<mirror::ObjectArray<mirror::String>>()));
   if (h_2string_array == nullptr) {
@@ -2337,7 +2348,7 @@ void UnstartedRuntime::UnstartedJNIFieldGetNameInternal([[maybe_unused]] Thread*
                                                         JValue* result) {
   ObjPtr<mirror::Field> field = ObjPtr<mirror::Field>::DownCast(receiver);
   ArtField* art_field = field->GetArtField();
-  result->SetL(art_field->ResolveNameString());
+  result->SetL(art_field->ResolveNameString(field->GetDeclaringClass()));
 }
 
 using InvokeHandler = void(*)(Thread* self,

@@ -45,12 +45,12 @@ enum LockLevel : uint8_t {
   kUnexpectedSignalLock,
   kThreadSuspendCountLock,
   kAbortLock,
-  kJniIdLock,
   kNativeDebugInterfaceLock,
   kSignalHandlingLock,
   // A generic lock level for mutexes that should not allow any additional mutexes to be gained
   // after acquiring it.
   kGenericBottomLock,
+  kLinearAllocLock,
   // Tracks the second acquisition at the same lock level for kThreadWaitLock. This is an exception
   // to the normal lock ordering, used to implement Monitor::Wait - while holding one kThreadWait
   // level lock, it is permitted to acquire a second one - with internal safeguards to ensure that
@@ -67,12 +67,13 @@ enum LockLevel : uint8_t {
   kMarkSweepMarkStackLock,
   // Can be held while GC related work is done, and thus must be above kMarkSweepMarkStackLock
   kThreadWaitLock,
+  kTaggingLockLevel,
+  kJniIdLock,
   kJitCodeCacheMutatorAndCHALock,
   kRosAllocGlobalLock,
   kRosAllocBracketLock,
   kRosAllocBulkFreeLock,
   kAllocSpaceLock,
-  kTaggingLockLevel,
   kJitCodeCacheLock,
   kTransactionLogLock,
   kCustomTlsLock,
@@ -136,17 +137,6 @@ enum LockLevel : uint8_t {
   kPostUserCodeSuspensionTopLevelLock,
   kUserCodeSuspensionLock,
   kZygoteCreationLock,
-
-  // The highest valid lock level. Use this for locks that should only be acquired with no
-  // other locks held. Since this is the highest lock level we also allow it to be held even if the
-  // runtime or current thread is not fully set-up yet (for example during thread attach). Note that
-  // this lock also has special behavior around the mutator_lock_. Since the mutator_lock_ is not
-  // really a 'real' lock we allow this to be locked when the mutator_lock_ is held exclusive.
-  // Furthermore, the mutator_lock_ may not be acquired in any form when a lock of this level is
-  // held. Since the mutator_lock_ being held strong means that all other threads are suspended this
-  // will prevent deadlocks while still allowing this lock level to function as a "highest" level.
-  kTopLockLevel,
-
   kLockLevelCount  // Must come last.
 };
 EXPORT std::ostream& operator<<(std::ostream& os, LockLevel rhs);
@@ -351,8 +341,15 @@ class EXPORT Locks {
   // kGenericBottomLock level is lower than this.
   #define BOTTOM_MUTEX_ACQUIRED_AFTER ACQUIRED_AFTER(art::Locks::cha_lock_)
 
+  // Guards the data structures responsible for keeping track of the JNI
+  // jmethodID/jfieldID <-> ArtMethod/ArtField mapping when using index-ids.
+  static ReaderWriterMutex* jni_id_lock_ ACQUIRED_AFTER(cha_lock_);
+
+  // Guards the magic global variables used by native tools (e.g. libunwind).
+  static Mutex* native_debug_interface_lock_ ACQUIRED_AFTER(jni_id_lock_);
+
   // Have an exclusive aborting thread.
-  static Mutex* abort_lock_ ACQUIRED_AFTER(custom_tls_lock_);
+  static Mutex* abort_lock_ ACQUIRED_AFTER(native_debug_interface_lock_);
 
   // Allow mutual exclusion when manipulating Thread::suspend_count_.
   // TODO: Does the trade-off of a per-thread lock make sense?
@@ -361,15 +358,8 @@ class EXPORT Locks {
   // One unexpected signal at a time lock.
   static Mutex* unexpected_signal_lock_ ACQUIRED_AFTER(thread_suspend_count_lock_);
 
-  // Guards the magic global variables used by native tools (e.g. libunwind).
-  static Mutex* native_debug_interface_lock_ ACQUIRED_AFTER(unexpected_signal_lock_);
-
-  // Guards the data structures responsible for keeping track of the JNI
-  // jmethodID/jfieldID <-> ArtMethod/ArtField mapping when using index-ids.
-  static ReaderWriterMutex* jni_id_lock_ ACQUIRED_AFTER(native_debug_interface_lock_);
-
   // Have an exclusive logging thread.
-  static Mutex* logging_lock_ ACQUIRED_AFTER(jni_id_lock_);
+  static Mutex* logging_lock_ ACQUIRED_AFTER(unexpected_signal_lock_);
 
   // List of mutexes that we expect a thread may hold when accessing weak refs. This is used to
   // avoid a deadlock in the empty checkpoint while weak ref access is disabled (b/34964016). If we

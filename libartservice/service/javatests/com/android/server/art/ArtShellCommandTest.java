@@ -50,6 +50,9 @@ import android.platform.test.flag.junit.CheckFlagsRule;
 import androidx.test.filters.SmallTest;
 
 import com.android.art.rw.flags.Flags;
+import com.android.server.art.model.ArtFlags;
+import com.android.server.art.model.DexoptParams;
+import com.android.server.art.model.DexoptResult;
 import com.android.server.art.model.VerifyDexoptArtifactsResult;
 import com.android.server.art.prereboot.PreRebootDriver;
 import com.android.server.art.prereboot.PreRebootDriver.PreRebootResult;
@@ -65,9 +68,12 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 
+import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -275,7 +281,6 @@ public class ArtShellCommandTest {
     }
 
     @Test
-    @RequiresFlagsEnabled(FLAGS_PREFIX + Flags.FLAG_HYBRID_PRE_REBOOT_DEXOPT)
     public void testOnOtaStagedHybrid() throws Exception {
         when(mPreRebootDexoptJobInjector.isAtLeastB()).thenReturn(true);
         when(mInjector.getCallingUid()).thenReturn(Process.ROOT_UID);
@@ -387,7 +392,6 @@ public class ArtShellCommandTest {
     }
 
     @Test
-    @RequiresFlagsEnabled(FLAGS_PREFIX + Flags.FLAG_HYBRID_PRE_REBOOT_DEXOPT)
     public void testOnOtaStagedHybridSyncCompletesBeforeTimeout() throws Exception {
         when(mPreRebootDexoptJobInjector.isAtLeastB()).thenReturn(true);
         when(mInjector.getCallingUid()).thenReturn(Process.ROOT_UID);
@@ -410,7 +414,7 @@ public class ArtShellCommandTest {
             assertThat(execution.getStdout().readLine()).contains("Job running...");
             assertThat(execution.getStdout().readLine()).isEqualTo("global_progress 0.000000");
 
-            mMockClock.waitForSleepers(1);
+            mMockClock.waitForSleepers(2);
             mMockClock.advanceTime(120000);
 
             int exitCode = execution.waitAndGetExitCode();
@@ -426,8 +430,11 @@ public class ArtShellCommandTest {
     }
 
     @Test
-    @RequiresFlagsDisabled(FLAGS_PREFIX + Flags.FLAG_HYBRID_PRE_REBOOT_DEXOPT)
     public void testOnOtaStagedAsync() throws Exception {
+        // Set the synchronous time limit to 0 to force the job to be asynchronous.
+        when(SystemProperties.getInt(eq("dalvik.vm.pr_dexopt_sync_time_limit_millis"), anyInt()))
+                .thenReturn(0);
+
         when(mPreRebootDexoptJobInjector.isAtLeastB()).thenReturn(true);
         when(mInjector.getCallingUid()).thenReturn(Process.ROOT_UID);
 
@@ -827,7 +834,6 @@ public class ArtShellCommandTest {
     }
 
     @Test
-    @RequiresFlagsEnabled(FLAGS_PREFIX + Flags.FLAG_HYBRID_PRE_REBOOT_DEXOPT)
     public void testPrDexoptJobHybridOta() throws Exception {
         when(mPreRebootDexoptJobInjector.isAtLeastB()).thenReturn(true);
         when(mInjector.getCallingUid()).thenReturn(Process.ROOT_UID);
@@ -1012,6 +1018,76 @@ public class ArtShellCommandTest {
             String outputs = getOutputs(execution);
             assertThat(exitCode).isEqualTo(1);
             assertThat(outputs).contains("Error: Unsupported command 'verify-dexopt-artifacts'");
+        }
+    }
+
+    @Test
+    public void testCompileForceAppImageOptional() throws Exception {
+        var snapshot = mock(PackageManagerLocal.FilteredSnapshot.class);
+        when(mPackageManagerLocal.withFilteredSnapshot()).thenReturn(snapshot);
+
+        var mockResult = DexoptResult.create();
+        when(mDexoptHelper.dexopt(
+                     eq(snapshot), eq(List.of("com.example.app")), any(), any(), any()))
+                .thenReturn(mockResult);
+
+        try (var execution = new CommandExecution(createHandler(), "compile", "-m", "speed",
+                     "--force-app-image-optional", "com.example.app")) {
+            int exitCode = execution.waitAndGetExitCode();
+            String outputs = getOutputs(execution);
+            assertWithMessage(outputs).that(exitCode).isEqualTo(0);
+        }
+
+        var paramsCaptor = ArgumentCaptor.forClass(DexoptParams.class);
+        verify(mDexoptHelper)
+                .dexopt(eq(snapshot), eq(List.of("com.example.app")), paramsCaptor.capture(), any(),
+                        any());
+
+        assertThat(paramsCaptor.getValue().getFlags() & ArtFlags.FLAG_FORCE_APP_IMAGE_OPTIONAL)
+                .isNotEqualTo(0);
+    }
+
+    @Test
+    @RequiresFlagsEnabled(FLAGS_PREFIX + Flags.FLAG_PM_COMPILE_VERBOSE_LOGGING)
+    public void testCompileSkippedFlagEnabled() throws Exception {
+        var snapshot = mock(PackageManagerLocal.FilteredSnapshot.class);
+        when(mPackageManagerLocal.withFilteredSnapshot()).thenReturn(snapshot);
+
+        // Uses the real factory method, which defaults to SKIPPED status
+        var mockResult = DexoptResult.create();
+        when(mDexoptHelper.dexopt(
+                     eq(snapshot), eq(List.of("com.example.app")), any(), any(), any()))
+                .thenReturn(mockResult);
+
+        try (var execution = new CommandExecution(
+                     createHandler(), "compile", "-m", "speed", "com.example.app")) {
+            int exitCode = execution.waitAndGetExitCode();
+            String outputs = getOutputs(execution);
+
+            assertWithMessage(outputs).that(exitCode).isEqualTo(0);
+            assertThat(outputs).contains("Skipped");
+        }
+    }
+
+    @Test
+    @RequiresFlagsDisabled(FLAGS_PREFIX + Flags.FLAG_PM_COMPILE_VERBOSE_LOGGING)
+    public void testCompileSkippedFlagDisabled() throws Exception {
+        var snapshot = mock(PackageManagerLocal.FilteredSnapshot.class);
+        when(mPackageManagerLocal.withFilteredSnapshot()).thenReturn(snapshot);
+
+        // Uses the real factory method, which defaults to SKIPPED status
+        var mockResult = DexoptResult.create();
+        when(mDexoptHelper.dexopt(
+                     eq(snapshot), eq(List.of("com.example.app")), any(), any(), any()))
+                .thenReturn(mockResult);
+
+        try (var execution = new CommandExecution(
+                     createHandler(), "compile", "-m", "speed", "com.example.app")) {
+            int exitCode = execution.waitAndGetExitCode();
+            String outputs = getOutputs(execution);
+
+            assertWithMessage(outputs).that(exitCode).isEqualTo(0);
+            assertThat(outputs).contains("Success");
         }
     }
 

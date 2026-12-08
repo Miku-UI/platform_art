@@ -69,7 +69,6 @@
 #include "class_table-inl.h"
 #include "common_throws.h"
 #include "compiler_callbacks.h"
-#include "com_android_art_flags.h"
 #include "debug_print.h"
 #include "debugger.h"
 #include "dex/class_accessor-inl.h"
@@ -175,6 +174,14 @@ using std::string_view_literals::operator""sv;
 
 static constexpr bool kCheckImageObjects = kIsDebugBuild;
 static constexpr bool kVerifyArtMethodDeclaringClasses = kIsDebugBuild;
+
+// We use the field id pointer for jfieldID lookup and not the dex file start address, as
+// it is possible to create non-continuous dex files where sections don't follow the header.
+static const uint8_t* GetDexCacheKey(const DexFile& dex_file) {
+  return dex_file.NumFieldIds() == 0
+      ? dex_file.Begin()
+      : reinterpret_cast<const uint8_t*>(dex_file.GetFieldIds());
+}
 
 static void ThrowNoClassDefFoundError(const char* fmt, ...)
     __attribute__((__format__(__printf__, 1, 2)))
@@ -284,7 +291,7 @@ class ClassLinker::VisiblyInitializedCallback final
   void MakeVisible(Thread* self) {
     if (class_linker_->visibly_initialize_classes_with_membarier_) {
       // If the associated register command succeeded, this command should never fail.
-      int membarrier_result = art::membarrier(MembarrierCommand::kPrivateExpedited);
+      int membarrier_result = art::membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED);
       CHECK_EQ(membarrier_result, 0) << strerror(errno);
       MarkVisiblyInitialized(self);
     } else {
@@ -616,7 +623,9 @@ static void WrapExceptionInInitializer(Handle<mirror::Class> klass)
   }
 
   // We only wrap non-Error exceptions; an Error can just be used as-is.
-  if (!cause->IsError()) {
+  // Exception: the pre-allocated NoClassDefFoundError lacks class and stack trace details,
+  // so wrap it in an ExceptionInInitializerError to provide context.
+  if (!cause->IsError() || cause == Runtime::Current()->GetPreAllocatedNoClassDefFoundError()) {
     self->ThrowNewWrappedException("Ljava/lang/ExceptionInInitializerError;", nullptr);
   }
   VlogClassInitializationFailure(klass);
@@ -628,13 +637,12 @@ static bool RegisterMemBarrierForClassInitialization() {
     // to use `membarrier()` or other synchronization for marking classes visibly initialized.
     return false;
   }
-  int membarrier_result = art::membarrier(MembarrierCommand::kRegisterPrivateExpedited);
+  int membarrier_result = art::membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
   return membarrier_result == 0;
 }
 
 ClassLinker::ClassLinker(InternTable* intern_table, bool fast_class_not_found_exceptions)
     : boot_class_table_(new ClassTable()),
-      failed_dex_cache_class_lookups_(0),
       class_roots_(nullptr),
       find_array_class_cache_next_victim_(0),
       init_done_(false),
@@ -1077,6 +1085,10 @@ bool ClassLinker::InitWithoutImage(std::vector<std::unique_ptr<const DexFile>> b
   CHECK(class_root != nullptr);
   SetClassRoot(ClassRoot::kDalvikSystemVirtualThreadFrame, class_root);
 
+  class_root = FindSystemClass(self, "Ldalvik/system/VirtualThreadParkedStates;");
+  CHECK(class_root != nullptr);
+  SetClassRoot(ClassRoot::kDalvikSystemVirtualThreadParkedStates, class_root);
+
   // java.lang.ref classes need to be specially flagged, but otherwise are normal classes
   // finish initializing Reference class
   mirror::Class::SetStatus(java_lang_ref_Reference, ClassStatus::kNotReady, self);
@@ -1253,8 +1265,10 @@ void ClassLinker::RunRootClinits(Thread* self) {
       WellKnownClasses::java_lang_invoke_MethodType_makeImpl,
       // Ensure `DirectByteBuffer` class is initialized (avoid check at runtime).
       WellKnownClasses::java_nio_DirectByteBuffer_init,
-      // Ensure `FloatingDecimal` class is initialized (avoid check at runtime).
-      WellKnownClasses::jdk_internal_math_FloatingDecimal_getBinaryToASCIIConverter_D,
+      // Ensure `DoubleToDecimal` and `FloatToDecimal` classes are initialized
+      // (avoid check at runtime).
+      WellKnownClasses::jdk_internal_math_DoubleToDecimal_toString,
+      WellKnownClasses::jdk_internal_math_FloatToDecimal_toString,
       // Ensure reflection annotation classes are initialized (avoid check at runtime).
       WellKnownClasses::libcore_reflect_AnnotationFactory_createAnnotation,
       WellKnownClasses::libcore_reflect_AnnotationMember_init,
@@ -1265,26 +1279,21 @@ void ClassLinker::RunRootClinits(Thread* self) {
   for (ArtMethod* method : methods_of_classes_to_initialize) {
     EnsureRootInitialized(this, self, method->GetDeclaringClass());
   }
-  ArtField* fields_of_classes_to_initialize[] = {
-      // Ensure classes used by class loaders are initialized (avoid check at runtime).
-      WellKnownClasses::dalvik_system_DexFile_cookie,
-      WellKnownClasses::dalvik_system_DexPathList_dexElements,
-      WellKnownClasses::dalvik_system_DexPathList__Element_dexFile,
-      // Ensure `VMRuntime` is initialized (avoid check at runtime).
-      WellKnownClasses::dalvik_system_VMRuntime_nonSdkApiUsageConsumer,
-      // Initialize empty arrays needed by `StackOverflowError`.
-      WellKnownClasses::java_util_Collections_EMPTY_LIST,
-      WellKnownClasses::libcore_util_EmptyArray_STACK_TRACE_ELEMENT,
-      // Initialize boxing caches needed by the compiler.
-      WellKnownClasses::java_lang_Byte_ByteCache_cache,
-      WellKnownClasses::java_lang_Character_CharacterCache_cache,
-      WellKnownClasses::java_lang_Integer_IntegerCache_cache,
-      WellKnownClasses::java_lang_Long_LongCache_cache,
-      WellKnownClasses::java_lang_Short_ShortCache_cache,
-  };
-  for (ArtField* field : fields_of_classes_to_initialize) {
-    EnsureRootInitialized(this, self, field->GetDeclaringClass());
-  }
+  // Ensure classes used by class loaders are initialized (avoid check at runtime).
+  EnsureRootInitialized(this, self, WellKnownClasses::dalvik_system_DexFile.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::dalvik_system_DexPathList.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::dalvik_system_DexPathList__Element.Get());
+  // Ensure `VMRuntime` is initialized (avoid check at runtime).
+  EnsureRootInitialized(this, self, WellKnownClasses::dalvik_system_VMRuntime.Get());
+  // Initialize empty arrays needed by `StackOverflowError`.
+  EnsureRootInitialized(this, self, WellKnownClasses::java_util_Collections.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::libcore_util_EmptyArray.Get());
+  // Initialize boxing caches needed by the compiler.
+  EnsureRootInitialized(this, self, WellKnownClasses::java_lang_Byte_ByteCache.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::java_lang_Character_CharacterCache.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::java_lang_Integer_IntegerCache.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::java_lang_Long_LongCache.Get());
+  EnsureRootInitialized(this, self, WellKnownClasses::java_lang_Short_ShortCache.Get());
 }
 
 ALWAYS_INLINE
@@ -1332,6 +1341,9 @@ static void InitializeObjectVirtualMethodHashes(ObjPtr<mirror::Class> java_lang_
   ArraySlice<ArtMethod> methods = java_lang_Object->GetMethods(pointer_size);
   for (size_t i = 0, j = 0; i != methods.size(); ++i) {
     if (methods[i].IsVirtual()) {
+      if (methods[i].IsFinal()) {
+        continue;
+      }
       virtual_method_hashes[j++] = ComputeMethodHash(&methods[i]);
     }
   }
@@ -1376,28 +1388,31 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
       return false;
     }
   }
+  const GlobalImageHeader& global_image_header = spaces[0]->GetGlobalImageHeader();
   DCHECK(!runtime->HasResolutionMethod());
-  runtime->SetResolutionMethod(image_header.GetImageMethod(ImageHeader::kResolutionMethod));
-  runtime->SetImtConflictMethod(image_header.GetImageMethod(ImageHeader::kImtConflictMethod));
+  runtime->SetResolutionMethod(
+      global_image_header.GetImageMethod(GlobalImageHeader::kResolutionMethod));
+  runtime->SetImtConflictMethod(
+      global_image_header.GetImageMethod(GlobalImageHeader::kImtConflictMethod));
   runtime->SetImtUnimplementedMethod(
-      image_header.GetImageMethod(ImageHeader::kImtUnimplementedMethod));
+      global_image_header.GetImageMethod(GlobalImageHeader::kImtUnimplementedMethod));
   runtime->SetCalleeSaveMethod(
-      image_header.GetImageMethod(ImageHeader::kSaveAllCalleeSavesMethod),
+      global_image_header.GetImageMethod(GlobalImageHeader::kSaveAllCalleeSavesMethod),
       CalleeSaveType::kSaveAllCalleeSaves);
   runtime->SetCalleeSaveMethod(
-      image_header.GetImageMethod(ImageHeader::kSaveRefsOnlyMethod),
+      global_image_header.GetImageMethod(GlobalImageHeader::kSaveRefsOnlyMethod),
       CalleeSaveType::kSaveRefsOnly);
   runtime->SetCalleeSaveMethod(
-      image_header.GetImageMethod(ImageHeader::kSaveRefsAndArgsMethod),
+      global_image_header.GetImageMethod(GlobalImageHeader::kSaveRefsAndArgsMethod),
       CalleeSaveType::kSaveRefsAndArgs);
   runtime->SetCalleeSaveMethod(
-      image_header.GetImageMethod(ImageHeader::kSaveEverythingMethod),
+      global_image_header.GetImageMethod(GlobalImageHeader::kSaveEverythingMethod),
       CalleeSaveType::kSaveEverything);
   runtime->SetCalleeSaveMethod(
-      image_header.GetImageMethod(ImageHeader::kSaveEverythingMethodForClinit),
+      global_image_header.GetImageMethod(GlobalImageHeader::kSaveEverythingMethodForClinit),
       CalleeSaveType::kSaveEverythingForClinit);
   runtime->SetCalleeSaveMethod(
-      image_header.GetImageMethod(ImageHeader::kSaveEverythingMethodForSuspendCheck),
+      global_image_header.GetImageMethod(GlobalImageHeader::kSaveEverythingMethodForSuspendCheck),
       CalleeSaveType::kSaveEverythingForSuspendCheck);
 
   std::vector<const OatFile*> oat_files =
@@ -1776,7 +1791,7 @@ static bool PatchDexCacheLocations(Handle<mirror::ObjectArray<mirror::DexCache>>
     std::string dex_file_location =
         dex_cache->GetLocation(/*allow_location_mismatch=*/true)->ToModifiedUtf8();
     const DexFile* dex_file = dex_cache->GetDexFile();
-    if (dex_file_location != dex_file->GetLocation()) {
+    if (dex_file_location != dex_file->GetLocation().ToString()) {
       ObjPtr<mirror::String> location =
           mirror::String::AllocFromModifiedUtf8(self, dex_file->GetLocation().c_str());
       if (location == nullptr) {
@@ -1805,7 +1820,7 @@ class AppImageLoadingHelper {
       REQUIRES(!Locks::dex_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
-  static void HandleAppImageStrings(gc::space::ImageSpace* space)
+  static void HandleAppImageStrings(ClassLinker* class_linker, gc::space::ImageSpace* space)
       REQUIRES_SHARED(Locks::mutator_lock_);
 };
 
@@ -1833,7 +1848,6 @@ bool AppImageLoadingHelper::Update(
   Runtime* const runtime = Runtime::Current();
   gc::Heap* const heap = runtime->GetHeap();
   const ImageHeader& header = space->GetImageHeader();
-  int32_t number_of_dex_cache_arrays_cleared = 0;
   {
     // Register dex caches with the class loader.
     WriterMutexLock mu(self, *Locks::classlinker_classes_lock_);
@@ -1842,28 +1856,14 @@ bool AppImageLoadingHelper::Update(
       {
         WriterMutexLock mu2(self, *Locks::dex_lock_);
         CHECK(class_linker->FindDexCacheDataLocked(*dex_file) == nullptr);
-        if (runtime->GetStartupCompleted()) {
-          number_of_dex_cache_arrays_cleared++;
-          // Free up dex cache arrays that we would only allocate at startup.
-          // We do this here before registering and within the lock to be
-          // consistent with `StartupCompletedTask`.
-          dex_cache->UnlinkStartupCaches();
-        }
         VLOG(image) << "App image registers dex file " << dex_file->GetLocation();
         class_linker->RegisterDexFileLocked(*dex_file, dex_cache, class_loader.Get());
       }
     }
   }
-  if (number_of_dex_cache_arrays_cleared == dex_caches->GetLength()) {
-    // Free up dex cache arrays that we would only allocate at startup.
-    // If `number_of_dex_cache_arrays_cleared` isn't the number of dex caches in
-    // the image, then there is a race with the `StartupCompletedTask`, which
-    // will release the space instead.
-    space->ReleaseMetadata();
-  }
 
   if (ClassLinker::kAppImageMayContainStrings) {
-    HandleAppImageStrings(space);
+    HandleAppImageStrings(class_linker, space);
   }
 
   if (kVerifyArtMethodDeclaringClasses) {
@@ -1882,7 +1882,8 @@ bool AppImageLoadingHelper::Update(
   return true;
 }
 
-void AppImageLoadingHelper::HandleAppImageStrings(gc::space::ImageSpace* space) {
+void AppImageLoadingHelper::HandleAppImageStrings(ClassLinker* class_linker,
+                                                  gc::space::ImageSpace* space) {
   // Iterate over the string reference offsets stored in the image and intern
   // the strings they point to.
   ScopedTrace timing("AppImage:InternString");
@@ -1950,6 +1951,93 @@ void AppImageLoadingHelper::HandleAppImageStrings(gc::space::ImageSpace* space) 
           }
           return str;
         });
+    if (com::android::art::flags::load_string_img_rel_ro()) {
+      const OatFile* oat_file = space->GetOatFile();
+      ArrayRef<const uint32_t> app_image_relocations = oat_file->GetAppImageRelocations();
+      std::vector<ClassLinker::OatFileRelRoRoots::InternMapping> intern_mappings;
+      for (const uint32_t& entry : app_image_relocations) {
+        // Note: Even non-`String` references are cast to `String*` for map lookup.
+        auto it = intern_remap.find(reinterpret_cast32<mirror::String*>(entry));
+        if (it != intern_remap.end()) {
+          uint32_t relocation_index = &entry - &app_image_relocations[0];
+          uint32_t target_address = reinterpret_cast32<uint32_t>(it->second);
+          // Store the target address in the `InternMapping` for now, swap after `mprotect()`.
+          intern_mappings.push_back({relocation_index, target_address});
+        }
+      }
+      if (!intern_mappings.empty()) {
+        DCHECK(std::is_sorted(intern_mappings.begin(),
+                              intern_mappings.end(),
+                              [](const auto& lhs, const auto& rhs) {
+                                return lhs.relocation_index < rhs.relocation_index;
+                              }));
+        // Unprotect the required entries for modification.
+        size_t page_size = static_cast<size_t>(gPageSize);
+        const uint8_t* unprotect_begin = reinterpret_cast<const uint8_t*>(AlignDown(
+            &app_image_relocations[intern_mappings.front().relocation_index], page_size));
+        const uint8_t* unprotect_end = reinterpret_cast<const uint8_t*>(AlignUp(
+            &app_image_relocations[intern_mappings.back().relocation_index] + 1, page_size));
+        CheckedCall(mprotect,
+                    "un-protect image relocations for duplicate interns",
+                    const_cast<uint8_t*>(unprotect_begin),
+                    unprotect_end - unprotect_begin,
+                    PROT_READ | PROT_WRITE);
+        // Redirect .data.img.rel.ro entries to target interns, remember image addresses.
+        // Prune entries for image spaces and the zygote space; strings
+        // in these spaces are non-moving and never collected.
+        gc::Heap* heap = Runtime::Current()->GetHeap();
+        auto kept_end = std::remove_if(
+            intern_mappings.begin(),
+            intern_mappings.end(),
+            [=](ClassLinker::OatFileRelRoRoots::InternMapping& mapping)
+                REQUIRES_SHARED(Locks::mutator_lock_) {
+              const uint32_t& rel_ro_entry = app_image_relocations[mapping.relocation_index];
+              std::swap(const_cast<uint32_t&>(rel_ro_entry), mapping.app_image_address);
+              gc::space::Space* space = heap->FindSpaceFromObject(
+                  reinterpret_cast32<mirror::Object*>(rel_ro_entry), /* fail_ok= */ false);
+              return space->IsImageSpace() || space->IsZygoteSpace();
+            });
+        intern_mappings.erase(kept_end, intern_mappings.end());
+        if (intern_mappings.empty()) {
+          // We can make the .data.img.rel.ro read-only now.
+          CheckedCall(mprotect,
+                      "re-protect image relocations for duplicate interns",
+                      const_cast<uint8_t*>(unprotect_begin),
+                      unprotect_end - unprotect_begin,
+                      PROT_READ);
+          LOG(INFO) << "Duplicate interns in the .data.img.rel.ro section of "
+                    << oat_file->GetLocation() << " mapped to immutable spaces.";
+        } else {
+          // Part of the .data.img.rel.ro must remain R/W for modification by moving GCs.
+          const uint8_t* new_unprotect_begin = reinterpret_cast<const uint8_t*>(AlignDown(
+              &app_image_relocations[intern_mappings.front().relocation_index], page_size));
+          const uint8_t* new_unprotect_end = reinterpret_cast<const uint8_t*>(AlignUp(
+              &app_image_relocations[intern_mappings.back().relocation_index] + 1, page_size));
+          if (new_unprotect_begin != unprotect_begin) {
+            CheckedCall(mprotect,
+                        "re-protect image relocations for duplicate interns",
+                        const_cast<uint8_t*>(unprotect_begin),
+                        new_unprotect_begin - unprotect_begin,
+                        PROT_READ);
+          }
+          if (new_unprotect_end != unprotect_end) {
+            CheckedCall(mprotect,
+                        "re-protect image relocations for duplicate interns",
+                        const_cast<uint8_t*>(new_unprotect_end),
+                        unprotect_end - new_unprotect_end,
+                        PROT_READ);
+          }
+          // Remember the required entries for GC processing.
+          mirror::String* first_str =
+              reinterpret_cast32<mirror::String*>(intern_mappings.front().app_image_address);
+          LOG(WARNING) << "Duplicate interns in the .data.img.rel.ro section of "
+                       << oat_file->GetLocation() << " recorded for GC processing, count: "
+                       << intern_mappings.size() << " first: " << first_str->ToModifiedUtf8();
+          WriterMutexLock mu(Thread::Current(), *Locks::classlinker_classes_lock_);
+          class_linker->oat_file_rel_ro_roots_.emplace_back(oat_file, std::move(intern_mappings));
+        }
+      }
+    }
   }
 }
 
@@ -1978,7 +2066,9 @@ class ImageChecker final {
       if (obj_klass == class_class) {
         auto klass = obj->AsClass();
         for (ArtField& field : klass->GetFields()) {
-          CHECK_EQ(field.GetDeclaringClass<kWithoutReadBarrier>(), klass);
+          if (field.IsValid()) {
+            CHECK_EQ(field.GetDeclaringClassDeprecated<kWithoutReadBarrier>(), klass);
+          }
         }
         for (ArtMethod& m : klass->GetMethods(kPointerSize)) {
           ic.CheckArtMethod(&m, klass);
@@ -2436,15 +2526,19 @@ bool ClassLinker::AddImageSpace(gc::space::ImageSpace* space,
 }
 
 void ClassLinker::PruneDexCacheAndBssStringEntries(Thread* self) {
+  bool is_aot_compiler = Runtime::Current()->IsAotCompiler();
   ReaderMutexLock mu(self, *Locks::dex_lock_);
   InlinedVector<const OatFile*, 32u> pruned_oat_files;
   for (const auto& entry : dex_caches_) {
     const DexFile* dex_file = entry.second.dex_file;
     ObjPtr<mirror::DexCache> dex_cache =
         ObjPtr<mirror::DexCache>::DownCast(self->DecodeJObject(entry.second.weak_root));
-    if (dex_cache != nullptr) {
+    // Do not prune boot class path data as this reduces memory sharing for processes forked
+    // from the zygote. Prune for `dex2oat` where we want to GC as many strings as possible.
+    if (dex_cache != nullptr && (is_aot_compiler || !dex_cache->IsBootClassPathCache())) {
       dex_cache->ClearAllStrings();
-      if (dex_file->GetOatDexFile() != nullptr &&
+      if (!is_aot_compiler &&  // The .bss section is not used during AOT compilation.
+          dex_file->GetOatDexFile() != nullptr &&
           dex_file->GetOatDexFile()->GetOatFile() != nullptr &&
           !ContainsElement(pruned_oat_files.GetArray(), dex_file->GetOatDexFile()->GetOatFile())) {
         const OatFile* oat_file = dex_file->GetOatDexFile()->GetOatFile();
@@ -2453,6 +2547,34 @@ void ClassLinker::PruneDexCacheAndBssStringEntries(Thread* self) {
           DCHECK_IMPLIES(!root.IsNull(), root.Read<kWithoutReadBarrier>()->IsString());
           root = GcRoot<mirror::Object>(nullptr);
         }
+      }
+    }
+  }
+}
+
+void ClassLinker::RemoveOatFileRelRoRoots(const OatFile* oat_file) {
+  DCHECK(com::android::art::flags::load_string_img_rel_ro());
+  WriterMutexLock mu(Thread::Current(), *Locks::classlinker_classes_lock_);
+  auto it = std::find_if(oat_file_rel_ro_roots_.begin(),
+                         oat_file_rel_ro_roots_.end(),
+                         [=](auto&& entry) { return entry.GetOatFile() == oat_file; });
+  if (it != oat_file_rel_ro_roots_.end()) {
+    oat_file_rel_ro_roots_.erase(it);
+  }
+}
+
+void ClassLinker::VisitOatFileRelRoRoots(RootVisitor* visitor) {
+  DCHECK(com::android::art::flags::load_string_img_rel_ro());
+  WriterMutexLock mu(Thread::Current(), *Locks::classlinker_classes_lock_);
+  for (const OatFileRelRoRoots& entry : oat_file_rel_ro_roots_) {
+    ArrayRef<const uint32_t> app_img_relocations = entry.GetOatFile()->GetAppImageRelocations();
+    for (const OatFileRelRoRoots::InternMapping& mapping : entry.GetInternMappings()) {
+      uint32_t old_value = app_img_relocations[mapping.relocation_index];
+      GcRoot<mirror::Object> root(reinterpret_cast32<mirror::Object*>(old_value));
+      root.VisitRoot(visitor, RootInfo(kRootVMInternal));
+      uint32_t new_value = reinterpret_cast32<uint32_t>(root.Read<kWithoutReadBarrier>());
+      if (new_value != old_value) {
+        const_cast<uint32_t&>(app_img_relocations[mapping.relocation_index]) = new_value;
       }
     }
   }
@@ -3044,7 +3166,8 @@ bool ClassLinker::FindClassInSharedLibrariesHelper(Thread* self,
                                                    Handle<mirror::ClassLoader> class_loader,
                                                    ArtField* field,
                                                    /*out*/ ObjPtr<mirror::Class>* result) {
-  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(class_loader.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(), class_loader.Get());
   if (raw_shared_libraries == nullptr) {
     return true;
   }
@@ -3681,6 +3804,9 @@ ObjPtr<mirror::Class> ClassLinker::DefineClass(Thread* self,
              && !h_new_class->IsArrayClass()
              && !h_new_class->IsPrimitive()
              && !h_new_class->IsProxyClass()) {
+    // Final fields of certain BCP classes are treated specially: runtime assumes that their value
+    // never changes to do more aggressive constant-folding and other optimizations.
+
     // `final` fields in box and Atomic*FieldUpdater implementation classes and classes defined in
     // java.lang.invoke package classes are unmodifiable too.
     std::string_view class_name = h_new_class->GetDescriptorView();
@@ -3743,6 +3869,25 @@ ObjPtr<mirror::Class> ClassLinker::DefineClass(Thread* self,
     for (ArtField& field : h_new_class->GetFields()) {
       if (field.IsFinal()) {
         field.SetMonotonicField();
+      }
+    }
+  }
+
+  // We currently only support @Stable on BCP classes. Non-BCP support will be added later.
+  // Primitive and array classes have no fields. Proxy classes fields are not annotated with
+  // @Stable.
+  if (h_new_class->IsBootStrapClassLoaded() &&
+      !h_new_class->IsArrayClass() &&
+      !h_new_class->IsPrimitive() &&
+      !h_new_class->IsProxyClass()) {
+    static constexpr const std::string_view kStableAnnotation =
+        "Ljdk/internal/vm/annotation/Stable;"sv;
+    for (ArtField& field : h_new_class->GetFields()) {
+      if (annotations::IsFieldAnnotationPresent(*new_dex_file,
+                                                h_new_class,
+                                                &field,
+                                                kStableAnnotation)) {
+        field.SetStableField();
       }
     }
   }
@@ -3840,10 +3985,6 @@ uint32_t ClassLinker::SizeOfClassWithoutEmbeddedTables(const DexFile& dex_file,
 void ClassLinker::FixupStaticTrampolines(Thread* self, ObjPtr<mirror::Class> klass) {
   ScopedAssertNoThreadSuspension sants(__FUNCTION__);
   DCHECK(klass->IsVisiblyInitialized()) << klass->PrettyDescriptor();
-  size_t num_direct_methods = klass->NumDirectMethods();
-  if (num_direct_methods == 0) {
-    return;  // No direct methods => no static methods.
-  }
   if (UNLIKELY(klass->IsProxyClass())) {
     return;
   }
@@ -3888,7 +4029,6 @@ void ClassLinker::FixupStaticTrampolines(Thread* self, ObjPtr<mirror::Class> kla
       instrumentation->UpdateMethodsCode(&method, quick_code);
     }
   }
-  // Ignore virtual methods on the iterator.
 }
 
 // Does anything needed to make sure that the compiler will not generate a direct invoke to this
@@ -4026,7 +4166,8 @@ LinearAlloc* ClassLinker::GetAllocatorForClassLoader(ObjPtr<mirror::ClassLoader>
   return allocator;
 }
 
-LinearAlloc* ClassLinker::GetOrCreateAllocatorForClassLoader(ObjPtr<mirror::ClassLoader> class_loader) {
+LinearAlloc* ClassLinker::GetOrCreateAllocatorForClassLoader(
+    ObjPtr<mirror::ClassLoader> class_loader) {
   if (class_loader == nullptr) {
     return Runtime::Current()->GetLinearAlloc();
   }
@@ -4076,7 +4217,8 @@ class ClassLinker::LoadClassHelper {
         allocator_(&stack_),
         num_direct_methods_(0u),
         has_finalizer_(false),
-        has_duplicate_methods_(false) {}
+        has_duplicate_methods_(false),
+        first_field_idx_(dex::kDexNoIndex) {}
 
   // Note: This function can take a long time and therefore it should not be called while holding
   // the mutator lock. Otherwise we can experience an occasional suspend request timeout.
@@ -4149,6 +4291,7 @@ class ClassLinker::LoadClassHelper {
   uint32_t num_direct_methods_;
   bool has_finalizer_;
   bool has_duplicate_methods_;
+  uint32_t first_field_idx_;
 };
 
 inline void ClassLinker::LoadClassHelper::LoadField(const ClassAccessor::Field& field,
@@ -4385,12 +4528,29 @@ void ClassLinker::LoadClassHelper::Load(const ClassAccessor& accessor,
     fields = fields.SubArray(/*pos=*/ 0u, num_loaded_fields);
   }
 
-  // Sort the fields by dex field index to facilitate fast lookups.
-  std::sort(fields.begin(),
-            fields.end(),
-            [](ArtFieldData& lhs, ArtFieldData& rhs) {
-              return lhs.dex_field_index < rhs.dex_field_index;
-            });
+  if (fields.size() > 0) {
+    // Sort the fields by dex field index to facilitate fast lookups.
+    std::sort(fields.begin(),
+              fields.end(),
+              [](ArtFieldData& lhs, ArtFieldData& rhs) {
+                return lhs.dex_field_index < rhs.dex_field_index;
+              });
+    size_t index_start = fields[0].dex_field_index;
+    first_field_idx_ = index_start;
+    size_t expected_size = fields[fields.size() - 1].dex_field_index - index_start + 1;
+    // If the size doesn't match the range of our dex_field_indices, re-allocate
+    // the array.
+    DCHECK_GE(expected_size, fields.size());
+    if (expected_size != fields.size()) {
+      ArrayRef<ArtFieldData> new_fields(
+          allocator_.AllocArray<ArtFieldData>(expected_size), expected_size);
+      memset(new_fields.data(), -1, expected_size * sizeof(ArtFieldData));
+      for (size_t i = 0; i < fields.size(); ++i) {
+        new_fields[fields[i].dex_field_index - index_start] = fields[i];
+      }
+      fields = new_fields;
+    }
+  }
 
   // Sort the methods by dex methods index to facilitate fast lookups. The array might contain more
   // than one method with the same dex_method_index, where the subsequent methods are "duplicates"
@@ -4413,10 +4573,13 @@ void ClassLinker::LoadClassHelper::FillFields(ObjPtr<mirror::Class> klass,
   for (size_t i = 0, size = fields_.size(); i != size; ++i) {
     const ArtFieldData& src = fields_[i];
     ArtField* dst = &fields->At(i);
-    dst->SetDeclaringClass(klass);
-    dst->SetAccessFlags(src.access_flags);
-    dst->SetDexFieldIndex(src.dex_field_index);
-    // The `ArtField::offset_` shall be set in `LinkFields()`.
+    if (src.access_flags != static_cast<uint32_t>(-1)) {
+      dst->SetDeclaringClass(klass);
+      dst->SetAccessFlags(src.access_flags);
+      // The `ArtField::offset_` shall be set in `LinkFields()`.
+    } else {
+      dst->SetInvalid();
+    }
   }
 }
 
@@ -4473,6 +4636,7 @@ void ClassLinker::LoadClassHelper::Commit(Handle<mirror::Class> klass,
                                           LengthPrefixedArray<ArtField>* fields,
                                           LengthPrefixedArray<ArtMethod>* methods) {
   FillFields(klass.Get(), fields);
+  klass->SetFirstFieldIdx(first_field_idx_);
   if (pointer_size == PointerSize::k64) {
     FillMethods<PointerSize::k64>(klass.Get(), methods);
   } else {
@@ -4558,7 +4722,7 @@ void ClassLinker::RegisterDexFileLocked(const DexFile& dex_file,
   const std::string dex_cache_location = dex_cache->GetLocation()->ToModifiedUtf8();
   const size_t dex_cache_length = dex_cache_location.length();
   CHECK_GT(dex_cache_length, 0u) << dex_file.GetLocation();
-  std::string dex_file_location = dex_file.GetLocation();
+  std::string dex_file_location = dex_file.GetLocation().ToString();
   // The following paths checks don't work on preopt when using boot dex files, where the dex
   // cache location is the one on device, and the dex_file's location is the one on host.
   Runtime* runtime = Runtime::Current();
@@ -4625,7 +4789,7 @@ void ClassLinker::RegisterDexFileLocked(const DexFile& dex_file,
     // remembered sets and generational GCs.
     WriteBarrier::ForEveryFieldWrite(class_loader);
   }
-  bool inserted = dex_caches_.emplace(dex_file.Begin(), std::move(data)).second;
+  bool inserted = dex_caches_.emplace(GetDexCacheKey(dex_file), std::move(data)).second;
   CHECK(inserted) << dex_file.GetLocation();
 }
 
@@ -4835,15 +4999,13 @@ ObjPtr<mirror::DexCache> ClassLinker::FindDexCache(Thread* self, const OatDexFil
       const OatDexFile* other_oat_dex_file = data.dex_file->GetOatDexFile();
       const OatFile* oat_file =
           (other_oat_dex_file == nullptr) ? nullptr : other_oat_dex_file->GetOatFile();
-      LOG(FATAL_WITHOUT_ABORT)
-          << "Registered dex file " << data.dex_file->GetLocation()
-          << " oat_dex_file=" << other_oat_dex_file
-          << " oat_file=" << oat_file
-          << " oat_location=" << (oat_file == nullptr ? "null" : oat_file->GetLocation())
-          << " dex_file=" << &entry.first
-          << " weak_root=" << data.weak_root
-          << " decoded_weak_root=" << self->DecodeJObject(data.weak_root)
-          << " dex_cache_data=" << &data;
+      LOG(FATAL_WITHOUT_ABORT) << "Registered dex file " << data.dex_file->GetLocation()
+                               << " oat_dex_file=" << other_oat_dex_file << " oat_file=" << oat_file
+                               << " oat_location="
+                               << (oat_file == nullptr ? "null" : oat_file->GetLocation())
+                               << " dex_file=" << &entry.first << " weak_root=" << data.weak_root
+                               << " decoded_weak_root=" << self->DecodeJObject(data.weak_root)
+                               << " dex_cache_data=" << &data;
     }
   }
   LOG(FATAL) << "Failed to find DexCache for OatDexFile "
@@ -4858,7 +5020,7 @@ ClassTable* ClassLinker::FindClassTable(Thread* self, ObjPtr<mirror::DexCache> d
   const DexFile* dex_file = dex_cache->GetDexFile();
   DCHECK(dex_file != nullptr);
   ReaderMutexLock mu(self, *Locks::dex_lock_);
-  auto it = dex_caches_.find(dex_file->Begin());
+  auto it = dex_caches_.find(GetDexCacheKey(*dex_file));
   if (it != dex_caches_.end()) {
     const DexCacheData& data = it->second;
     ObjPtr<mirror::DexCache> registered_dex_cache = DecodeDexCacheLocked(self, &data);
@@ -4879,7 +5041,7 @@ const ClassLinker::DexCacheData* ClassLinker::FindDexCacheDataLocked(
 }
 
 const ClassLinker::DexCacheData* ClassLinker::FindDexCacheDataLocked(const DexFile& dex_file) {
-  auto it = dex_caches_.find(dex_file.Begin());
+  auto it = dex_caches_.find(GetDexCacheKey(dex_file));
   return it != dex_caches_.end() ? &it->second : nullptr;
 }
 
@@ -5299,7 +5461,13 @@ verifier::FailureKind ClassLinker::VerifyClass(Thread* self,
     // verify at runtime.
     if (klass->ShouldVerifyAtRuntime()) {
       CHECK(Runtime::Current()->IsAotCompiler());
-      return verifier::FailureKind::kSoftFailure;
+      // `ClassLinker::VerifyClass()` must return the same failure kind on a retry.
+      // This assumption was previously broken by turning different failure kinds to
+      // a `kSoftFailure` on retry which can, for example, make the `VerifierDeps`
+      // collection non-deterministic for multi-threaded verification. Therefore we
+      // record the failure kind in the top two bits of the class flags. b/516486104
+      return enum_cast<verifier::FailureKind>(
+          klass->GetClassFlags() >> mirror::kClassFlagsAOTReVerifyFailureKindShift);
     }
 
     DCHECK_EQ(klass->GetStatus(), ClassStatus::kResolved);
@@ -5410,19 +5578,35 @@ verifier::FailureKind ClassLinker::VerifyClass(Thread* self,
   ResolveClassExceptionHandlerTypes(klass);
 
   if (Runtime::Current()->IsAotCompiler()) {
+    ClassStatus status = ClassStatus::kVerified;
     if (supertype != nullptr && supertype->ShouldVerifyAtRuntime()) {
       // Regardless of our own verification result, we need to verify the class
       // at runtime if the super class is not verified. This is required in case
       // we generate an app/boot image.
-      mirror::Class::SetStatus(klass, ClassStatus::kRetryVerificationAtRuntime, self);
+      status = ClassStatus::kRetryVerificationAtRuntime;
     } else if (verifier_failure == verifier::FailureKind::kNoFailure) {
-      mirror::Class::SetStatus(klass, ClassStatus::kVerified, self);
+      DCHECK_EQ(status, ClassStatus::kVerified);
     } else if (verifier_failure == verifier::FailureKind::kSoftFailure ||
                verifier_failure == verifier::FailureKind::kTypeChecksFailure) {
-      mirror::Class::SetStatus(klass, ClassStatus::kRetryVerificationAtRuntime, self);
+      status = ClassStatus::kRetryVerificationAtRuntime;
     } else {
-      mirror::Class::SetStatus(klass, ClassStatus::kVerifiedNeedsAccessChecks, self);
+      DCHECK_EQ(verifier_failure, verifier::FailureKind::kAccessChecksFailure);
+      status = ClassStatus::kVerifiedNeedsAccessChecks;
     }
+    if (status == ClassStatus::kRetryVerificationAtRuntime) {
+      // Record the failure kind in the top two bits of the class flags, see the
+      // `if (klass->ShouldVerifyAtRuntime())` code path above.
+      DCHECK_EQ(klass->GetClassFlags() >> mirror::kClassFlagsAOTReVerifyFailureKindShift, 0u);
+      static_assert(verifier::FailureKind::kLast == verifier::FailureKind::kHardFailure);
+      static constexpr size_t kBitsNeeded = MinimumBitsToStore(
+          static_cast<uint32_t>(verifier::FailureKind::kLast) - 1u);
+      static_assert(
+          mirror::kClassFlagsAOTReVerifyFailureKindShift + kBitsNeeded <= BitSizeOf<uint32_t>());
+      DCHECK_LE(enum_cast<uint32_t>(verifier_failure), MaxInt<uint32_t>(kBitsNeeded));
+      klass->AddRemoveClassFlags(
+          enum_cast<uint32_t>(verifier_failure) << mirror::kClassFlagsAOTReVerifyFailureKindShift);
+    }
+    mirror::Class::SetStatus(klass, status, self);
     // Notify the compiler about the verification status, in case the class
     // was verified implicitly (eg super class of a compiled class). When the
     // compiler unloads dex file after compilation, we still want to keep
@@ -5466,18 +5650,6 @@ bool ClassLinker::VerifyClassUsingOatFile(Thread* self,
                                           const DexFile& dex_file,
                                           Handle<mirror::Class> klass,
                                           ClassStatus& oat_file_class_status) {
-  // If we're compiling, we can only verify the class using the oat file if
-  // we are not compiling the image or if the class we're verifying is not part of
-  // the compilation unit (app - dependencies). We will let the compiler callback
-  // tell us about the latter.
-  if (Runtime::Current()->IsAotCompiler()) {
-    CompilerCallbacks* callbacks = Runtime::Current()->GetCompilerCallbacks();
-    // We are compiling an app (not the image).
-    if (!callbacks->CanUseOatStatusForVerification(klass.Get())) {
-      return false;
-    }
-  }
-
   const OatDexFile* oat_dex_file = dex_file.GetOatDexFile();
   // In case we run without an image there won't be a backing oat file.
   if (oat_dex_file == nullptr || oat_dex_file->GetOatFile() == nullptr) {
@@ -5551,10 +5723,15 @@ void ClassLinker::ResolveMethodExceptionHandlerTypes(ArtMethod* method) {
     return;  // nothing to process
   }
   const uint8_t* handlers_ptr = accessor.GetCatchHandlerData(0);
+  const dex::CodeItem* code_item = method->GetCodeItem();
   CHECK(method->GetDexFile()->IsInDataSection(handlers_ptr))
       << method->PrettyMethod()
       << "@" << method->GetDexFile()->GetLocation()
-      << "@" << reinterpret_cast<const void*>(handlers_ptr);
+      << " DataSection=" << reinterpret_cast<const void*>(method->GetDexFile()->DataBegin())
+      << "+" << method->GetDexFile()->DataSize()
+      << " handlers_ptr=" << reinterpret_cast<const void*>(handlers_ptr)
+      << " code_item=" << reinterpret_cast<const void*>(code_item)
+      << " is_copied=" << method->IsCopied();
 
   uint32_t handlers_size = DecodeUnsignedLeb128(&handlers_ptr);
   for (uint32_t idx = 0; idx < handlers_size; idx++) {
@@ -5635,13 +5812,11 @@ ObjPtr<mirror::Class> ClassLinker::CreateProxyClass(ScopedObjectAccessAlreadyRun
   // 1. Create a static field 'interfaces' that holds the _declared_ interfaces implemented by
   // our proxy, so Class.getInterfaces doesn't return the flattened set.
   ArtField& interfaces_sfield = fields->At(0);
-  interfaces_sfield.SetDexFieldIndex(0);
   interfaces_sfield.SetDeclaringClass(temp_klass.Get());
   interfaces_sfield.SetAccessFlags(kAccStatic | kAccPublic | kAccFinal);
 
   // 2. Create a static field 'throws' that holds exceptions thrown by our methods.
   ArtField& throws_sfield = fields->At(1);
-  throws_sfield.SetDexFieldIndex(1);
   throws_sfield.SetDeclaringClass(temp_klass.Get());
   throws_sfield.SetAccessFlags(kAccStatic | kAccPublic | kAccFinal);
 
@@ -5750,14 +5925,9 @@ ObjPtr<mirror::Class> ClassLinker::CreateProxyClass(ScopedObjectAccessAlreadyRun
   CHECK(temp_klass->IsRetired());
   CHECK_NE(temp_klass.Get(), klass.Get());
 
-  CHECK_EQ(interfaces_sfield.GetDeclaringClass(), klass.Get());
   interfaces_sfield.SetObject<false>(
-      klass.Get(),
-      soa.Decode<mirror::ObjectArray<mirror::Class>>(interfaces));
-  CHECK_EQ(throws_sfield.GetDeclaringClass(), klass.Get());
-  throws_sfield.SetObject<false>(
-      klass.Get(),
-      proxied_throws.Get());
+      klass.Get(), klass.Get(), soa.Decode<mirror::ObjectArray<mirror::Class>>(interfaces));
+  throws_sfield.SetObject<false>(klass.Get(), klass.Get(), proxied_throws.Get());
 
   Runtime::Current()->GetRuntimeCallbacks()->ClassPrepare(temp_klass, klass);
 
@@ -5786,7 +5956,7 @@ ObjPtr<mirror::Class> ClassLinker::CreateProxyClass(ScopedObjectAccessAlreadyRun
 
     index = 0;
     for (ArtMethod& m : klass->GetMethods(image_pointer_size_)) {
-      if (m.IsVirtual()) {
+      if (m.IsVirtual() && !m.IsCopied()) {
         CheckProxyMethod(&m, proxied_methods[index++]);
       }
     }
@@ -5795,11 +5965,11 @@ ObjPtr<mirror::Class> ClassLinker::CreateProxyClass(ScopedObjectAccessAlreadyRun
     Handle<mirror::String> decoded_name = hs2.NewHandle(soa.Decode<mirror::String>(name));
     std::string interfaces_field_name(StringPrintf("java.lang.Class[] %s.interfaces",
                                                    decoded_name->ToModifiedUtf8().c_str()));
-    CHECK_EQ(ArtField::PrettyField(klass->GetField(0)), interfaces_field_name);
+    CHECK_EQ(ArtField::PrettyField(klass->GetField(0), klass.Get()), interfaces_field_name);
 
     std::string throws_field_name(StringPrintf("java.lang.Class[][] %s.throws",
                                                decoded_name->ToModifiedUtf8().c_str()));
-    CHECK_EQ(ArtField::PrettyField(klass->GetField(1)), throws_field_name);
+    CHECK_EQ(ArtField::PrettyField(klass->GetField(1), klass.Get()), throws_field_name);
 
     CHECK_EQ(klass.Get()->GetProxyInterfaces(),
              soa.Decode<mirror::ObjectArray<mirror::Class>>(interfaces));
@@ -6141,27 +6311,6 @@ bool ClassLinker::InitializeClass(Thread* self,
     Handle<mirror::ClassLoader> class_loader(hs.NewHandle(klass->GetClassLoader()));
     Handle<mirror::DexCache> dex_cache(hs.NewHandle(klass->GetDexCache()));
 
-    // Eagerly fill in static fields so that the we don't have to do as many expensive
-    // Class::FindStaticField in ResolveField.
-    for (size_t i = 0; i < klass->NumFields(); ++i) {
-      ArtField* field = klass->GetField(i);
-      if (!field->IsStatic()) {
-        continue;
-      }
-      const uint32_t field_idx = field->GetDexFieldIndex();
-      ArtField* resolved_field = dex_cache->GetResolvedField(field_idx);
-      if (resolved_field == nullptr) {
-        // Populating cache of a dex file which defines `klass` should always be allowed.
-        DCHECK(!hiddenapi::ShouldDenyAccessToMember(
-            field,
-            hiddenapi::AccessContext(class_loader.Get(), dex_cache.Get()),
-            hiddenapi::AccessMethod::kCheckWithPolicy));
-        dex_cache->SetResolvedField(field_idx, field);
-      } else {
-        DCHECK_EQ(field, resolved_field);
-      }
-    }
-
     annotations::RuntimeEncodedStaticFieldValueIterator value_it(dex_cache,
                                                                  class_loader,
                                                                  this,
@@ -6175,14 +6324,15 @@ bool ClassLinker::InitializeClass(Thread* self,
         if (!value_it.HasNext()) {
           break;
         }
-        ArtField* art_field = ResolveField(field.GetIndex(),
-                                           dex_cache,
-                                           class_loader,
-                                           /* is_static= */ true);
+        auto [cls, art_field] = ResolveField(field.GetIndex(),
+                                             dex_cache,
+                                             class_loader,
+                                             /* is_static= */ true);
+        DCHECK_EQ(klass.Get(), cls);
         if (Runtime::Current()->IsActiveTransaction()) {
-          value_it.ReadValueToField<true>(art_field);
+          value_it.ReadValueToField<true>(klass, art_field);
         } else {
-          value_it.ReadValueToField<false>(art_field);
+          value_it.ReadValueToField<false>(klass, art_field);
         }
         if (self->IsExceptionPending()) {
           break;
@@ -6593,7 +6743,7 @@ void ClassLinker::FixupTemporaryDeclaringClass(ObjPtr<mirror::Class> temp_class,
                                                ObjPtr<mirror::Class> new_class) {
   DCHECK_EQ(temp_class->NumFields(), 0u);
   for (ArtField& field : new_class->GetFields()) {
-    if (field.GetDeclaringClass() == temp_class) {
+    if (field.IsValid() && field.GetDeclaringClassDeprecated() == temp_class) {
       field.SetDeclaringClass(new_class);
     }
   }
@@ -7066,7 +7216,9 @@ void ClassLinker::SetIMTRef(ArtMethod* unimplemented_method,
   }
 }
 
-void ClassLinker::FillIMTAndConflictTables(ObjPtr<mirror::Class> klass) {
+void ClassLinker::FillIMTAndConflictTables(
+    ObjPtr<mirror::Class> klass,
+    const ProfileCompilationInfo* profile_info) {
   DCHECK(klass->ShouldHaveImt()) << klass->PrettyClass();
   DCHECK(!klass->IsTemp()) << klass->PrettyClass();
   ArtMethod* imt_data[ImTable::kSize];
@@ -7082,7 +7234,8 @@ void ClassLinker::FillIMTAndConflictTables(ObjPtr<mirror::Class> klass) {
                        klass,
                        /*create_conflict_tables=*/true,
                        &new_conflict,
-                       &imt_data[0]);
+                       &imt_data[0],
+                       profile_info);
   }
   // Compare the IMT with the super class including the conflict methods. If they are equivalent,
   // we can just use the same pointer.
@@ -7137,13 +7290,44 @@ ImtConflictTable* ClassLinker::CreateImtConflictTable(size_t count, LinearAlloc*
   return CreateImtConflictTable(count, linear_alloc, image_pointer_size_);
 }
 
+// Computes additive weights based on profile hotness flags to establish a strict priority
+// hierarchy: Hot (1000) > Startup (500) > PostStartup (100) > Unprofiled (0).
+// Combined flags (e.g., Hot + Startup = 1500) sort above single-flag entries.
+static uint32_t GetImtMethodWeight(const ProfileCompilationInfo* profile_info, ArtMethod* method)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  DCHECK(profile_info != nullptr);
+  DCHECK(method != nullptr);
+  if (method->IsRuntimeMethod()) {
+    return 0u;
+  }
+  const DexFile* dex_file = method->GetDexFile();
+  if (dex_file == nullptr) {
+    return 0u;
+  }
+  uint32_t method_idx = method->GetDexMethodIndex();
+  ProfileCompilationInfo::MethodHotness hotness =
+      profile_info->GetMethodHotness(MethodReference(dex_file, method_idx));
+  uint32_t weight = 0u;
+  if (hotness.IsHot()) {
+    weight += 1000u;
+  }
+  if (hotness.IsStartup()) {
+    weight += 500u;
+  }
+  if (hotness.IsPostStartup()) {
+    weight += 100u;
+  }
+  return weight;
+}
+
 void ClassLinker::FillIMTFromIfTable(ObjPtr<mirror::IfTable> if_table,
                                      ArtMethod* unimplemented_method,
                                      ArtMethod* imt_conflict_method,
                                      ObjPtr<mirror::Class> klass,
                                      bool create_conflict_tables,
                                      /*out*/bool* new_conflict,
-                                     /*out*/ArtMethod** imt) {
+                                     /*out*/ArtMethod** imt,
+                                     const ProfileCompilationInfo* profile_info) {
   uint32_t conflict_counts[ImTable::kSize] = {};
   for (size_t i = 0, length = if_table->Count(); i < length; ++i) {
     ObjPtr<mirror::Class> interface = if_table->GetInterface(i);
@@ -7211,6 +7395,17 @@ void ClassLinker::FillIMTFromIfTable(ObjPtr<mirror::IfTable> if_table,
       }
     }
 
+    // If profile info is available, we sort conflict entries by weight and then fill the conflict
+    // tables with hotter methods first.
+    struct WeightedConflictEntry {
+      ArtMethod* interface_method;
+      ArtMethod* implementation_method;
+      uint32_t weight;
+    };
+    std::vector<std::vector<WeightedConflictEntry>> weighted_conflict_entries;
+    if (profile_info != nullptr) {
+      weighted_conflict_entries.resize(ImTable::kSize);
+    }
     for (size_t i = 0, length = if_table->Count(); i < length; ++i) {
       ObjPtr<mirror::Class> interface = if_table->GetInterface(i);
       ObjPtr<mirror::PointerArray> method_array = if_table->GetMethodArrayOrNull(i);
@@ -7227,10 +7422,36 @@ void ClassLinker::FillIMTFromIfTable(ObjPtr<mirror::IfTable> if_table,
             imt[imt_index] == imt_conflict_method) {
           continue;
         }
+        if (profile_info == nullptr) {
+          ImtConflictTable* table = imt[imt_index]->GetImtConflictTable(image_pointer_size_);
+          const size_t num_entries = table->NumEntries(image_pointer_size_);
+          table->SetInterfaceMethod(num_entries, image_pointer_size_, &interface_method);
+          table->SetImplementationMethod(num_entries, image_pointer_size_, implementation_method);
+        } else {
+          uint32_t weight = std::max(GetImtMethodWeight(profile_info, &interface_method),
+                                     GetImtMethodWeight(profile_info, implementation_method));
+          weighted_conflict_entries[imt_index].push_back(
+              WeightedConflictEntry{&interface_method, implementation_method, weight});
+        }
+      }
+    }
+    if (profile_info != nullptr) {
+      for (size_t imt_index = 0; imt_index < ImTable::kSize; ++imt_index) {
+        auto& entries = weighted_conflict_entries[imt_index];
+        if (entries.empty()) {
+          continue;
+        }
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const WeightedConflictEntry& a, const WeightedConflictEntry& b) {
+                           return a.weight > b.weight;
+                         });
         ImtConflictTable* table = imt[imt_index]->GetImtConflictTable(image_pointer_size_);
-        const size_t num_entries = table->NumEntries(image_pointer_size_);
-        table->SetInterfaceMethod(num_entries, image_pointer_size_, &interface_method);
-        table->SetImplementationMethod(num_entries, image_pointer_size_, implementation_method);
+        for (size_t entry_idx = 0; entry_idx < entries.size(); ++entry_idx) {
+          table->SetInterfaceMethod(
+              entry_idx, image_pointer_size_, entries[entry_idx].interface_method);
+          table->SetImplementationMethod(
+              entry_idx, image_pointer_size_, entries[entry_idx].implementation_method);
+        }
       }
     }
   }
@@ -7792,6 +8013,35 @@ class ClassLinker::LinkMethodsHelper {
       REQUIRES_SHARED(Locks::mutator_lock_) COLD_ATTR;
 
   void ReallocMethods(ObjPtr<mirror::Class> klass) REQUIRES_SHARED(Locks::mutator_lock_);
+
+
+
+  ArtMethod* FindNonOverridableMethod(ObjPtr<mirror::Class> klass, ArtMethod& interface_method)
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    for (ObjPtr<mirror::Class> current_klass = klass;
+         current_klass != nullptr;
+         current_klass = current_klass->GetSuperClass()) {
+      for (ArtMethod& method : current_klass->GetDeclaredMethodsSlice(kPointerSize)) {
+        if (!method.IsVirtual()) {
+          continue;
+        }
+        DCHECK(!method.IsPrivate());
+        ArtMethod* np_method = method.GetInterfaceMethodIfProxy(kPointerSize);
+        if (np_method->GetNameView() == interface_method.GetNameView() &&
+            np_method->GetSignature() == interface_method.GetSignature()) {
+          if (method.IsPublic()) {
+            DCHECK(method.IsFinal());
+            return &method;
+          }
+          return nullptr;  // Hides superclass method, stop searching.
+        }
+      }
+    }
+    return nullptr;
+  }
+
+
+
   bool FinalizeIfTable(Handle<mirror::Class> klass,
                        MutableHandle<mirror::IfTable> iftable,
                        Handle<mirror::PointerArray> vtable,
@@ -8614,6 +8864,7 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
 
   auto update_imt = [=](size_t imt_index, ArtMethod* implementation)
       REQUIRES_SHARED(Locks::mutator_lock_) {
+    DCHECK(implementation != nullptr);
     // Place method in imt if entry is empty, place conflict otherwise.
     ArtMethod** imt_ptr = &out_imt[imt_index];
     class_linker->SetIMTRef(unimplemented_method,
@@ -8644,8 +8895,9 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
       ArtMethod* super_implementation = method_array->GetElementPtrSize<ArtMethod*, kPointerSize>(
           interface_method.GetMethodIndex());
       size_t vtable_index = super_implementation->GetMethodIndex();
-      ArtMethod* implementation =
-          vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
+      ArtMethod* implementation = (vtable_index == ArtMethod::kVTableIndexNonOverridable)
+          ? super_implementation
+          : vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
       // Check if we need to update IMT with this method, see above.
       if (reinterpret_cast<uintptr_t>(implementation) - imt_methods_begin < imt_methods_size) {
         update_imt(interface_method.GetImtIndex(), implementation);
@@ -8657,8 +8909,8 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
         Handle<mirror::PointerArray> old_method_array = hs.NewHandle(method_array);
         HandleWrapperObjPtr<mirror::Class> h_iface = hs.NewHandleWrapper(&iface);
         if (ifcount == super_ifcount && iftable.Get() == klass->GetSuperClass()->GetIfTable()) {
-          ObjPtr<mirror::IfTable> new_iftable = ObjPtr<mirror::IfTable>::DownCast(
-              mirror::ObjectArray<mirror::Object>::CopyOf(
+          ObjPtr<mirror::IfTable> new_iftable =
+              ObjPtr<mirror::IfTable>::DownCast(mirror::ObjectArray<mirror::Object>::CopyOfMovable(
                   iftable, self, ifcount * mirror::IfTable::kMax));
           if (new_iftable == nullptr) {
             return false;
@@ -8666,7 +8918,7 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
           iftable.Assign(new_iftable);
         }
         method_array = ObjPtr<mirror::PointerArray>::DownCast(
-            mirror::Array::CopyOf(old_method_array, self, old_method_array->GetLength()));
+            mirror::Array::CopyOfMovable(old_method_array, self, old_method_array->GetLength()));
         if (method_array == nullptr) {
           return false;
         }
@@ -8686,8 +8938,9 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
       ArtMethod* super_implementation = method_array->GetElementPtrSize<ArtMethod*, kPointerSize>(
           interface_method.GetMethodIndex());
       size_t vtable_index = super_implementation->GetMethodIndex();
-      ArtMethod* implementation =
-          vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
+      ArtMethod* implementation = (vtable_index == ArtMethod::kVTableIndexNonOverridable)
+          ? super_implementation
+          : vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
       method_array->SetElementPtrSize(
           interface_method.GetMethodIndex(), implementation, kPointerSize);
       // Check if we need to update IMT with this method, see above.
@@ -8709,10 +8962,12 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
       if (!interface_method.IsVirtual()) {
         continue;
       }
-      size_t vtable_index =
-          method_array->GetElementPtrSize<size_t, kPointerSize>(interface_method.GetMethodIndex());
-      ArtMethod* implementation =
-          vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
+      size_t vtable_index = method_array->GetElementPtrSize<size_t, kPointerSize>(
+          interface_method.GetMethodIndex());
+      ArtMethod* implementation = (vtable_index == ArtMethod::kVTableIndexNonOverridable)
+          ? FindNonOverridableMethod(klass.Get(), interface_method)
+          : vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
+      DCHECK(implementation != nullptr);
       method_array->SetElementPtrSize(
           interface_method.GetMethodIndex(), implementation, kPointerSize);
       if (!is_klass_abstract) {
@@ -8773,6 +9028,7 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::AllocateIfTableMethodArrays(
   }
   return true;
 }
+
 
 template <PointerSize kPointerSize>
 size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
@@ -8922,10 +9178,37 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
     for (ArtMethod& m : klass->GetMethods(kPointerSize)) {
       DCHECK(!m.IsCopied());
       if (m.IsVirtual() && !initialized_methods.IsBitSet(index)) {
-        m.SetMethodIndex(vtable_length);
-        ++vtable_length;
+        if (m.IsFinal()) {
+          m.SetMethodIndex(ArtMethod::kVTableIndexNonOverridable);
+        } else {
+          m.SetMethodIndex(vtable_length);
+          ++vtable_length;
+        }
       }
       ++index;
+    }
+  }
+
+  // Check if any non-overridden virtual method overrides a final method.
+  if (initialized_methods.NumSetBits() < declared_virtual_signatures.size()) {
+    for (ObjPtr<mirror::Class> current_super = super_class;
+         current_super != nullptr;
+         current_super = current_super->GetSuperClass()) {
+      for (ArtMethod& super_m : current_super->GetDeclaredMethodsSlice(kPointerSize)) {
+        if (super_m.IsFinalMethodWithoutVTableEntry() &&
+            klass->CanAccessMember(current_super, super_m.GetAccessFlags())) {
+          size_t hash = ComputeMethodHash(super_m.GetInterfaceMethodIfProxy(kPointerSize));
+          auto it = declared_virtual_signatures.FindWithHash(&super_m, hash);
+          if (it != declared_virtual_signatures.end()) {
+            sants.reset();
+            ArtMethod& m = klass->GetMethods(kPointerSize)[*it];
+            ThrowLinkageError(klass.Ptr(), "Method %s overrides final method in class %s",
+                              m.PrettyMethod().c_str(),
+                              current_super->PrettyDescriptor().c_str());
+            return 0;
+          }
+        }
+      }
     }
   }
 
@@ -8962,7 +9245,7 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
         continue;
       }
       size_t hash = ComputeMethodHash(&interface_method);
-      ArtMethod* vtable_method = nullptr;
+      ArtMethod* virtual_method = nullptr;
       auto it1 = declared_virtual_signatures.FindWithHash(&interface_method, hash);
       if (it1 != declared_virtual_signatures.end()) {
         ArtMethod& found_method = klass->GetMethods(kPointerSize)[*it1];
@@ -8970,7 +9253,7 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
         DCHECK(!found_method.IsCopied());
         // For interface overriding, we only look at public methods.
         if (found_method.IsPublic()) {
-          vtable_method = &found_method;
+          virtual_method = &found_method;
         }
       } else {
         // This situation should be rare (a superclass implements a method
@@ -8999,14 +9282,17 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
         }
         auto it2 = super_vtable_signatures.FindWithHash(&interface_method, hash);
         if (it2 != super_vtable_signatures.end()) {
-          vtable_method = super_vtable_accessor.GetVTableEntry(*it2);
+          virtual_method = super_vtable_accessor.GetVTableEntry(*it2);
+        } else {
+          // If not in super's vtable, check if it's implemented by a final method instead.
+          virtual_method = FindNonOverridableMethod(super_class, interface_method);
         }
       }
 
       uint32_t vtable_index = vtable_length;
-      if (vtable_method != nullptr) {
-        vtable_index = vtable_method->GetMethodIndexDuringLinking();
-        if (!vtable_method->IsOverridableByDefaultMethod()) {
+      if (virtual_method != nullptr) {
+        vtable_index = virtual_method->GetMethodIndexDuringLinking();
+        if (!virtual_method->IsOverridableByDefaultMethod()) {
           method_array->SetElementPtrSize(
               interface_method.GetMethodIndex(), vtable_index, kPointerSize);
           continue;
@@ -9015,7 +9301,7 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
 
       auto [it, inserted] = copied_method_records_.InsertWithHash(
           CopiedMethodRecord(&interface_method, vtable_index), hash);
-      if (vtable_method != nullptr) {
+      if (virtual_method != nullptr) {
         DCHECK_EQ(vtable_index, it->GetMethodIndex());
       } else if (inserted) {
         DCHECK_EQ(vtable_index, it->GetMethodIndex());
@@ -9039,7 +9325,7 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
   for (CopiedMethodRecord& record : copied_method_records_) {
     uint32_t vtable_index = record.GetMethodIndex();
     if (vtable_index < super_vtable_length) {
-      ArtMethod* super_method = super_vtable_accessor.GetVTableEntry(record.GetMethodIndex());
+      ArtMethod* super_method = super_vtable_accessor.GetVTableEntry(vtable_index);
       DCHECK(super_method->IsOverridableByDefaultMethod());
       record.FinalizeState(
           super_method, vtable_index, iftable, ifcount, super_iftable, super_ifcount);
@@ -9050,7 +9336,7 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
   }
   num_new_copied_methods_ = num_new_copied_methods;
 
-  if (UNLIKELY(!IsUint<16>(vtable_length))) {
+  if (UNLIKELY(vtable_length >= ArtMethod::kVTableIndexNonOverridable)) {
     sants.reset();
     ThrowClassFormatError(klass, "Too many methods defined on class: %zd", vtable_length);
     return 0u;
@@ -9366,6 +9652,9 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::LinkMethods(
         continue;
       }
       uint32_t vtable_index = method.GetMethodIndexDuringLinking();
+      if (vtable_index == ArtMethod::kVTableIndexNonOverridable) {
+        continue;
+      }
       vtable->SetElementPtrSize(vtable_index, &method, kPointerSize);
       if (UNLIKELY(vtable_index < same_signature_vtable_lists.size())) {
         // We may override more than one method according to JLS, see b/211854716.
@@ -9420,7 +9709,7 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::LinkJavaLangObjectMethods(
     Thread* self,
     Handle<mirror::Class> klass) {
   DCHECK_EQ(klass.Get(), GetClassRoot<mirror::Object>(class_linker_));
-  DCHECK_EQ(klass->NumVirtualMethods(), mirror::Object::kVTableLength);
+  DCHECK_EQ(klass->NumVirtualMethods(), mirror::Object::kNumVirtualMethods);
   static_assert(IsUint<16>(mirror::Object::kVTableLength));
   ObjPtr<mirror::PointerArray> vtable = AllocPointerArray(self, mirror::Object::kVTableLength);
   if (UNLIKELY(vtable == nullptr)) {
@@ -9430,6 +9719,10 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::LinkJavaLangObjectMethods(
   size_t index = 0;
   for (ArtMethod& m : klass->GetMethods(kPointerSize)) {
     if (m.IsVirtual()) {
+      if (m.IsFinal()) {
+        m.SetMethodIndex(ArtMethod::kVTableIndexNonOverridable);
+        continue;
+      }
       vtable->SetElementPtrSize(index, &m, kPointerSize);
       m.SetMethodIndex(index);
       ++index;
@@ -9488,7 +9781,9 @@ class ClassLinker::LinkFieldsHelper {
   static FieldTypeOrder FieldTypeOrderFromFirstDescriptorCharacter(char first_char);
 
   template <size_t kSize>
-  static MemberOffset AssignFieldOffset(ArtField* field, MemberOffset field_offset)
+  static MemberOffset AssignFieldOffset(ObjPtr<mirror::Class> declaring_class,
+                                        ArtField* field,
+                                        MemberOffset field_offset)
       REQUIRES_SHARED(Locks::mutator_lock_);
 };
 
@@ -9640,12 +9935,11 @@ class ClassLinker::LinkFieldsHelper::FieldGaps {
 };
 
 template <size_t kSize>
-ALWAYS_INLINE
-MemberOffset ClassLinker::LinkFieldsHelper::AssignFieldOffset(ArtField* field,
-                                                              MemberOffset field_offset) {
+ALWAYS_INLINE MemberOffset ClassLinker::LinkFieldsHelper::AssignFieldOffset(
+    ObjPtr<mirror::Class> declaring_class, ArtField* field, MemberOffset field_offset) {
   DCHECK_ALIGNED(field_offset.Uint32Value(), kSize);
-  DCHECK_EQ(Primitive::ComponentSize(field->GetTypeAsPrimitiveType()), kSize);
-  field->SetOffset(field_offset);
+  DCHECK_EQ(Primitive::ComponentSize(field->GetTypeAsPrimitiveType(declaring_class)), kSize);
+  field->SetOffset(declaring_class, field_offset);
   return MemberOffset(field_offset.Uint32Value() + kSize);
 }
 
@@ -9714,10 +10008,10 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
   DCHECK_LE(num_fields, 1u << 16);
   for (size_t i = 0; i != klass->NumFields(); ++i) {
     ArtField* field = &fields->At(i);
-    if (field->IsStatic() != is_static) {
+    if (!field->IsValid() || field->IsStatic() != is_static) {
       continue;
     }
-    const char* descriptor = field->GetTypeDescriptor();
+    const char* descriptor = field->GetTypeDescriptor(klass.Get());
     FieldTypeOrder field_type_order = FieldTypeOrderFromFirstDescriptorCharacter(descriptor[0]);
     uint16_t field_index = dchecked_integral_cast<uint16_t>(i);
     // Insert references to the start, other fields to the end.
@@ -9736,26 +10030,28 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
   DCHECK(std::is_sorted(
       sorted_fields.begin(),
       sorted_fields.begin() + num_reference_fields,
-      [fields](const auto& lhs, const auto& rhs) REQUIRES_SHARED(Locks::mutator_lock_) {
+      [fields, klass](const auto& lhs, const auto& rhs) REQUIRES_SHARED(Locks::mutator_lock_) {
         ArtField* lhs_field = &fields->At(lhs.field_index);
         ArtField* rhs_field = &fields->At(rhs.field_index);
-        CHECK_EQ(lhs_field->GetTypeAsPrimitiveType(), Primitive::kPrimNot);
-        CHECK_EQ(rhs_field->GetTypeAsPrimitiveType(), Primitive::kPrimNot);
-        CHECK_EQ(lhs_field->GetDexFieldIndex() < rhs_field->GetDexFieldIndex(),
-                 lhs.field_index < rhs.field_index);
-        return lhs_field->GetDexFieldIndex() < rhs_field->GetDexFieldIndex();
+        CHECK_EQ(lhs_field->GetTypeAsPrimitiveType(klass.Get()), Primitive::kPrimNot);
+        CHECK_EQ(rhs_field->GetTypeAsPrimitiveType(klass.Get()), Primitive::kPrimNot);
+        uint32_t lhs_idx = lhs_field->GetDexFieldIndex(klass.Get());
+        uint32_t rhs_idx = rhs_field->GetDexFieldIndex(klass.Get());
+        CHECK_EQ(lhs_idx < rhs_idx, lhs.field_index < rhs.field_index);
+        return lhs_idx < rhs_idx;
       }));
   // Primitive fields were stored in reverse order of their field index (and dex field index).
   DCHECK(std::is_sorted(
       sorted_fields.begin() + primitive_fields_start,
       sorted_fields.end(),
-      [fields](const auto& lhs, const auto& rhs) REQUIRES_SHARED(Locks::mutator_lock_) {
+      [fields, klass](const auto& lhs, const auto& rhs) REQUIRES_SHARED(Locks::mutator_lock_) {
         ArtField* lhs_field = &fields->At(lhs.field_index);
         ArtField* rhs_field = &fields->At(rhs.field_index);
-        CHECK_NE(lhs_field->GetTypeAsPrimitiveType(), Primitive::kPrimNot);
-        CHECK_NE(rhs_field->GetTypeAsPrimitiveType(), Primitive::kPrimNot);
-        CHECK_EQ(lhs_field->GetDexFieldIndex() > rhs_field->GetDexFieldIndex(),
-                 lhs.field_index > rhs.field_index);
+        CHECK_NE(lhs_field->GetTypeAsPrimitiveType(klass.Get()), Primitive::kPrimNot);
+        CHECK_NE(rhs_field->GetTypeAsPrimitiveType(klass.Get()), Primitive::kPrimNot);
+        uint32_t lhs_idx = lhs_field->GetDexFieldIndex(klass.Get());
+        uint32_t rhs_idx = rhs_field->GetDexFieldIndex(klass.Get());
+        CHECK_EQ(lhs_idx > rhs_idx, lhs.field_index > rhs.field_index);
         return lhs.field_index > rhs.field_index;
       }));
   // Sort the primitive fields by the field type order, then field index.
@@ -9772,19 +10068,20 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
   DCHECK(std::is_sorted(
       sorted_fields.begin() + primitive_fields_start,
       sorted_fields.end(),
-      [fields](const auto& lhs, const auto& rhs) REQUIRES_SHARED(Locks::mutator_lock_) {
+      [fields, klass](const auto& lhs, const auto& rhs) REQUIRES_SHARED(Locks::mutator_lock_) {
         ArtField* lhs_field = &fields->At(lhs.field_index);
         ArtField* rhs_field = &fields->At(rhs.field_index);
-        Primitive::Type lhs_type = lhs_field->GetTypeAsPrimitiveType();
+        Primitive::Type lhs_type = lhs_field->GetTypeAsPrimitiveType(klass.Get());
         CHECK_NE(lhs_type, Primitive::kPrimNot);
-        Primitive::Type rhs_type = rhs_field->GetTypeAsPrimitiveType();
+        Primitive::Type rhs_type = rhs_field->GetTypeAsPrimitiveType(klass.Get());
         CHECK_NE(rhs_type, Primitive::kPrimNot);
         if (lhs_type != rhs_type) {
           size_t lhs_size = Primitive::ComponentSize(lhs_type);
           size_t rhs_size = Primitive::ComponentSize(rhs_type);
           return (lhs_size != rhs_size) ? (lhs_size > rhs_size) : (lhs_type < rhs_type);
         } else {
-          return lhs_field->GetDexFieldIndex() < rhs_field->GetDexFieldIndex();
+          return lhs_field->GetDexFieldIndex(klass.Get()) <
+                 rhs_field->GetDexFieldIndex(klass.Get());
         }
       }));
 
@@ -9796,7 +10093,7 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
     field_offset = field_gaps.AlignFieldOffset<kReferenceSize>(field_offset);
     for (; index != num_reference_fields; ++index) {
       ArtField* field = &fields->At(sorted_fields[index].field_index);
-      field_offset = AssignFieldOffset<kReferenceSize>(field, field_offset);
+      field_offset = AssignFieldOffset<kReferenceSize>(klass.Get(), field, field_offset);
     }
   }
   // Process 64-bit fields.
@@ -9806,7 +10103,7 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
     while (index != num_fields &&
            sorted_fields[index].field_type_order <= FieldTypeOrder::kLast64BitType) {
       ArtField* field = &fields->At(sorted_fields[index].field_index);
-      field_offset = AssignFieldOffset<8u>(field, field_offset);
+      field_offset = AssignFieldOffset<8u>(klass.Get(), field, field_offset);
       ++index;
     }
   }
@@ -9816,14 +10113,15 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
     field_offset = field_gaps.AlignFieldOffset<4u>(field_offset);
     if (field_gaps.HasGap<4u>()) {
       ArtField* field = &fields->At(sorted_fields[index].field_index);
-      AssignFieldOffset<4u>(field, field_gaps.ReleaseGap<4u>());  // Ignore return value.
+      AssignFieldOffset<4u>(
+          klass.Get(), field, field_gaps.ReleaseGap<4u>());  // Ignore return value.
       ++index;
       DCHECK(!field_gaps.HasGap<4u>());  // There can be only one gap for a 32-bit field.
     }
     while (index != num_fields &&
            sorted_fields[index].field_type_order <= FieldTypeOrder::kLast32BitType) {
       ArtField* field = &fields->At(sorted_fields[index].field_index);
-      field_offset = AssignFieldOffset<4u>(field, field_offset);
+      field_offset = AssignFieldOffset<4u>(klass.Get(), field, field_offset);
       ++index;
     }
   }
@@ -9835,24 +10133,25 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
            sorted_fields[index].field_type_order <= FieldTypeOrder::kLast16BitType &&
            field_gaps.HasGap<2u>()) {
       ArtField* field = &fields->At(sorted_fields[index].field_index);
-      AssignFieldOffset<2u>(field, field_gaps.ReleaseGap<2u>());  // Ignore return value.
+      AssignFieldOffset<2u>(
+          klass.Get(), field, field_gaps.ReleaseGap<2u>());  // Ignore return value.
       ++index;
     }
     while (index != num_fields &&
            sorted_fields[index].field_type_order <= FieldTypeOrder::kLast16BitType) {
       ArtField* field = &fields->At(sorted_fields[index].field_index);
-      field_offset = AssignFieldOffset<2u>(field, field_offset);
+      field_offset = AssignFieldOffset<2u>(klass.Get(), field, field_offset);
       ++index;
     }
   }
   // Process 8-bit fields.
   for (; index != num_fields && field_gaps.HasGap<1u>(); ++index) {
     ArtField* field = &fields->At(sorted_fields[index].field_index);
-    AssignFieldOffset<1u>(field, field_gaps.ReleaseGap<1u>());  // Ignore return value.
+    AssignFieldOffset<1u>(klass.Get(), field, field_gaps.ReleaseGap<1u>());  // Ignore return value.
   }
   for (; index != num_fields; ++index) {
     ArtField* field = &fields->At(sorted_fields[index].field_index);
-    field_offset = AssignFieldOffset<1u>(field, field_offset);
+    field_offset = AssignFieldOffset<1u>(klass.Get(), field, field_offset);
   }
 
   self->EndAssertNoThreadSuspension(old_no_suspend_cause);
@@ -9867,9 +10166,9 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
     // Note that we cannot use WellKnownClasses fields yet, as this is not
     // initialized.
     CHECK_EQ(num_reference_fields, num_fields) << klass->PrettyClass();
-    CHECK_STREQ(fields->At(klass->NumFields() - 2).GetName(), "referent");
+    CHECK_STREQ(fields->At(klass->NumFields() - 2).GetName(klass.Get()), "referent");
     CHECK(!fields->At(klass->NumFields() - 2).IsStatic());
-    CHECK_STREQ(fields->At(klass->NumFields() - 1).GetName(), "slowPathEnabled");
+    CHECK_STREQ(fields->At(klass->NumFields() - 1).GetName(klass.Get()), "slowPathEnabled");
     CHECK(fields->At(klass->NumFields() - 1).IsStatic());
     --num_reference_fields;
   }
@@ -9928,27 +10227,27 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
                                 num_reference_fields *
                                     sizeof(mirror::HeapReference<mirror::Object>));
     MemberOffset current_ref_offset = start_ref_offset;
+    ArtField* prev_field = nullptr;
     for (size_t i = 0; i < klass->NumFields(); i++) {
       ArtField* field = &fields->At(i);
-      if (field->IsStatic() != is_static) {
+      if (!field->IsValid() || field->IsStatic() != is_static) {
         continue;
       }
       VLOG(class_linker) << "LinkFields: " << (is_static ? "static" : "instance")
-          << " class=" << klass->PrettyClass() << " field=" << field->PrettyField()
-          << " offset=" << field->GetOffsetDuringLinking();
-      if (i != 0) {
-        ArtField* const prev_field = &fields->At(i - 1);
-        // NOTE: The field names can be the same. This is not possible in the Java language
-        // but it's valid Java/dex bytecode and for example proguard can generate such bytecode.
-        DCHECK_LE(strcmp(prev_field->GetName(), field->GetName()), 0);
-      }
-      Primitive::Type type = field->GetTypeAsPrimitiveType();
+                         << " class=" << klass->PrettyClass()
+                         << " field=" << field->PrettyField(klass.Get())
+                         << " offset=" << field->GetOffsetDuringLinking(klass.Get());
+      // NOTE: The field names can be the same. This is not possible in the Java language
+      // but it's valid Java/dex bytecode and for example proguard can generate such bytecode.
+      DCHECK_IMPLIES(prev_field != nullptr,
+                     strcmp(prev_field->GetName(klass.Get()), field->GetName(klass.Get())) <= 0);
+      Primitive::Type type = field->GetTypeAsPrimitiveType(klass.Get());
       bool is_primitive = type != Primitive::kPrimNot;
       if (klass->DescriptorEquals("Ljava/lang/ref/Reference;") &&
-          strcmp("referent", field->GetName()) == 0) {
+          strcmp("referent", field->GetName(klass.Get())) == 0) {
         is_primitive = true;  // We lied above, so we have to expect a lie here.
       }
-      MemberOffset offset = field->GetOffsetDuringLinking();
+      MemberOffset offset = field->GetOffsetDuringLinking(klass.Get());
       if (is_primitive) {
         if (offset.Uint32Value() < end_ref_offset.Uint32Value()) {
           // Shuffled before references.
@@ -9963,6 +10262,7 @@ bool ClassLinker::LinkFieldsHelper::LinkFields(ClassLinker* class_linker,
         current_ref_offset = MemberOffset(current_ref_offset.Uint32Value() +
                                           sizeof(mirror::HeapReference<mirror::Object>));
       }
+      prev_field = field;
     }
     CHECK_EQ(current_ref_offset.Uint32Value(), end_ref_offset.Uint32Value());
   }
@@ -10248,7 +10548,7 @@ bool ClassLinker::VerifyRecordClass(Handle<mirror::Class> klass, ObjPtr<mirror::
   } else {
     ObjPtr<mirror::Class> java_lang_Record =
         WellKnownClasses::ToClass(WellKnownClasses::java_lang_Record);
-    if (super.Ptr() != java_lang_Record.Ptr()) {
+    if (super != java_lang_Record) {
       return true;
     }
   }
@@ -10317,10 +10617,10 @@ class ValueClassAnnotationVisitor final : public annotations::AnnotationVisitor 
 // @jdk.internal.ValueBased annotation. This work is behind a flag and for simplicity sake this
 // method always returns true. The full fledged feature will have all validations in place.
 bool ClassLinker::VerifyValueClass(Handle<mirror::Class> klass) {
-  if (!com::android::art::flags::value_classes()) {
+  // @ValueBased is applicable to BCP classes only.
+  if (!klass->IsBootStrapClassLoaded()) {
     return true;
   }
-
   ValueClassAnnotationVisitor visitor;
   annotations::VisitClassAnnotations(klass, &visitor);
   if (visitor.IsValueClass()) {
@@ -10352,13 +10652,17 @@ ObjPtr<mirror::String> ClassLinker::DoResolveString(dex::StringIndex string_idx,
 }
 
 ObjPtr<mirror::String> ClassLinker::DoLookupString(dex::StringIndex string_idx,
-                                                   ObjPtr<mirror::DexCache> dex_cache) {
+                                                   ObjPtr<mirror::DexCache> dex_cache,
+                                                   bool search_weak_interns_if_accessible) {
   DCHECK(dex_cache != nullptr);
   const DexFile& dex_file = *dex_cache->GetDexFile();
   uint32_t utf16_length;
   const char* utf8_data = dex_file.GetStringDataAndUtf16Length(string_idx, &utf16_length);
-  ObjPtr<mirror::String> string =
-      intern_table_->LookupStrong(Thread::Current(), utf16_length, utf8_data);
+  if (!com::android::art::flags::weak_const_string()) {
+    search_weak_interns_if_accessible = false;  // Weak const-string interns not enabled.
+  }
+  ObjPtr<mirror::String> string = intern_table_->Lookup(
+      Thread::Current(), utf16_length, utf8_data, search_weak_interns_if_accessible);
   if (string != nullptr) {
     dex_cache->SetResolvedString(string_idx, string);
   }
@@ -10402,21 +10706,13 @@ ObjPtr<mirror::Class> ClassLinker::LookupResolvedType(std::string_view descripto
   return (type != nullptr && type->IsResolved()) ? type : nullptr;
 }
 
-template <typename RefType>
-ObjPtr<mirror::Class> ClassLinker::DoResolveType(dex::TypeIndex type_idx, RefType referrer) {
+ObjPtr<mirror::Class> ClassLinker::DoResolveType(dex::TypeIndex type_idx,
+                                                 ObjPtr<mirror::Class> referrer) {
   StackHandleScope<2> hs(Thread::Current());
   Handle<mirror::DexCache> dex_cache(hs.NewHandle(referrer->GetDexCache()));
   Handle<mirror::ClassLoader> class_loader(hs.NewHandle(referrer->GetClassLoader()));
   return DoResolveType(type_idx, dex_cache, class_loader);
 }
-
-// Instantiate the above.
-template ObjPtr<mirror::Class> ClassLinker::DoResolveType(dex::TypeIndex type_idx,
-                                                          ArtField* referrer);
-template ObjPtr<mirror::Class> ClassLinker::DoResolveType(dex::TypeIndex type_idx,
-                                                          ArtMethod* referrer);
-template ObjPtr<mirror::Class> ClassLinker::DoResolveType(dex::TypeIndex type_idx,
-                                                          ObjPtr<mirror::Class> referrer);
 
 ObjPtr<mirror::Class> ClassLinker::DoResolveType(dex::TypeIndex type_idx,
                                                  Handle<mirror::DexCache> dex_cache,
@@ -10464,29 +10760,34 @@ ArtMethod* ClassLinker::FindResolvedMethod(ObjPtr<mirror::Class> klass,
     resolved = klass->FindClassMethod(dex_cache, method_idx, image_pointer_size_);
   }
   DCHECK(resolved == nullptr || resolved->GetDeclaringClassUnchecked() != nullptr);
-  if (resolved != nullptr &&
-      // We pass AccessMethod::kCheck instead of kLinking to not warn yet on the
-      // access, as we'll be looking if the method can be accessed through an
-      // interface.
-      hiddenapi::ShouldDenyAccessToMember(resolved,
-                                          hiddenapi::AccessContext(class_loader, dex_cache),
-                                          hiddenapi::AccessMethod::kCheck)) {
-    // The resolved method that we have found cannot be accessed due to
-    // hiddenapi (typically it is declared up the hierarchy and is not an SDK
-    // method). Try to find an interface method from the implemented interfaces which is
-    // part of the SDK.
-    ArtMethod* itf_method = klass->FindAccessibleInterfaceMethod(resolved, image_pointer_size_);
-    if (itf_method == nullptr) {
-      // No interface method. Call ShouldDenyAccessToMember again but this time
-      // with AccessMethod::kLinking to ensure that an appropriate warning is
-      // logged and the enforcement policy is applied.
-      if (hiddenapi::ShouldDenyAccessToMember(resolved,
-                                              hiddenapi::AccessContext(class_loader, dex_cache),
-                                              hiddenapi::AccessMethod::kLinking)) {
-        resolved = nullptr;
+  StackHandleScope<1> hs(Thread::Current());
+  if (resolved != nullptr) {
+    Handle<mirror::Class> declaring_class = hs.NewHandle(resolved->GetDeclaringClass());
+    // We pass AccessMethod::kCheck instead of kLinking to not warn yet on the
+    // access, as we'll be looking if the method can be accessed through an
+    // interface.
+    if (hiddenapi::ShouldDenyAccessToMember(declaring_class,
+                                            resolved,
+                                            hiddenapi::AccessContext(class_loader, dex_cache),
+                                            hiddenapi::AccessMethod::kCheck)) {
+      // The resolved method that we have found cannot be accessed due to
+      // hiddenapi (typically it is declared up the hierarchy and is not an SDK
+      // method). Try to find an interface method from the implemented interfaces which is
+      // part of the SDK.
+      ArtMethod* itf_method = klass->FindAccessibleInterfaceMethod(resolved, image_pointer_size_);
+      if (itf_method == nullptr) {
+        // No interface method. Call ShouldDenyAccessToMember again but this time
+        // with AccessMethod::kLinking to ensure that an appropriate warning is
+        // logged and the enforcement policy is applied.
+        if (hiddenapi::ShouldDenyAccessToMember(declaring_class,
+                                                resolved,
+                                                hiddenapi::AccessContext(class_loader, dex_cache),
+                                                hiddenapi::AccessMethod::kLinking)) {
+          resolved = nullptr;
+        }
+      } else {
+        // We found an interface method that is accessible, continue with the resolved method.
       }
-    } else {
-      // We found an interface method that is accessible, continue with the resolved method.
     }
   }
   if (resolved != nullptr) {
@@ -10516,8 +10817,14 @@ static bool CheckNoSuchMethod(ArtMethod* method,
                               ObjPtr<mirror::DexCache> dex_cache,
                               ObjPtr<mirror::ClassLoader> class_loader)
       REQUIRES_SHARED(Locks::mutator_lock_) {
-  DCHECK(dex_cache->GetClassLoader().Ptr() == class_loader.Ptr());
-  return method == nullptr || hiddenapi::ShouldDenyAccessToMember(
+  DCHECK(dex_cache->GetClassLoader() == class_loader);
+  if (method == nullptr) {
+    return true;
+  }
+  StackHandleScope<1> hs(Thread::Current());
+  Handle<mirror::Class> declaring_class = hs.NewHandle(method->GetDeclaringClass());
+  return hiddenapi::ShouldDenyAccessToMember(
+                                  declaring_class,
                                   method,
                                   hiddenapi::AccessContext(class_loader, dex_cache),
                                   hiddenapi::AccessMethod::kCheckWithPolicy);  // no warnings
@@ -10566,11 +10873,12 @@ ArtMethod* ClassLinker::ResolveMethodId(uint32_t method_idx,
   return FindResolvedMethod(klass, dex_cache.Get(), class_loader.Get(), method_idx);
 }
 
-ArtField* ClassLinker::LookupResolvedField(uint32_t field_idx,
-                                           ObjPtr<mirror::DexCache> dex_cache,
-                                           ObjPtr<mirror::ClassLoader> class_loader,
-                                           bool is_static) {
-  DCHECK(dex_cache->GetClassLoader().Ptr() == class_loader.Ptr());
+std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::LookupResolvedField(
+    uint32_t field_idx,
+    ObjPtr<mirror::DexCache> dex_cache,
+    ObjPtr<mirror::ClassLoader> class_loader,
+    bool is_static) {
+  DCHECK(dex_cache->GetClassLoader() == class_loader);
   const DexFile& dex_file = *dex_cache->GetDexFile();
   const dex::FieldId& field_id = dex_file.GetFieldId(field_idx);
   ObjPtr<mirror::Class> klass = dex_cache->GetResolvedType(field_id.class_idx_);
@@ -10579,78 +10887,78 @@ ArtField* ClassLinker::LookupResolvedField(uint32_t field_idx,
   }
   if (klass == nullptr) {
     // The class has not been resolved yet, so the field is also unresolved.
-    return nullptr;
+    return std::make_pair(nullptr, nullptr);
   }
   DCHECK(klass->IsResolved());
 
   return FindResolvedField(klass, dex_cache, class_loader, field_idx, is_static);
 }
 
-ArtField* ClassLinker::ResolveFieldJLS(uint32_t field_idx,
-                                       Handle<mirror::DexCache> dex_cache,
-                                       Handle<mirror::ClassLoader> class_loader) {
+std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::ResolveFieldJLS(
+    uint32_t field_idx,
+    Handle<mirror::DexCache> dex_cache,
+    Handle<mirror::ClassLoader> class_loader) {
   DCHECK(dex_cache != nullptr);
   DCHECK(dex_cache->GetClassLoader() == class_loader.Get());
   Thread::PoisonObjectPointersOnCurrentThread();
-  ArtField* resolved = dex_cache->GetResolvedField(field_idx);
-  if (resolved != nullptr) {
-    return resolved;
-  }
+
   const DexFile& dex_file = *dex_cache->GetDexFile();
   const dex::FieldId& field_id = dex_file.GetFieldId(field_idx);
   ObjPtr<mirror::Class> klass = ResolveType(field_id.class_idx_, dex_cache, class_loader);
   if (klass == nullptr) {
     DCHECK(Thread::Current()->IsExceptionPending());
-    return nullptr;
+    return std::make_pair(nullptr, nullptr);
   }
 
-  resolved = FindResolvedFieldJLS(klass, dex_cache.Get(), class_loader.Get(), field_idx);
-  if (resolved == nullptr) {
+  auto pair = FindResolvedFieldJLS(klass, dex_cache.Get(), class_loader.Get(), field_idx);
+  if (pair.first == nullptr) {
     const char* name = dex_file.GetFieldName(field_id);
     const char* type = dex_file.GetFieldTypeDescriptor(field_id);
     ThrowNoSuchFieldError("", klass, type, name);
   }
-  return resolved;
+  return pair;
 }
 
-ArtField* ClassLinker::FindResolvedField(ObjPtr<mirror::Class> klass,
-                                         ObjPtr<mirror::DexCache> dex_cache,
-                                         ObjPtr<mirror::ClassLoader> class_loader,
-                                         uint32_t field_idx,
-                                         bool is_static) {
+std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::FindResolvedField(
+    ObjPtr<mirror::Class> klass,
+    ObjPtr<mirror::DexCache> dex_cache,
+    ObjPtr<mirror::ClassLoader> class_loader,
+    uint32_t field_idx,
+    bool is_static) {
   DCHECK(dex_cache->GetClassLoader() == class_loader);
-  ArtField* resolved = klass->FindField(dex_cache, field_idx);
+  auto [cls, resolved] = klass->FindField(dex_cache, field_idx);
+  StackHandleScope<1> hs(Thread::Current());
+  Handle<mirror::Class> declaring_class = hs.NewHandle(cls);
   if (resolved == nullptr ||
       is_static != resolved->IsStatic() ||
-      hiddenapi::ShouldDenyAccessToMember(resolved,
+      hiddenapi::ShouldDenyAccessToMember(declaring_class,
+                                          resolved,
                                           hiddenapi::AccessContext(class_loader, dex_cache),
                                           hiddenapi::AccessMethod::kLinking)) {
-    return nullptr;
+    return std::make_pair(nullptr, nullptr);
   }
 
-  dex_cache->SetResolvedField(field_idx, resolved);
-  return resolved;
+  return std::make_pair(cls, resolved);
 }
 
-ArtField* ClassLinker::FindResolvedFieldJLS(ObjPtr<mirror::Class> klass,
-                                            ObjPtr<mirror::DexCache> dex_cache,
-                                            ObjPtr<mirror::ClassLoader> class_loader,
-                                            uint32_t field_idx) {
-  DCHECK(dex_cache->GetClassLoader().Ptr() == class_loader.Ptr());
-  ArtField* resolved = klass->FindField(dex_cache, field_idx);
-
-  if (resolved != nullptr &&
-      hiddenapi::ShouldDenyAccessToMember(resolved,
+std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::FindResolvedFieldJLS(
+    ObjPtr<mirror::Class> klass,
+    ObjPtr<mirror::DexCache> dex_cache,
+    ObjPtr<mirror::ClassLoader> class_loader,
+    uint32_t field_idx) {
+  DCHECK(dex_cache->GetClassLoader() == class_loader);
+  auto [cls, resolved] = klass->FindField(dex_cache, field_idx);
+  StackHandleScope<1> hs(Thread::Current());
+  Handle<mirror::Class> declaring_class = hs.NewHandle(cls);
+  if (resolved == nullptr ||
+      hiddenapi::ShouldDenyAccessToMember(declaring_class,
+                                          resolved,
                                           hiddenapi::AccessContext(class_loader, dex_cache),
                                           hiddenapi::AccessMethod::kLinking)) {
-    resolved = nullptr;
+    return std::make_pair(nullptr, nullptr);
   }
 
-  if (resolved != nullptr) {
-    dex_cache->SetResolvedField(field_idx, resolved);
-  }
-
-  return resolved;
+  return std::make_pair(cls, resolved);
 }
 
 ObjPtr<mirror::MethodType> ClassLinker::ResolveMethodType(
@@ -10779,18 +11087,17 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForField(
       UNREACHABLE();
   }
 
-  ArtField* target_field =
+  auto [target_class, target_field] =
       ResolveField(method_handle.field_or_method_idx_, referrer, is_static);
   if (LIKELY(target_field != nullptr)) {
-    DCHECK_EQ(is_static, target_field->IsStatic()) << target_field->PrettyField();
-    ObjPtr<mirror::Class> target_class = target_field->GetDeclaringClass();
+    DCHECK_EQ(is_static, target_field->IsStatic()) << target_field->PrettyField(target_class);
     ObjPtr<mirror::Class> referring_class = referrer->GetDeclaringClass();
     if (UNLIKELY(!referring_class->CanAccessMember(target_class, target_field->GetAccessFlags()))) {
-      ThrowIllegalAccessErrorField(referring_class, target_field);
+      ThrowIllegalAccessErrorField(referring_class, target_class, target_field);
       return nullptr;
     }
     if (UNLIKELY(is_put && target_field->IsFinal())) {
-      ThrowIllegalAccessErrorField(referring_class, target_field);
+      ThrowIllegalAccessErrorField(referring_class, target_class, target_field);
       return nullptr;
     }
   } else {
@@ -10798,8 +11105,9 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForField(
     return nullptr;
   }
 
-  StackHandleScope<5> hs(self);
+  StackHandleScope<6> hs(self);
   ObjPtr<mirror::Class> array_of_class = GetClassRoot<mirror::ObjectArray<mirror::Class>>(this);
+  Handle<mirror::Class> h_target_class = hs.NewHandle(target_class);
   Handle<mirror::ObjectArray<mirror::Class>> method_params(hs.NewHandle(
       mirror::ObjectArray<mirror::Class>::Alloc(self, array_of_class, num_params)));
   if (UNLIKELY(method_params == nullptr)) {
@@ -10810,23 +11118,23 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForField(
   Handle<mirror::Class> return_type;
   switch (handle_type) {
     case DexFile::MethodHandleType::kStaticPut: {
-      method_params->Set(0, target_field->ResolveType());
+      method_params->Set(0, target_field->ResolveType(h_target_class.Get()));
       return_type = hs.NewHandle(GetClassRoot(ClassRoot::kPrimitiveVoid, this));
       break;
     }
     case DexFile::MethodHandleType::kStaticGet: {
-      return_type = hs.NewHandle(target_field->ResolveType());
+      return_type = hs.NewHandle(target_field->ResolveType(h_target_class.Get()));
       break;
     }
     case DexFile::MethodHandleType::kInstancePut: {
-      method_params->Set(0, target_field->GetDeclaringClass());
-      method_params->Set(1, target_field->ResolveType());
+      method_params->Set(0, h_target_class.Get());
+      method_params->Set(1, target_field->ResolveType(h_target_class.Get()));
       return_type = hs.NewHandle(GetClassRoot(ClassRoot::kPrimitiveVoid, this));
       break;
     }
     case DexFile::MethodHandleType::kInstanceGet: {
-      method_params->Set(0, target_field->GetDeclaringClass());
-      return_type = hs.NewHandle(target_field->ResolveType());
+      method_params->Set(0, h_target_class.Get());
+      return_type = hs.NewHandle(target_field->ResolveType(h_target_class.Get()));
       break;
     }
     case DexFile::MethodHandleType::kInvokeStatic:
@@ -10858,7 +11166,10 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForField(
   }
 
   Handle<mirror::Field> target(hs.NewHandle(
-      mirror::Field::CreateFromArtField(self, target_field, /*force_resolve=*/ true)));
+      mirror::Field::CreateFromArtField(self,
+                                        h_target_class,
+                                        target_field,
+                                        /*force_resolve=*/ true)));
   return mirror::MethodHandleImpl::Create(self, target, kind, method_type);
 }
 
@@ -10932,6 +11243,17 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForMethod(
                                                 referrer,
                                                 InvokeType::kSuper);
         if (UNLIKELY(target_method == nullptr)) {
+          break;
+        }
+        // invoke-super shall call virtual methods defined in supoerclasses. const-method-handle
+        // should mimic that behaviour.
+        if (!target_method->GetDeclaringClass()->IsAssignableFrom(referrer->GetDeclaringClass())) {
+          ThrowIllegalAccessError(referrer->GetDeclaringClass(),
+                                  "Caller class (%s) must be a subclass of the"
+                                  " class where %s is declared",
+                                  referrer->GetDeclaringClass()->PrettyClass().c_str(),
+                                  target_method->PrettyMethod().c_str());
+          target_method = nullptr;
           break;
         }
         // Find the method specified in the parent in referring class
@@ -11225,7 +11547,8 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
 
   ArtField* dex_elements_field = WellKnownClasses::dalvik_system_DexPathList_dexElements;
 
-  Handle<mirror::Class> dex_elements_class(hs.NewHandle(dex_elements_field->ResolveType()));
+  Handle<mirror::Class> dex_elements_class(hs.NewHandle(
+      dex_elements_field->ResolveType(WellKnownClasses::dalvik_system_DexPathList.Get())));
   DCHECK(dex_elements_class != nullptr);
   DCHECK(dex_elements_class->IsArrayClass());
   Handle<mirror::ObjectArray<mirror::Object>> h_dex_elements(hs.NewHandle(
@@ -11236,13 +11559,13 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
       hs.NewHandle(dex_elements_class->GetComponentType());
 
   ArtField* element_file_field = WellKnownClasses::dalvik_system_DexPathList__Element_dexFile;
-  DCHECK_EQ(h_dex_element_class.Get(), element_file_field->GetDeclaringClass());
 
   ArtField* cookie_field = WellKnownClasses::dalvik_system_DexFile_cookie;
-  DCHECK_EQ(cookie_field->GetDeclaringClass(), element_file_field->LookupResolvedType());
+  DCHECK_EQ(WellKnownClasses::dalvik_system_DexFile.Get(),
+            element_file_field->LookupResolvedType(
+                WellKnownClasses::dalvik_system_DexPathList__Element.Get()));
 
   ArtField* file_name_field = WellKnownClasses::dalvik_system_DexFile_fileName;
-  DCHECK_EQ(file_name_field->GetDeclaringClass(), element_file_field->LookupResolvedType());
 
   // Fill the elements array.
   int32_t index = 0;
@@ -11260,18 +11583,22 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
     // Note that this creates a finalizable dalvik.system.DexFile object and a corresponding
     // FinalizerReference which will never get cleaned up without a started runtime.
     Handle<mirror::Object> h_dex_file = hs2.NewHandle(
-        cookie_field->GetDeclaringClass()->AllocObject(self));
+        WellKnownClasses::dalvik_system_DexFile->AllocObject(self));
     DCHECK(h_dex_file != nullptr);
-    cookie_field->SetObject<false>(h_dex_file.Get(), h_long_array.Get());
+    cookie_field->SetObject<false>(
+        WellKnownClasses::dalvik_system_DexFile.Get(), h_dex_file.Get(), h_long_array.Get());
 
     Handle<mirror::String> h_file_name = hs2.NewHandle(
         mirror::String::AllocFromModifiedUtf8(self, dex_file->GetLocation().c_str()));
     DCHECK(h_file_name != nullptr);
-    file_name_field->SetObject<false>(h_dex_file.Get(), h_file_name.Get());
+    file_name_field->SetObject<false>(
+        WellKnownClasses::dalvik_system_DexFile.Get(), h_dex_file.Get(), h_file_name.Get());
 
     Handle<mirror::Object> h_element = hs2.NewHandle(h_dex_element_class->AllocObject(self));
     DCHECK(h_element != nullptr);
-    element_file_field->SetObject<false>(h_element.Get(), h_dex_file.Get());
+    element_file_field->SetObject<false>(WellKnownClasses::dalvik_system_DexPathList__Element.Get(),
+                                         h_element.Get(),
+                                         h_dex_file.Get());
 
     h_dex_elements->Set(index, h_element.Get());
     index++;
@@ -11280,15 +11607,17 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
 
   // Create DexPathList.
   Handle<mirror::Object> h_dex_path_list = hs.NewHandle(
-      dex_elements_field->GetDeclaringClass()->AllocObject(self));
+      WellKnownClasses::dalvik_system_DexPathList.Get()->AllocObject(self));
   DCHECK(h_dex_path_list != nullptr);
   // Set elements.
-  dex_elements_field->SetObject<false>(h_dex_path_list.Get(), h_dex_elements.Get());
+  dex_elements_field->SetObject<false>(WellKnownClasses::dalvik_system_DexPathList.Get(),
+                                       h_dex_path_list.Get(),
+                                       h_dex_elements.Get());
   // Create an empty List for the "nativeLibraryDirectories," required for native tests.
   // Note: this code is uncommon(oatdump)/testing-only, so don't add further WellKnownClasses
   //       elements.
   {
-    ArtField* native_lib_dirs = dex_elements_field->GetDeclaringClass()->
+    ArtField* native_lib_dirs = WellKnownClasses::dalvik_system_DexPathList->
         FindDeclaredInstanceField("nativeLibraryDirectories", "Ljava/util/List;");
     DCHECK(native_lib_dirs != nullptr);
     ObjPtr<mirror::Class> list_class = FindSystemClass(self, "Ljava/util/ArrayList;");
@@ -11305,7 +11634,8 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
     //       is fine for testing. While it violates a Java-code invariant (the elementData field is
     //       normally never null), as long as one does not try to add elements, this will still
     //       work.
-    native_lib_dirs->SetObject<false>(h_dex_path_list.Get(), list_object);
+    native_lib_dirs->SetObject<false>(
+        WellKnownClasses::dalvik_system_DexPathList.Get(), h_dex_path_list.Get(), list_object);
   }
 
   // Create the class loader..
@@ -11315,7 +11645,9 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
   // Set DexPathList.
   ArtField* path_list_field = WellKnownClasses::dalvik_system_BaseDexClassLoader_pathList;
   DCHECK(path_list_field != nullptr);
-  path_list_field->SetObject<false>(h_class_loader.Get(), h_dex_path_list.Get());
+  path_list_field->SetObject<false>(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                    h_class_loader.Get(),
+                                    h_dex_path_list.Get());
 
   // Make a pretend boot-classpath.
   // TODO: Should we scan the image?
@@ -11324,21 +11656,27 @@ ObjPtr<mirror::ClassLoader> ClassLinker::CreateWellKnownClassLoader(
   if (parent_loader.Get() == nullptr) {
     ObjPtr<mirror::Object> boot_loader(
         WellKnownClasses::java_lang_BootClassLoader->AllocObject(self));
-    parent_field->SetObject<false>(h_class_loader.Get(), boot_loader);
+    parent_field->SetObject<false>(
+        WellKnownClasses::java_lang_ClassLoader.Get(), h_class_loader.Get(), boot_loader);
   } else {
-    parent_field->SetObject<false>(h_class_loader.Get(), parent_loader.Get());
+    parent_field->SetObject<false>(
+        WellKnownClasses::java_lang_ClassLoader.Get(), h_class_loader.Get(), parent_loader.Get());
   }
 
   ArtField* shared_libraries_field =
       WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders;
   DCHECK(shared_libraries_field != nullptr);
-  shared_libraries_field->SetObject<false>(h_class_loader.Get(), shared_libraries.Get());
+  shared_libraries_field->SetObject<false>(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+                                           h_class_loader.Get(),
+                                           shared_libraries.Get());
 
   ArtField* shared_libraries_after_field =
         WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoadersAfter;
   DCHECK(shared_libraries_after_field != nullptr);
-  shared_libraries_after_field->SetObject<false>(h_class_loader.Get(),
-                                                 shared_libraries_after.Get());
+  shared_libraries_after_field->SetObject<false>(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(),
+      h_class_loader.Get(),
+      shared_libraries_after.Get());
   return h_class_loader.Get();
 }
 
@@ -11467,6 +11805,15 @@ void ClassLinker::CleanupClassLoaders() {
   }
   Runtime* runtime = Runtime::Current();
   if (!unregistered_oat_files.empty()) {
+    if (com::android::art::flags::load_string_img_rel_ro()) {
+      // Remove records for corresponding .data.img.rel.ro roots.
+      WriterMutexLock mu(self, *Locks::classlinker_classes_lock_);
+      auto kept_end = std::remove_if(
+          oat_file_rel_ro_roots_.begin(),
+          oat_file_rel_ro_roots_.end(),
+          [&](auto& entry) { return unregistered_oat_files.contains(entry.GetOatFile()); });
+      oat_file_rel_ro_roots_.erase(kept_end, oat_file_rel_ro_roots_.end());
+    }
     for (const OatFile* oat_file : unregistered_oat_files) {
       // Notify the fault handler about removal of the executable code range if needed.
       DCHECK(oat_file->IsExecutable());
@@ -11477,14 +11824,6 @@ void ClassLinker::CleanupClassLoaders() {
         runtime->RemoveGeneratedCodeRange(oat_file->Begin() + exec_offset, exec_size);
       }
     }
-  }
-
-  if (runtime->GetStartupLinearAlloc() != nullptr) {
-    // Because the startup linear alloc can contain dex cache arrays associated
-    // to class loaders that got unloaded, we need to delete these
-    // arrays.
-    StartupCompletedTask::DeleteStartupDexCaches(self, /* called_by_gc= */ true);
-    DCHECK_EQ(runtime->GetStartupLinearAlloc(), nullptr);
   }
 }
 
@@ -11579,14 +11918,16 @@ ObjPtr<mirror::ClassLoader> ClassLinker::GetHoldingClassLoaderOfCopiedMethod(Thr
       Runtime::Current()->GetJavaVM()->DecodeWeakGlobalAsStrong(result));
 }
 
-bool ClassLinker::DenyAccessBasedOnPublicSdk([[maybe_unused]] ArtMethod* art_method) const
+bool ClassLinker::DenyAccessBasedOnPublicSdk([[maybe_unused]] ObjPtr<mirror::Class> declaring_class,
+                                             [[maybe_unused]] ArtMethod* art_method) const
     REQUIRES_SHARED(Locks::mutator_lock_) {
   // Should not be called on ClassLinker, only on AotClassLinker that overrides this.
   LOG(FATAL) << "UNREACHABLE";
   UNREACHABLE();
 }
 
-bool ClassLinker::DenyAccessBasedOnPublicSdk([[maybe_unused]] ArtField* art_field) const
+bool ClassLinker::DenyAccessBasedOnPublicSdk([[maybe_unused]] ObjPtr<mirror::Class> declaring_class,
+                                             [[maybe_unused]] ArtField* art_field) const
     REQUIRES_SHARED(Locks::mutator_lock_) {
   // Should not be called on ClassLinker, only on AotClassLinker that overrides this.
   LOG(FATAL) << "UNREACHABLE";
@@ -11776,7 +12117,7 @@ const void* ClassLinker::GetTransactionalInterpreter() {
 void ClassLinker::RemoveDexFromCaches(const DexFile& dex_file) {
   ReaderMutexLock mu(Thread::Current(), *Locks::dex_lock_);
 
-  auto it = dex_caches_.find(dex_file.Begin());
+  auto it = dex_caches_.find(GetDexCacheKey(dex_file));
   if (it != dex_caches_.end()) {
     dex_caches_.erase(it);
   }

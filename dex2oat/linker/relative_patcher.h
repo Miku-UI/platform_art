@@ -147,6 +147,20 @@ class RelativePatcher {
                                            const LinkerPatch& patch,
                                            uint32_t patch_offset) = 0;
 
+  // Patch a branch to an interface check stub.
+  virtual void PatchCheckCastStub(std::vector<uint8_t>* /*code*/,
+                                  const LinkerPatch& /*patch*/,
+                                  uint32_t /*patch_offset*/) {
+    LOG(FATAL) << "Unexpected interface check stub patch.";
+  }
+
+  // Patch a branch to a class initialization check stub.
+  virtual void PatchClinitCheckStub(std::vector<uint8_t>* /*code*/,
+                                    const LinkerPatch& /*patch*/,
+                                    uint32_t /*patch_offset*/) {
+    LOG(FATAL) << "Unexpected class initialization check stub patch.";
+  }
+
   virtual std::vector<debug::MethodDebugInfo> GenerateThunkDebugInfo(
       uint32_t executable_offset) = 0;
 

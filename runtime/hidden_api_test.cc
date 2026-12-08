@@ -47,8 +47,9 @@ static bool LoadDexFiles(const std::string& path,
                          /* out */ std::vector<std::unique_ptr<const DexFile>>* dex_files,
                          /* out */ ObjPtr<mirror::ClassLoader>* class_loader,
                          /* out */ std::string* error_msg) REQUIRES_SHARED(Locks::mutator_lock_) {
-  ArtDexFileLoader dex_file_loader(path.c_str(), dex_location);
-  if (!dex_file_loader.Open(/* verify= */ true,
+  ArtDexFileLoader dex_file_loader(path.c_str());
+  if (!dex_file_loader.Open(dex_location,
+                            /* verify= */ true,
                             /* verify_checksum= */ true,
                             error_msg,
                             dex_files)) {
@@ -143,7 +144,7 @@ class HiddenApiTest : public CommonRuntimeTest {
     jclass klass = env->FindClass(class_name);
     jfieldID field_id = env->GetFieldID(klass, name, signature);
     ScopedObjectAccess soa(Thread::Current());
-    ArtField* art_field = jni::DecodeArtField(field_id);
+    auto [cls, art_field] = jni::DecodeArtField(field_id, soa.Decode<mirror::Class>(klass));
     return art_field;
   }
 
@@ -162,10 +163,13 @@ class HiddenApiTest : public CommonRuntimeTest {
     // This is only used for log messages, so its state doesn't matter.
     const hiddenapi::AccessContext placeholder_context(/* is_trusted= */ false);
 
+    StackHandleScope<1> hs(Thread::Current());
+    Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
     // Choose parameters such that there are no side effects (AccessMethod::kCheck)
     // and that the member is not on the exemptions list (here we choose one which
     // is not even in boot class path).
-    return ShouldDenyAccessToMemberImpl(/* member= */ class1_field1_,
+    return ShouldDenyAccessToMemberImpl(class1,
+                                        /* member= */ class1_field1_,
                                         list,
                                         /* runtime_flags= */ 0,
                                         /* caller_context= */ placeholder_context,
@@ -402,172 +406,216 @@ TEST_F(HiddenApiTest, CheckMembersRead) {
 TEST_F(HiddenApiTest, CheckEverythingMatchesL) {
   ScopedObjectAccess soa(self_);
   std::string prefix("L");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class12_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class12_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class2_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class2_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class2_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class3_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class3_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class3_method1_i_).DoesPrefixMatch(prefix));
+  StackHandleScope<4> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  Handle<mirror::Class> class12 = hs.NewHandle(class12_method1_->GetDeclaringClass());
+  Handle<mirror::Class> class2 = hs.NewHandle(class2_method1_->GetDeclaringClass());
+  Handle<mirror::Class> class3 = hs.NewHandle(class3_method1_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class12, class12_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class12, class12_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class2, class2_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class2, class2_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class2, class2_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class3, class3_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class3, class3_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class3, class3_method1_i_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckPackageMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class12_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class12_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class2_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class2_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class2_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class3_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class3_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class3_method1_i_).DoesPrefixMatch(prefix));
+  StackHandleScope<4> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  Handle<mirror::Class> class12 = hs.NewHandle(class12_method1_->GetDeclaringClass());
+  Handle<mirror::Class> class2 = hs.NewHandle(class2_method1_->GetDeclaringClass());
+  Handle<mirror::Class> class3 = hs.NewHandle(class3_method1_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class12, class12_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class12, class12_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class2, class2_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class2, class2_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class2, class2_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class3, class3_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class3, class3_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class3, class3_method1_i_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckClassMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class12_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class12_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class2_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class2_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class2_method1_i_).DoesPrefixMatch(prefix));
+  StackHandleScope<3> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  Handle<mirror::Class> class12 = hs.NewHandle(class12_method1_->GetDeclaringClass());
+  Handle<mirror::Class> class2 = hs.NewHandle(class2_method1_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class12, class12_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class12, class12_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class2, class2_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class2, class2_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class2, class2_method1_i_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckClassExactMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class12_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class12_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class2_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class2_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class2_method1_i_).DoesPrefixMatch(prefix));
+  StackHandleScope<3> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  Handle<mirror::Class> class12 = hs.NewHandle(class12_method1_->GetDeclaringClass());
+  Handle<mirror::Class> class2 = hs.NewHandle(class2_method1_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class12, class12_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class12, class12_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class2, class2_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class2, class2_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class2, class2_method1_i_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckMethodMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->method1");
-  ASSERT_FALSE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class12_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class12_method1_).DoesPrefixMatch(prefix));
+  StackHandleScope<2> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  Handle<mirror::Class> class12 = hs.NewHandle(class12_method1_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class12, class12_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class12, class12_method1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckMethodExactMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->method1(");
-  ASSERT_FALSE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
+  StackHandleScope<2> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  Handle<mirror::Class> class12 = hs.NewHandle(class12_method1_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckMethodSignatureMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->method1(I)");
-  ASSERT_FALSE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckMethodSignatureAndReturnMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->method1()V");
-  ASSERT_FALSE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckFieldMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->field1");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_TRUE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_i_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method12_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_TRUE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_i_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method12_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckFieldExactMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->field1:");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckFieldTypeMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->field1:I");
-  ASSERT_TRUE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_field12_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_field12_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckConstructorMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;-><init>");
-  ASSERT_TRUE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckConstructorExactMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;-><init>()V");
-  ASSERT_TRUE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_TRUE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckMethodSignatureTrailingCharsNoMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->method1()Vfoo");
-  ASSERT_FALSE(MemberSignature(class1_method1_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_method1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckConstructorTrailingCharsNoMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;-><init>()Vfoo");
-  ASSERT_FALSE(MemberSignature(class1_init_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_init_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckFieldTrailingCharsNoMatch) {
   ScopedObjectAccess soa(self_);
   std::string prefix("Lmypackage/packagea/Class1;->field1:Ifoo");
-  ASSERT_FALSE(MemberSignature(class1_field1_).DoesPrefixMatch(prefix));
+  StackHandleScope<1> hs(self_);
+  Handle<mirror::Class> class1 = hs.NewHandle(class1_init_->GetDeclaringClass());
+  ASSERT_FALSE(MemberSignature(class1, class1_field1_).DoesPrefixMatch(prefix));
 }
 
 TEST_F(HiddenApiTest, CheckMemberSignatureForProxyClass) {
@@ -605,7 +653,7 @@ TEST_F(HiddenApiTest, CheckMemberSignatureForProxyClass) {
   ArtField* field = nullptr;
   for (size_t i = 0; i < proxyClass->NumFields(); ++i) {
     ArtField* f = proxyClass->GetField(i);
-    if (strcmp("interfaces", f->GetName()) == 0) {
+    if (strcmp("interfaces", f->GetName(proxyClass.Get())) == 0) {
       field = f;
       break;
     }
@@ -615,12 +663,13 @@ TEST_F(HiddenApiTest, CheckMemberSignatureForProxyClass) {
 
   // Test the signature. We expect the signature from the interface class.
   std::ostringstream ss_method;
-  MemberSignature(method->GetInterfaceMethodIfProxy(kRuntimePointerSize)).Dump(ss_method);
+  MemberSignature(
+      proxyClass, method->GetInterfaceMethodIfProxy(kRuntimePointerSize)).Dump(ss_method);
   ASSERT_EQ("Lmypackage/packagea/Interface;->method()V", ss_method.str());
 
   // Test the signature. We expect the signature of the proxy class.
   std::ostringstream ss_field;
-  MemberSignature(field).Dump(ss_field);
+  MemberSignature(proxyClass, field).Dump(ss_field);
   ASSERT_EQ("L$Proxy1234;->interfaces:[Ljava/lang/Class;", ss_field.str());
 }
 
@@ -707,6 +756,24 @@ TEST_F(HiddenApiTest, DexDomain_SystemSystemExtFrameworkDir_MultiDex) {
       "/system/system_ext/framework/multifoo.jar";
   ASSERT_TRUE(LocationIsOnSystemExtFramework(system_ext_framework_multi_location_path));
   TestLocation(system_ext_framework_multi_location_path, hiddenapi::Domain::kPlatform);
+}
+
+TEST_F(HiddenApiTest, DexDomain_SystemFrameworkDir_Traversal) {
+  std::string traversal_location_path = "/system/framework/../../data/foo.jar";
+  ASSERT_FALSE(LocationIsOnSystemFramework(traversal_location_path));
+  TestLocation(traversal_location_path, hiddenapi::Domain::kApplication);
+}
+
+TEST_F(HiddenApiTest, DexDomain_SystemFrameworkDir_Dot) {
+  std::string dot_location_path = "/system/framework/./foo.jar";
+  ASSERT_TRUE(LocationIsOnSystemFramework(dot_location_path));
+  TestLocation(dot_location_path, hiddenapi::Domain::kPlatform);
+}
+
+TEST_F(HiddenApiTest, DexDomain_SystemFrameworkDir_TraversalMultiDex) {
+  std::string traversal_multi_location_path = "/system/framework/../../data/multifoo.jar";
+  ASSERT_FALSE(LocationIsOnSystemFramework(traversal_multi_location_path));
+  TestLocation(traversal_multi_location_path, hiddenapi::Domain::kApplication);
 }
 
 }  // namespace art

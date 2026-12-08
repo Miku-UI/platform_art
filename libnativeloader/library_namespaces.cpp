@@ -168,6 +168,8 @@ void LibraryNamespaces::Initialize() {
     LOG_ALWAYS_FATAL_IF(handle == nullptr,
                         "Error preloading public library %s: %s", soname.c_str(), dlerror());
   }
+
+  initialized_ = true;
 }
 
 // "ALL" is a magic name that allows all public libraries even when the
@@ -343,21 +345,20 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
                                     permitted_path,
                                     parent_ns,
                                     is_shared,
-                                    target_sdk_version < 24 /* is_exempt_list_enabled */,
                                     also_used_as_anonymous);
-  if (!app_ns.ok()) {
+  if (!app_ns.has_value()) {
     return app_ns.error();
   }
   // ... and link to other namespaces to allow access to some public libraries
   bool is_bridged = app_ns->IsBridged();
 
   Result<NativeLoaderNamespace> system_ns = NativeLoaderNamespace::GetSystemNamespace(is_bridged);
-  if (!system_ns.ok()) {
+  if (!system_ns.has_value()) {
     return system_ns.error();
   }
 
   Result<void> linked = app_ns->Link(&system_ns.value(), system_exposed_libraries);
-  if (!linked.ok()) {
+  if (!linked.has_value()) {
     return linked.error();
   }
 
@@ -365,9 +366,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
     Result<NativeLoaderNamespace> ns =
         NativeLoaderNamespace::GetExportedNamespace(apex_ns_name, is_bridged);
     // Even if APEX namespace is visible, it may not be available to bridged.
-    if (ns.ok()) {
+    if (ns.has_value()) {
       linked = app_ns->Link(&ns.value(), public_libs);
-      if (!linked.ok()) {
+      if (!linked.has_value()) {
         return linked.error();
       }
     }
@@ -383,9 +384,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
     }
     Result<NativeLoaderNamespace> ns =
         NativeLoaderNamespace::GetExportedNamespace(apex_ns_name, is_bridged);
-    if (ns.ok()) {
+    if (ns.has_value()) {
       linked = app_ns->Link(&ns.value(), filtered_public_libs);
-      if (!linked.ok()) {
+      if (!linked.has_value()) {
         return linked.error();
       }
     }
@@ -395,9 +396,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
   if (unbundled_app_domain == API_DOMAIN_VENDOR && !vndksp_libraries_vendor().empty()) {
     Result<NativeLoaderNamespace> vndk_ns =
         NativeLoaderNamespace::GetExportedNamespace(kVndkNamespaceName, is_bridged);
-    if (vndk_ns.ok()) {
+    if (vndk_ns.has_value()) {
       linked = app_ns->Link(&vndk_ns.value(), vndksp_libraries_vendor());
-      if (!linked.ok()) {
+      if (!linked.has_value()) {
         return linked.error();
       }
     }
@@ -407,9 +408,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
   if (unbundled_app_domain == API_DOMAIN_PRODUCT && !vndksp_libraries_product().empty()) {
     Result<NativeLoaderNamespace> vndk_ns =
         NativeLoaderNamespace::GetExportedNamespace(kVndkProductNamespaceName, is_bridged);
-    if (vndk_ns.ok()) {
+    if (vndk_ns.has_value()) {
       linked = app_ns->Link(&vndk_ns.value(), vndksp_libraries_product());
-      if (!linked.ok()) {
+      if (!linked.has_value()) {
         return linked.error();
       }
     }
@@ -422,9 +423,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
       if (jni_libs != "") {
         Result<NativeLoaderNamespace> apex_ns =
             NativeLoaderNamespace::GetExportedNamespace(apex_ns_name.value(), is_bridged);
-        if (apex_ns.ok()) {
+        if (apex_ns.has_value()) {
           linked = app_ns->Link(&apex_ns.value(), jni_libs);
-          if (!linked.ok()) {
+          if (!linked.has_value()) {
             return linked.error();
           }
         }
@@ -438,10 +439,10 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
     Result<NativeLoaderNamespace> vendor_ns =
         NativeLoaderNamespace::GetExportedNamespace(kVendorNamespaceName, is_bridged);
     // when vendor_ns is not configured, link to the system namespace
-    Result<NativeLoaderNamespace> target_ns = vendor_ns.ok() ? vendor_ns : system_ns;
-    if (target_ns.ok()) {
+    Result<NativeLoaderNamespace> target_ns = vendor_ns.has_value() ? vendor_ns : system_ns;
+    if (target_ns.has_value()) {
       linked = app_ns->Link(&target_ns.value(), vendor_libs);
-      if (!linked.ok()) {
+      if (!linked.has_value()) {
         return linked.error();
       }
     }
@@ -454,9 +455,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
         is_product_treblelized()
             ? NativeLoaderNamespace::GetExportedNamespace(kProductNamespaceName, is_bridged)
             : system_ns;
-    if (target_ns.ok()) {
+    if (target_ns.has_value()) {
       linked = app_ns->Link(&target_ns.value(), product_libs);
-      if (!linked.ok()) {
+      if (!linked.has_value()) {
         return linked.error();
       }
     } else {
@@ -477,6 +478,9 @@ Result<NativeLoaderNamespace*> LibraryNamespaces::Create(JNIEnv* env,
 
 NativeLoaderNamespace* LibraryNamespaces::FindNamespaceByClassLoader(JNIEnv* env,
                                                                      jobject class_loader) {
+  if (class_loader == nullptr) {
+    return nullptr;
+  }
   auto it = std::find_if(namespaces_.begin(), namespaces_.end(),
                          [&](const std::pair<jweak, NativeLoaderNamespace>& value) {
                            return env->IsSameObject(value.first, class_loader);

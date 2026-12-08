@@ -39,6 +39,8 @@
 #include "thread-inl.h"
 #include "utils/arm64/assembler_arm64.h"
 
+#include <tuple>
+
 
 using namespace vixl::aarch64;  // NOLINT(build/namespaces)
 using vixl::ExactAssemblyScope;
@@ -136,7 +138,9 @@ class FastCompilerARM64 : public FastCompiler {
         jit_patches_(&assembler_, allocator),
         compiler_options_(compiler_options),
         dex_compilation_unit_(dex_compilation_unit),
-        code_generation_data_(CodeGenerationData::Create(arena_stack, InstructionSet::kArm64)),
+        code_generation_data_allocator_(arena_stack),
+        code_generation_data_(new (&code_generation_data_allocator_) CodeGenerationData(
+            &code_generation_data_allocator_, InstructionSet::kArm64)),
         processed_(ArenaBitVector::CreateFixedSize(
                        allocator_,
                        GetCodeItemAccessor().InsnsSizeInCodeUnits())),
@@ -369,6 +373,7 @@ class FastCompilerARM64 : public FastCompiler {
              const Instruction* next);
   bool DoPut(const MemOperand& mem,
              Register holder,
+             Handle<mirror::Class> declaring_class,
              ArtField* field,
              Instruction::Code opcode,
              int32_t source_reg,
@@ -580,6 +585,7 @@ class FastCompilerARM64 : public FastCompiler {
   JitPatchesARM64 jit_patches_;
   const CompilerOptions& compiler_options_;
   const DexCompilationUnit& dex_compilation_unit_;
+  ScopedArenaAllocator code_generation_data_allocator_;
   std::unique_ptr<CodeGenerationData> code_generation_data_;
 
   // A bit vector marking which instructions have already been processed.
@@ -1306,6 +1312,7 @@ void FastCompilerARM64::IncrementHotness(Register method) {
   // Note: we don't record the call here (and therefore don't generate a stack
   // map), as the entrypoint should never be suspended.
   __ Blr(lr);
+  __ B(&done);
   __ Bind(&increment);
   __ Add(counter, counter, -1);
   __ Strh(counter, MemOperand(method, ArtMethod::HotnessCountOffset().Int32Value()));
@@ -1565,6 +1572,11 @@ bool FastCompilerARM64::HandleInvoke(const Instruction& instruction,
       } else {
         offset = resolved_method->GetImtIndex();
       }
+    }
+
+    // If the method is not in the vtable, call it directly.
+    if (invoke_type == kVirtual && resolved_method->IsFinalMethodWithoutVTableEntry()) {
+      invoke_type = kDirect;
     }
 
     if (resolved_method->IsStringConstructor()) {
@@ -2526,13 +2538,15 @@ bool FastCompilerARM64::BuildInstanceFieldGet(const Instruction& instruction,
   ArtField* field = nullptr;
   {
     ScopedObjectAccess soa(Thread::Current());
-    field = ResolveFieldWithAccessChecks(soa.Self(),
-                                         dex_compilation_unit_.GetClassLinker(),
-                                         field_index,
-                                         method_,
-                                         /* is_static= */ false,
-                                         /* is_put= */ false,
-                                         /* resolve_field_type= */ 0u);
+    auto pair =
+        ResolveFieldWithAccessChecks(soa.Self(),
+                                     dex_compilation_unit_.GetClassLinker(),
+                                     field_index,
+                                     method_,
+                                     /* is_static= */ false,
+                                     /* is_put= */ false,
+                                     /* resolve_field_type= */ 0u);
+    field = pair.second;
     if (field == nullptr) {
       // Clear potential resolution exception.
       Thread::Current()->ClearException();
@@ -2582,9 +2596,11 @@ bool FastCompilerARM64::BuildInstanceFieldSet(const Instruction& instruction,
   uint16_t field_index = instruction.VRegC_22c();
   bool can_receiver_be_null = CanBeNull(obj_reg);
   ArtField* field = nullptr;
+  Handle<mirror::Class> declaring_class;
   {
     ScopedObjectAccess soa(Thread::Current());
-    field = ResolveFieldWithAccessChecks(soa.Self(),
+    ObjPtr<mirror::Class> cls = nullptr;
+    std::tie(cls, field) = ResolveFieldWithAccessChecks(soa.Self(),
                                          dex_compilation_unit_.GetClassLinker(),
                                          field_index,
                                          method_,
@@ -2597,6 +2613,7 @@ bool FastCompilerARM64::BuildInstanceFieldSet(const Instruction& instruction,
       unimplemented_reason_ = "UnresolvedField";
       return false;
     }
+    declaring_class = handles_->NewHandle(cls);
   }
 
   if (can_receiver_be_null) {
@@ -2616,6 +2633,7 @@ bool FastCompilerARM64::BuildInstanceFieldSet(const Instruction& instruction,
 
   bool result = DoPut(mem,
                       holder,
+                      declaring_class,
                       field,
                       instruction.Opcode(),
                       source_reg,
@@ -2629,6 +2647,7 @@ bool FastCompilerARM64::BuildInstanceFieldSet(const Instruction& instruction,
 
 bool FastCompilerARM64::DoPut(const MemOperand& base,
                               Register holder,
+                              Handle<mirror::Class> declaring_class,
                               ArtField* field,
                               Instruction::Code opcode,
                               int32_t source_reg,
@@ -2682,7 +2701,7 @@ bool FastCompilerARM64::DoPut(const MemOperand& base,
       {
         ScopedObjectAccess soa(Thread::Current());
         if (method_->GetDeclaringClass()->HasTypeChecksFailure() &&
-            field->ResolveType() == nullptr) {
+            field->ResolveType(declaring_class.Get()) == nullptr) {
           soa.Self()->ClearException();
           unimplemented_reason_ = "UnresolvedFieldType";
           return false;
@@ -2788,14 +2807,17 @@ bool FastCompilerARM64::BuildStaticFieldAccess(const Instruction& instruction,
   if (!EnsureHasFrame()) {
     return false;
   }
-  ArtField* field = nullptr;
   uint16_t field_index = instruction.VRegB_21c();
   uint32_t source_or_dest_reg = instruction.VRegA_21c();
   Register temp = vixl::aarch64::XRegister(GetTempCoreRegister());
   bool generate_clinit_check = false;
+  bool is_volatile = false;
+  ArtField* field = nullptr;
+  Handle<mirror::Class> declaring_class;
   {
     ScopedObjectAccess soa(Thread::Current());
-    field = ResolveFieldWithAccessChecks(soa.Self(),
+    ObjPtr<mirror::Class> cls = nullptr;
+    std::tie(cls, field) = ResolveFieldWithAccessChecks(soa.Self(),
                                          dex_compilation_unit_.GetClassLinker(),
                                          field_index,
                                          method_,
@@ -2808,31 +2830,27 @@ bool FastCompilerARM64::BuildStaticFieldAccess(const Instruction& instruction,
       unimplemented_reason_ = "UnresolvedField";
       return false;
     }
-    Handle<mirror::Class> h_klass = handles_->NewHandle(field->GetDeclaringClass());
-    generate_clinit_check = !h_klass->IsVisiblyInitialized();
-    __ Ldr(temp.W(), jit_patches_.DeduplicateJitClassLiteral(h_klass->GetDexFile(),
-                                                             h_klass->GetDexTypeIndex(),
-                                                             h_klass,
+    is_volatile = field->IsVolatile();
+    declaring_class = handles_->NewHandle(cls);
+    generate_clinit_check = !declaring_class->IsVisiblyInitialized();
+    __ Ldr(temp.W(), jit_patches_.DeduplicateJitClassLiteral(declaring_class->GetDexFile(),
+                                                             declaring_class->GetDexTypeIndex(),
+                                                             declaring_class,
                                                              code_generation_data_.get()));
     __ Ldr(temp.W(), MemOperand(temp.X()));
     DoReadBarrierOn(temp);
     if (generate_clinit_check) {
+      // Custom calling convention: ip1 is used as argument and return register,
+      // all registers saved.
+      UseScratchRegisterScope temps(GetVIXLAssembler());
+      temps.Exclude(vixl::aarch64::ip1);
       vixl::aarch64::Label cont;
-      UseScratchRegisterScope temps2(GetVIXLAssembler());
-      InvokeRuntimeCallingConvention calling_convention;
-      Register reg = temps2.AcquireW();
-      __ Ldrb(reg, HeapOperand(temp.W(), kClassStatusByteOffset));
-      __ Cmp(reg, kShiftedVisiblyInitializedValue);
+      __ Ldrb(ip1.W(), HeapOperand(temp.W(), kClassStatusByteOffset));
+      __ Cmp(ip1.W(), kShiftedVisiblyInitializedValue);
       __ B(hs, &cont);
-      __ Mov(calling_convention.GetRegisterAt(0).W(), temp.W());
+      __ Mov(ip1.W(), temp.W());
       InvokeRuntime(kQuickInitializeStaticStorage, dex_pc);
-      // Reload the class in the temporary register.
-      __ Ldr(temp.W(), jit_patches_.DeduplicateJitClassLiteral(h_klass->GetDexFile(),
-                                                               h_klass->GetDexTypeIndex(),
-                                                               h_klass,
-                                                               code_generation_data_.get()));
-      __ Ldr(temp.W(), MemOperand(temp.X()));
-      DoReadBarrierOn(temp);
+      __ Mov(temp.W(), ip1.W());
       __ Bind(&cont);
     }
   }
@@ -2840,12 +2858,13 @@ bool FastCompilerARM64::BuildStaticFieldAccess(const Instruction& instruction,
   if (is_put) {
     return DoPut(mem,
                  temp,
+                 declaring_class,
                  field,
                  instruction.Opcode(),
                  source_or_dest_reg,
                  /* can_receiver_be_null= */ false,
                  is_object,
-                 field->IsVolatile(),
+                 is_volatile,
                  dex_pc);
   }
   return DoGet(mem,
@@ -2854,7 +2873,7 @@ bool FastCompilerARM64::BuildStaticFieldAccess(const Instruction& instruction,
                source_or_dest_reg,
                /* can_receiver_be_null= */ false,
                is_object,
-               field->IsVolatile(),
+               is_volatile,
                dex_pc,
                next);
 }
@@ -3147,7 +3166,8 @@ bool FastCompilerARM64::BuildFillArrayData(const Instruction& instruction, uint3
     case 4: STORE(int32_t, DataType::Type::kInt32, Str, temp.W())
     case 8: STORE(int64_t, DataType::Type::kInt64, Str, temp.X())
     default:
-      LOG(FATAL) << "Unknown element width for " << element_width;
+      LOG(WARNING) << "Unknown element width for " << element_width;
+      return false;
   }
 #undef STORE
   return true;

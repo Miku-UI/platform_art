@@ -25,6 +25,7 @@
 #include "class_linker-inl.h"
 #include "class_root.h"
 #include "dex/dex_file-inl.h"
+#include "dex/modifiers.h"
 #include "dex/primitive.h"
 #include "gc/accounting/card_table-inl.h"
 #include "gc_root-inl.h"
@@ -37,15 +38,14 @@
 
 namespace art HIDDEN {
 
-inline bool ArtField::IsProxyField() {
+inline bool ArtField::IsProxyField(ObjPtr<mirror::Class> declaring_class) {
   // No read barrier needed, we're reading the constant declaring class only to read
   // the constant proxy flag. See ReadBarrierOption.
-  return GetDeclaringClass<kWithoutReadBarrier>()->IsProxyClass<kVerifyNone>();
+  return declaring_class->IsProxyClass<kVerifyNone>();
 }
 
 // We are only ever allowed to set our own final fields
-inline bool ArtField::CanBeChangedBy(ArtMethod* method) {
-  ObjPtr<mirror::Class> declaring_class(GetDeclaringClass());
+inline bool ArtField::CanBeChangedBy(ObjPtr<mirror::Class> declaring_class, ArtMethod* method) {
   ObjPtr<mirror::Class> referring_class(method->GetDeclaringClass());
   return !IsFinal() || (declaring_class == referring_class);
 }
@@ -83,30 +83,33 @@ void ArtField::VisitArrayRoots(RootVisitorType& visitor,
     declaring_class += RoundUp(start_boundary - declaring_class, kFieldSize);
   }
   while (declaring_class < end_boundary) {
-    visitor.VisitRoot(
+    visitor.VisitRootIfNonNull(
         reinterpret_cast<mirror::CompressedReference<mirror::Object>*>(declaring_class));
     declaring_class += kFieldSize;
   }
 }
 
-inline MemberOffset ArtField::GetOffsetDuringLinking() {
-  DCHECK(GetDeclaringClass()->IsLoaded() || GetDeclaringClass()->IsErroneous());
+inline MemberOffset ArtField::GetOffsetDuringLinking(ObjPtr<mirror::Class> declaring_class) {
+  DCHECK(declaring_class->IsLoaded() || declaring_class->IsErroneous());
   return MemberOffset(offset_);
 }
 
-inline uint32_t ArtField::Get32(ObjPtr<mirror::Object> object) {
-  DCHECK(object != nullptr) << PrettyField();
-  DCHECK(!IsStatic() || (object == GetDeclaringClass()) || !Runtime::Current()->IsStarted());
+inline uint32_t ArtField::Get32(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object) {
+  DCHECK(object != nullptr) << PrettyField(declaring_class);
+  DCHECK(!IsStatic() || (object == declaring_class) || !Runtime::Current()->IsStarted());
   if (UNLIKELY(IsVolatile())) {
     return object->GetField32Volatile(GetOffset());
   }
   return object->GetField32(GetOffset());
 }
 
-template<bool kTransactionActive>
-inline void ArtField::Set32(ObjPtr<mirror::Object> object, uint32_t new_value) {
-  DCHECK(object != nullptr) << PrettyField();
-  DCHECK(!IsStatic() || (object == GetDeclaringClass()) || !Runtime::Current()->IsStarted());
+template <bool kTransactionActive>
+inline void ArtField::Set32(ObjPtr<mirror::Class> declaring_class,
+                            ObjPtr<mirror::Object> object,
+                            uint32_t new_value) {
+  DCHECK(object != nullptr) << PrettyField(declaring_class);
+  DCHECK(!IsStatic() || (object == declaring_class) || !Runtime::Current()->IsStarted());
   if (UNLIKELY(IsVolatile())) {
     object->SetField32Volatile<kTransactionActive>(GetOffset(), new_value);
   } else {
@@ -114,19 +117,22 @@ inline void ArtField::Set32(ObjPtr<mirror::Object> object, uint32_t new_value) {
   }
 }
 
-inline uint64_t ArtField::Get64(ObjPtr<mirror::Object> object) {
-  DCHECK(object != nullptr) << PrettyField();
-  DCHECK(!IsStatic() || (object == GetDeclaringClass()) || !Runtime::Current()->IsStarted());
+inline uint64_t ArtField::Get64(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object) {
+  DCHECK(object != nullptr) << PrettyField(declaring_class);
+  DCHECK(!IsStatic() || (object == declaring_class) || !Runtime::Current()->IsStarted());
   if (UNLIKELY(IsVolatile())) {
     return object->GetField64Volatile(GetOffset());
   }
   return object->GetField64(GetOffset());
 }
 
-template<bool kTransactionActive>
-inline void ArtField::Set64(ObjPtr<mirror::Object> object, uint64_t new_value) {
-  DCHECK(object != nullptr) << PrettyField();
-  DCHECK(!IsStatic() || (object == GetDeclaringClass()) || !Runtime::Current()->IsStarted());
+template <bool kTransactionActive>
+inline void ArtField::Set64(ObjPtr<mirror::Class> declaring_class,
+                            ObjPtr<mirror::Object> object,
+                            uint64_t new_value) {
+  DCHECK(object != nullptr) << PrettyField(declaring_class);
+  DCHECK(!IsStatic() || (object == declaring_class) || !Runtime::Current()->IsStarted());
   if (UNLIKELY(IsVolatile())) {
     object->SetField64Volatile<kTransactionActive>(GetOffset(), new_value);
   } else {
@@ -134,12 +140,11 @@ inline void ArtField::Set64(ObjPtr<mirror::Object> object, uint64_t new_value) {
   }
 }
 
-template<class MirrorType, ReadBarrierOption kReadBarrierOption>
-inline ObjPtr<MirrorType> ArtField::GetObj(ObjPtr<mirror::Object> object) {
-  DCHECK(object != nullptr) << PrettyField();
-  DCHECK(!IsStatic() ||
-         (object == GetDeclaringClass<kReadBarrierOption>()) ||
-         !Runtime::Current()->IsStarted());
+template <class MirrorType, ReadBarrierOption kReadBarrierOption>
+inline ObjPtr<MirrorType> ArtField::GetObj(ObjPtr<mirror::Class> declaring_class,
+                                           ObjPtr<mirror::Object> object) {
+  DCHECK(object != nullptr) << PrettyField(declaring_class);
+  DCHECK(!IsStatic() || (object == declaring_class) || !Runtime::Current()->IsStarted());
   if (UNLIKELY(IsVolatile())) {
     return object->GetFieldObjectVolatile<MirrorType, kDefaultVerifyFlags, kReadBarrierOption>(
         GetOffset());
@@ -147,10 +152,12 @@ inline ObjPtr<MirrorType> ArtField::GetObj(ObjPtr<mirror::Object> object) {
   return object->GetFieldObject<MirrorType, kDefaultVerifyFlags, kReadBarrierOption>(GetOffset());
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetObj(ObjPtr<mirror::Object> object, ObjPtr<mirror::Object> new_value) {
-  DCHECK(object != nullptr) << PrettyField();
-  DCHECK(!IsStatic() || (object == GetDeclaringClass()) || !Runtime::Current()->IsStarted());
+template <bool kTransactionActive>
+inline void ArtField::SetObj(ObjPtr<mirror::Class> declaring_class,
+                             ObjPtr<mirror::Object> object,
+                             ObjPtr<mirror::Object> new_value) {
+  DCHECK(object != nullptr) << PrettyField(declaring_class);
+  DCHECK(!IsStatic() || (object == declaring_class) || !Runtime::Current()->IsStarted());
   if (UNLIKELY(IsVolatile())) {
     object->SetFieldObjectVolatile<kTransactionActive>(GetOffset(), new_value);
   } else {
@@ -158,290 +165,360 @@ inline void ArtField::SetObj(ObjPtr<mirror::Object> object, ObjPtr<mirror::Objec
   }
 }
 
-#define FIELD_GET(object, type) \
-  DCHECK_EQ(Primitive::kPrim ## type, GetTypeAsPrimitiveType()) << PrettyField(); \
-  DCHECK((object) != nullptr) << PrettyField(); \
-  DCHECK(!IsStatic() || ((object) == GetDeclaringClass()) || !Runtime::Current()->IsStarted()); \
-  if (UNLIKELY(IsVolatile())) { \
-    return (object)->GetField ## type ## Volatile(GetOffset()); \
-  } \
-  return (object)->GetField ## type(GetOffset());
+#define FIELD_GET(declaring_class, object, type)                                            \
+  DCHECK_EQ(Primitive::kPrim##type, GetTypeAsPrimitiveType(declaring_class))                \
+      << PrettyField(declaring_class);                                                      \
+  DCHECK((object) != nullptr) << PrettyField(declaring_class);                              \
+  DCHECK(!IsStatic() || ((object) == declaring_class) || !Runtime::Current()->IsStarted()); \
+  if (UNLIKELY(IsVolatile())) {                                                             \
+    return (object)->GetField##type##Volatile(GetOffset());                                 \
+  }                                                                                         \
+  return (object)->GetField##type(GetOffset());
 
-#define FIELD_SET(object, type, value) \
-  DCHECK((object) != nullptr) << PrettyField(); \
-  DCHECK(!IsStatic() || ((object) == GetDeclaringClass()) || !Runtime::Current()->IsStarted()); \
-  if (UNLIKELY(IsVolatile())) { \
-    (object)->SetField ## type ## Volatile<kTransactionActive>(GetOffset(), value); \
-  } else { \
-    (object)->SetField ## type<kTransactionActive>(GetOffset(), value); \
+#define FIELD_SET(declaring_class, object, type, value)                                     \
+  DCHECK((object) != nullptr) << PrettyField(declaring_class);                              \
+  DCHECK(!IsStatic() || ((object) == declaring_class) || !Runtime::Current()->IsStarted()); \
+  if (UNLIKELY(IsVolatile())) {                                                             \
+    (object)->SetField##type##Volatile<kTransactionActive>(GetOffset(), value);             \
+  } else {                                                                                  \
+    (object)->SetField##type<kTransactionActive>(GetOffset(), value);                       \
   }
 
-inline uint8_t ArtField::GetBoolean(ObjPtr<mirror::Object> object) {
-  FIELD_GET(object, Boolean);
+inline uint8_t ArtField::GetBoolean(ObjPtr<mirror::Class> declaring_class,
+                                    ObjPtr<mirror::Object> object) {
+  FIELD_GET(declaring_class, object, Boolean);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetBoolean(ObjPtr<mirror::Object> object, uint8_t z) {
+template <bool kTransactionActive>
+inline void ArtField::SetBoolean(ObjPtr<mirror::Class> declaring_class,
+                                 ObjPtr<mirror::Object> object,
+                                 uint8_t z) {
   if (kIsDebugBuild) {
     // For simplicity, this method is being called by the compiler entrypoint for
     // both boolean and byte fields.
-    Primitive::Type type = GetTypeAsPrimitiveType();
-    DCHECK(type == Primitive::kPrimBoolean || type == Primitive::kPrimByte) << PrettyField();
+    Primitive::Type type = GetTypeAsPrimitiveType(declaring_class);
+    DCHECK(type == Primitive::kPrimBoolean || type == Primitive::kPrimByte)
+        << PrettyField(declaring_class);
   }
-  FIELD_SET(object, Boolean, z);
+  FIELD_SET(declaring_class, object, Boolean, z);
 }
 
-inline int8_t ArtField::GetByte(ObjPtr<mirror::Object> object) {
-  FIELD_GET(object, Byte);
+inline int8_t ArtField::GetByte(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object) {
+  FIELD_GET(declaring_class, object, Byte);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetByte(ObjPtr<mirror::Object> object, int8_t b) {
-  DCHECK_EQ(Primitive::kPrimByte, GetTypeAsPrimitiveType()) << PrettyField();
-  FIELD_SET(object, Byte, b);
+template <bool kTransactionActive>
+inline void ArtField::SetByte(ObjPtr<mirror::Class> declaring_class,
+                              ObjPtr<mirror::Object> object,
+                              int8_t b) {
+  DCHECK_EQ(Primitive::kPrimByte, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
+  FIELD_SET(declaring_class, object, Byte, b);
 }
 
-inline uint16_t ArtField::GetChar(ObjPtr<mirror::Object> object) {
-  FIELD_GET(object, Char);
+inline uint16_t ArtField::GetChar(ObjPtr<mirror::Class> declaring_class,
+                                  ObjPtr<mirror::Object> object) {
+  FIELD_GET(declaring_class, object, Char);
 }
 
-inline uint16_t ArtField::GetCharacter(ObjPtr<mirror::Object> object) {
-  return GetChar(object);
+inline uint16_t ArtField::GetCharacter(ObjPtr<mirror::Class> declaring_class,
+                                       ObjPtr<mirror::Object> object) {
+  return GetChar(declaring_class, object);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetChar(ObjPtr<mirror::Object> object, uint16_t c) {
+template <bool kTransactionActive>
+inline void ArtField::SetChar(ObjPtr<mirror::Class> declaring_class,
+                              ObjPtr<mirror::Object> object,
+                              uint16_t c) {
   if (kIsDebugBuild) {
     // For simplicity, this method is being called by the compiler entrypoint for
     // both char and short fields.
-    Primitive::Type type = GetTypeAsPrimitiveType();
-    DCHECK(type == Primitive::kPrimChar || type == Primitive::kPrimShort) << PrettyField();
+    Primitive::Type type = GetTypeAsPrimitiveType(declaring_class);
+    DCHECK(type == Primitive::kPrimChar || type == Primitive::kPrimShort)
+        << PrettyField(declaring_class);
   }
-  FIELD_SET(object, Char, c);
+  FIELD_SET(declaring_class, object, Char, c);
 }
 
-inline int16_t ArtField::GetShort(ObjPtr<mirror::Object> object) {
-  FIELD_GET(object, Short);
+inline int16_t ArtField::GetShort(ObjPtr<mirror::Class> declaring_class,
+                                  ObjPtr<mirror::Object> object) {
+  FIELD_GET(declaring_class, object, Short);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetShort(ObjPtr<mirror::Object> object, int16_t s) {
-  DCHECK_EQ(Primitive::kPrimShort, GetTypeAsPrimitiveType()) << PrettyField();
-  FIELD_SET(object, Short, s);
+template <bool kTransactionActive>
+inline void ArtField::SetShort(ObjPtr<mirror::Class> declaring_class,
+                               ObjPtr<mirror::Object> object,
+                               int16_t s) {
+  DCHECK_EQ(Primitive::kPrimShort, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
+  FIELD_SET(declaring_class, object, Short, s);
 }
 
 #undef FIELD_GET
 #undef FIELD_SET
 
-inline int32_t ArtField::GetInt(ObjPtr<mirror::Object> object) {
+inline int32_t ArtField::GetInt(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object) {
   if (kIsDebugBuild) {
     // For simplicity, this method is being called by the compiler entrypoint for
     // both int and float fields.
-    Primitive::Type type = GetTypeAsPrimitiveType();
-    CHECK(type == Primitive::kPrimInt || type == Primitive::kPrimFloat) << PrettyField();
+    Primitive::Type type = GetTypeAsPrimitiveType(declaring_class);
+    CHECK(type == Primitive::kPrimInt || type == Primitive::kPrimFloat)
+        << PrettyField(declaring_class);
   }
-  return Get32(object);
+  return Get32(declaring_class, object);
 }
 
-inline int32_t ArtField::GetInteger(ObjPtr<mirror::Object> object) {
-  return GetInt(object);
+inline int32_t ArtField::GetInteger(ObjPtr<mirror::Class> declaring_class,
+                                    ObjPtr<mirror::Object> object) {
+  return GetInt(declaring_class, object);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetInt(ObjPtr<mirror::Object> object, int32_t i) {
+template <bool kTransactionActive>
+inline void ArtField::SetInt(ObjPtr<mirror::Class> declaring_class,
+                             ObjPtr<mirror::Object> object,
+                             int32_t i) {
   if (kIsDebugBuild) {
     // For simplicity, this method is being called by the compiler entrypoint for
     // both int and float fields.
-    Primitive::Type type = GetTypeAsPrimitiveType();
-    CHECK(type == Primitive::kPrimInt || type == Primitive::kPrimFloat) << PrettyField();
+    Primitive::Type type = GetTypeAsPrimitiveType(declaring_class);
+    CHECK(type == Primitive::kPrimInt || type == Primitive::kPrimFloat)
+        << PrettyField(declaring_class);
   }
-  Set32<kTransactionActive>(object, i);
+  Set32<kTransactionActive>(declaring_class, object, i);
 }
 
-inline int64_t ArtField::GetLong(ObjPtr<mirror::Object> object) {
+inline int64_t ArtField::GetLong(ObjPtr<mirror::Class> declaring_class,
+                                 ObjPtr<mirror::Object> object) {
   if (kIsDebugBuild) {
     // For simplicity, this method is being called by the compiler entrypoint for
     // both long and double fields.
-    Primitive::Type type = GetTypeAsPrimitiveType();
-    CHECK(type == Primitive::kPrimLong || type == Primitive::kPrimDouble) << PrettyField();
+    Primitive::Type type = GetTypeAsPrimitiveType(declaring_class);
+    CHECK(type == Primitive::kPrimLong || type == Primitive::kPrimDouble)
+        << PrettyField(declaring_class);
   }
-  return Get64(object);
+  return Get64(declaring_class, object);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetLong(ObjPtr<mirror::Object> object, int64_t j) {
+template <bool kTransactionActive>
+inline void ArtField::SetLong(ObjPtr<mirror::Class> declaring_class,
+                              ObjPtr<mirror::Object> object,
+                              int64_t j) {
   if (kIsDebugBuild) {
     // For simplicity, this method is being called by the compiler entrypoint for
     // both long and double fields.
-    Primitive::Type type = GetTypeAsPrimitiveType();
-    CHECK(type == Primitive::kPrimLong || type == Primitive::kPrimDouble) << PrettyField();
+    Primitive::Type type = GetTypeAsPrimitiveType(declaring_class);
+    CHECK(type == Primitive::kPrimLong || type == Primitive::kPrimDouble)
+        << PrettyField(declaring_class);
   }
-  Set64<kTransactionActive>(object, j);
+  Set64<kTransactionActive>(declaring_class, object, j);
 }
 
-inline float ArtField::GetFloat(ObjPtr<mirror::Object> object) {
-  DCHECK_EQ(Primitive::kPrimFloat, GetTypeAsPrimitiveType()) << PrettyField();
+inline float ArtField::GetFloat(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object) {
+  DCHECK_EQ(Primitive::kPrimFloat, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
   JValue bits;
-  bits.SetI(Get32(object));
+  bits.SetI(Get32(declaring_class, object));
   return bits.GetF();
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetFloat(ObjPtr<mirror::Object> object, float f) {
-  DCHECK_EQ(Primitive::kPrimFloat, GetTypeAsPrimitiveType()) << PrettyField();
+template <bool kTransactionActive>
+inline void ArtField::SetFloat(ObjPtr<mirror::Class> declaring_class,
+                               ObjPtr<mirror::Object> object,
+                               float f) {
+  DCHECK_EQ(Primitive::kPrimFloat, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
   JValue bits;
   bits.SetF(f);
-  Set32<kTransactionActive>(object, bits.GetI());
+  Set32<kTransactionActive>(declaring_class, object, bits.GetI());
 }
 
-inline double ArtField::GetDouble(ObjPtr<mirror::Object> object) {
-  DCHECK_EQ(Primitive::kPrimDouble, GetTypeAsPrimitiveType()) << PrettyField();
+inline double ArtField::GetDouble(ObjPtr<mirror::Class> declaring_class,
+                                  ObjPtr<mirror::Object> object) {
+  DCHECK_EQ(Primitive::kPrimDouble, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
   JValue bits;
-  bits.SetJ(Get64(object));
+  bits.SetJ(Get64(declaring_class, object));
   return bits.GetD();
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetDouble(ObjPtr<mirror::Object> object, double d) {
-  DCHECK_EQ(Primitive::kPrimDouble, GetTypeAsPrimitiveType()) << PrettyField();
+template <bool kTransactionActive>
+inline void ArtField::SetDouble(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object,
+                                double d) {
+  DCHECK_EQ(Primitive::kPrimDouble, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
   JValue bits;
   bits.SetD(d);
-  Set64<kTransactionActive>(object, bits.GetJ());
+  Set64<kTransactionActive>(declaring_class, object, bits.GetJ());
 }
 
-template<ReadBarrierOption kReadBarrierOption>
-inline ObjPtr<mirror::Object> ArtField::GetObject(ObjPtr<mirror::Object> object) {
-  DCHECK_EQ(Primitive::kPrimNot, GetTypeAsPrimitiveType()) << PrettyField();
-  return GetObj<mirror::Object, kReadBarrierOption>(object);
+template <ReadBarrierOption kReadBarrierOption>
+inline ObjPtr<mirror::Object> ArtField::GetObject(ObjPtr<mirror::Class> declaring_class,
+                                                  ObjPtr<mirror::Object> object) {
+  DCHECK_EQ(Primitive::kPrimNot, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
+  return GetObj<mirror::Object, kReadBarrierOption>(declaring_class, object);
 }
 
-template<bool kTransactionActive>
-inline void ArtField::SetObject(ObjPtr<mirror::Object> object, ObjPtr<mirror::Object> l) {
-  DCHECK_EQ(Primitive::kPrimNot, GetTypeAsPrimitiveType()) << PrettyField();
-  SetObj<kTransactionActive>(object, l);
+template <bool kTransactionActive>
+inline void ArtField::SetObject(ObjPtr<mirror::Class> declaring_class,
+                                ObjPtr<mirror::Object> object,
+                                ObjPtr<mirror::Object> l) {
+  DCHECK_EQ(Primitive::kPrimNot, GetTypeAsPrimitiveType(declaring_class))
+      << PrettyField(declaring_class);
+  SetObj<kTransactionActive>(declaring_class, object, l);
 }
 
-inline const char* ArtField::GetName() {
-  uint32_t field_index = GetDexFieldIndex();
-  if (UNLIKELY(IsProxyField())) {
+inline uint32_t ArtField::GetDexFieldIndex(ObjPtr<mirror::Class> declaring_class) {
+  ArtField* fields_start = &declaring_class->GetFieldsPtrUnchecked()->At(0);
+  // Proxy classes have synthetic fields ("interfaces" and "throws") without real
+  // dex field IDs. Return their 0-based array offset within the declared fields.
+  if (UNLIKELY(declaring_class->IsProxyClass())) {
+    return this - fields_start;
+  }
+  // Declared fields of a class are stored contiguously in the order of their DEX field index.
+  // We can reconstruct the field's DEX index dynamically using the class's first field index
+  // plus the offset of this ArtField within the class's fields array, avoiding the need to
+  // store field_dex_idx_ on every ArtField instance.
+  uint32_t first_field_idx = declaring_class->GetFirstFieldIdx();
+  DCHECK_NE(first_field_idx, dex::kDexNoIndex);
+  size_t index = this - fields_start;
+  return first_field_idx + index;
+}
+
+inline const char* ArtField::GetName(ObjPtr<mirror::Class> declaring_class) {
+  uint32_t field_index = GetDexFieldIndex(declaring_class);
+  if (UNLIKELY(IsProxyField(declaring_class))) {
     DCHECK(IsStatic());
     DCHECK_LT(field_index, 2U);
     return field_index == 0 ? "interfaces" : "throws";
   }
-  return GetDexFile()->GetFieldName(field_index);
+  return GetDexFile(declaring_class)->GetFieldName(field_index);
 }
 
-inline std::string_view ArtField::GetNameView() {
-  uint32_t field_index = GetDexFieldIndex();
-  if (UNLIKELY(IsProxyField())) {
+inline std::string_view ArtField::GetNameView(ObjPtr<mirror::Class> declaring_class) {
+  uint32_t field_index = GetDexFieldIndex(declaring_class);
+  if (UNLIKELY(IsProxyField(declaring_class))) {
     DCHECK(IsStatic());
     DCHECK_LT(field_index, 2U);
     return field_index == 0 ? "interfaces" : "throws";
   }
-  return GetDexFile()->GetFieldNameView(field_index);
+  return GetDexFile(declaring_class)->GetFieldNameView(field_index);
 }
 
-inline const char* ArtField::GetTypeDescriptor() {
-  uint32_t field_index = GetDexFieldIndex();
-  if (UNLIKELY(IsProxyField())) {
+inline const char* ArtField::GetTypeDescriptor(ObjPtr<mirror::Class> declaring_class) {
+  uint32_t field_index = GetDexFieldIndex(declaring_class);
+  if (UNLIKELY(IsProxyField(declaring_class))) {
     DCHECK(IsStatic());
     DCHECK_LT(field_index, 2U);
     // 0 == Class[] interfaces; 1 == Class[][] throws;
     return field_index == 0 ? "[Ljava/lang/Class;" : "[[Ljava/lang/Class;";
   }
-  return GetDexFile()->GetFieldTypeDescriptor(field_index);
+  return GetDexFile(declaring_class)->GetFieldTypeDescriptor(field_index);
 }
 
-inline std::string_view ArtField::GetTypeDescriptorView() {
-  uint32_t field_index = GetDexFieldIndex();
-  if (UNLIKELY(IsProxyField())) {
+inline std::string_view ArtField::GetTypeDescriptorView(ObjPtr<mirror::Class> declaring_class) {
+  uint32_t field_index = GetDexFieldIndex(declaring_class);
+  if (UNLIKELY(IsProxyField(declaring_class))) {
     DCHECK(IsStatic());
     DCHECK_LT(field_index, 2U);
     // 0 == Class[] interfaces; 1 == Class[][] throws;
     return field_index == 0 ? "[Ljava/lang/Class;" : "[[Ljava/lang/Class;";
   }
-  return GetDexFile()->GetFieldTypeDescriptorView(field_index);
+  return GetDexFile(declaring_class)->GetFieldTypeDescriptorView(field_index);
 }
 
-inline Primitive::Type ArtField::GetTypeAsPrimitiveType() {
-  return Primitive::GetType(GetTypeDescriptor()[0]);
+inline Primitive::Type ArtField::GetTypeAsPrimitiveType(ObjPtr<mirror::Class> declaring_class) {
+  return Primitive::GetType(GetTypeDescriptor(declaring_class)[0]);
 }
 
-inline bool ArtField::IsPrimitiveType() {
-  return GetTypeAsPrimitiveType() != Primitive::kPrimNot;
+inline bool ArtField::IsPrimitiveType(ObjPtr<mirror::Class> declaring_class) {
+  return GetTypeAsPrimitiveType(declaring_class) != Primitive::kPrimNot;
 }
 
-inline ObjPtr<mirror::Class> ArtField::LookupResolvedType() {
+inline ObjPtr<mirror::Class> ArtField::LookupResolvedType(ObjPtr<mirror::Class> declaring_class) {
   ScopedAssertNoThreadSuspension ants(__FUNCTION__);
-  if (UNLIKELY(IsProxyField())) {
-    return ProxyFindSystemClass(GetTypeDescriptorView());
+  if (UNLIKELY(IsProxyField(declaring_class))) {
+    return ProxyFindSystemClass(declaring_class, GetTypeDescriptorView(declaring_class));
   }
   ObjPtr<mirror::Class> type = Runtime::Current()->GetClassLinker()->LookupResolvedType(
-      GetDexFile()->GetFieldId(GetDexFieldIndex()).type_idx_, this);
+      GetDexFile(declaring_class)->GetFieldId(GetDexFieldIndex(declaring_class)).type_idx_,
+      declaring_class);
   DCHECK(!Thread::Current()->IsExceptionPending());
   return type;
 }
 
-inline ObjPtr<mirror::Class> ArtField::ResolveType() {
-  if (UNLIKELY(IsProxyField())) {
-    return ProxyFindSystemClass(GetTypeDescriptorView());
+inline ObjPtr<mirror::Class> ArtField::ResolveType(ObjPtr<mirror::Class> declaring_class) {
+  if (UNLIKELY(IsProxyField(declaring_class))) {
+    return ProxyFindSystemClass(declaring_class, GetTypeDescriptorView(declaring_class));
   }
   ObjPtr<mirror::Class> type = Runtime::Current()->GetClassLinker()->ResolveType(
-      GetDexFile()->GetFieldId(GetDexFieldIndex()).type_idx_, this);
+      GetDexFile(declaring_class)->GetFieldId(GetDexFieldIndex(declaring_class)).type_idx_,
+      declaring_class);
   DCHECK_EQ(type == nullptr, Thread::Current()->IsExceptionPending());
   return type;
 }
 
-inline size_t ArtField::FieldSize() {
-  return Primitive::ComponentSize(GetTypeAsPrimitiveType());
+inline size_t ArtField::FieldSize(ObjPtr<mirror::Class> declaring_class) {
+  return Primitive::ComponentSize(GetTypeAsPrimitiveType(declaring_class));
 }
 
 template <ReadBarrierOption kReadBarrierOption>
-inline ObjPtr<mirror::DexCache> ArtField::GetDexCache() {
-  ObjPtr<mirror::Class> klass = GetDeclaringClass<kReadBarrierOption>();
-  return klass->GetDexCache<kDefaultVerifyFlags, kReadBarrierOption>();
+inline ObjPtr<mirror::DexCache> ArtField::GetDexCache(ObjPtr<mirror::Class> declaring_class) {
+  return declaring_class->GetDexCache<kDefaultVerifyFlags, kReadBarrierOption>();
 }
 
-inline const DexFile* ArtField::GetDexFile() {
-  return GetDexCache<kWithoutReadBarrier>()->GetDexFile();
+inline const DexFile* ArtField::GetDexFile(ObjPtr<mirror::Class> declaring_class) {
+  return GetDexCache<kWithoutReadBarrier>(declaring_class)->GetDexFile();
 }
 
-inline const char* ArtField::GetDeclaringClassDescriptor() {
-  DCHECK(!IsProxyField());
-  return GetDexFile()->GetFieldDeclaringClassDescriptor(GetDexFieldIndex());
+inline const char* ArtField::GetDeclaringClassDescriptor(ObjPtr<mirror::Class> declaring_class) {
+  DCHECK(!IsProxyField(declaring_class));
+  return GetDexFile(declaring_class)->GetFieldDeclaringClassDescriptor(
+      GetDexFieldIndex(declaring_class));
 }
 
-inline std::string_view ArtField::GetDeclaringClassDescriptorView() {
-  DCHECK(!IsProxyField());
-  return GetDexFile()->GetFieldDeclaringClassDescriptorView(GetDexFieldIndex());
+inline std::string_view ArtField::GetDeclaringClassDescriptorView(
+    ObjPtr<mirror::Class> declaring_class) {
+  DCHECK(!IsProxyField(declaring_class));
+  return GetDexFile(declaring_class)->GetFieldDeclaringClassDescriptorView(
+      GetDexFieldIndex(declaring_class));
 }
 
-inline ObjPtr<mirror::String> ArtField::ResolveNameString() {
-  uint32_t dex_field_index = GetDexFieldIndex();
+inline ObjPtr<mirror::String> ArtField::ResolveNameString(ObjPtr<mirror::Class> declaring_class) {
+  uint32_t dex_field_index = GetDexFieldIndex(declaring_class);
   CHECK_NE(dex_field_index, dex::kDexNoIndex);
-  const dex::FieldId& field_id = GetDexFile()->GetFieldId(dex_field_index);
-  return Runtime::Current()->GetClassLinker()->ResolveString(field_id.name_idx_, this);
+  const dex::FieldId& field_id = GetDexFile(declaring_class)->GetFieldId(dex_field_index);
+  Thread* self = Thread::Current();
+  StackHandleScope<1> hs(self);
+  Handle<mirror::DexCache> dex_cache(hs.NewHandle(GetDexCache(declaring_class)));
+  return Runtime::Current()->GetClassLinker()->ResolveString(field_id.name_idx_, dex_cache);
 }
 
 // If kExactOffset is true then we only find the matching offset, not the field containing the
 // offset.
 template <bool kExactOffset>
-static inline ArtField* FindFieldWithOffset(
-    const IterationRange<StrideIterator<ArtField>>& fields,
-    uint32_t field_offset,
-    bool is_static) REQUIRES_SHARED(Locks::mutator_lock_) {
+static inline ArtField* FindFieldWithOffset(ObjPtr<mirror::Class> klass,
+                                            const IterationRange<StrideIterator<ArtField>>& fields,
+                                            uint32_t field_offset,
+                                            bool is_static) REQUIRES_SHARED(Locks::mutator_lock_) {
   for (ArtField& field : fields) {
+    if (!field.IsValid()) {
+      continue;
+    }
     if (field.IsStatic() == is_static) {
       if (kExactOffset && field.GetOffset().Uint32Value() == field_offset) {
         return &field;
-      } else {
-        const uint32_t offset = field.GetOffset().Uint32Value();
-        Primitive::Type type = field.GetTypeAsPrimitiveType();
-        const size_t field_size = Primitive::ComponentSize(type);
-        DCHECK_GT(field_size, 0u);
-        if (offset <= field_offset && field_offset < offset + field_size) {
-          return &field;
-        }
+      }
+      const uint32_t offset = field.GetOffset().Uint32Value();
+      Primitive::Type type = field.GetTypeAsPrimitiveType(klass);
+      const size_t field_size = Primitive::ComponentSize(type);
+      DCHECK_GT(field_size, 0u);
+      if (offset <= field_offset && field_offset < offset + field_size) {
+        return &field;
       }
     }
   }
@@ -449,31 +526,35 @@ static inline ArtField* FindFieldWithOffset(
 }
 
 template <bool kExactOffset, VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
-inline ArtField* ArtField::FindInstanceFieldWithOffset(ObjPtr<mirror::Class> klass,
-                                                       uint32_t field_offset) {
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> ArtField::FindInstanceFieldWithOffset(
+    ObjPtr<mirror::Class> klass,
+    uint32_t field_offset) {
   DCHECK(klass != nullptr);
   ArtField* field = FindFieldWithOffset<kExactOffset>(
-      klass->GetFields(), field_offset, /* is_static= */ false);
+      klass, klass->GetFields(), field_offset, /* is_static= */ false);
   if (field != nullptr) {
-    return field;
+    return std::make_pair(klass, field);
   }
   // We did not find field in the class: look into superclass.
   ObjPtr<mirror::Class> super_class = klass->GetSuperClass<kVerifyFlags, kReadBarrierOption>();
   return (super_class != nullptr)
       ? FindInstanceFieldWithOffset<kExactOffset, kVerifyFlags, kReadBarrierOption>(
           super_class, field_offset) :
-      nullptr;
+      std::make_pair(nullptr, nullptr);
 }
 
 template <bool kExactOffset>
-inline ArtField* ArtField::FindStaticFieldWithOffset(ObjPtr<mirror::Class> klass,
-                                                     uint32_t field_offset) {
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> ArtField::FindStaticFieldWithOffset(
+    ObjPtr<mirror::Class> klass,
+    uint32_t field_offset) {
   DCHECK(klass != nullptr);
-  return FindFieldWithOffset<kExactOffset>(klass->GetFields(), field_offset, /* is_static= */ true);
+  ArtField* f = FindFieldWithOffset<kExactOffset>(
+      klass, klass->GetFields(), field_offset, /* is_static= */ true);
+  return std::make_pair(f != nullptr ? klass : nullptr, f);
 }
 
-inline ObjPtr<mirror::ClassLoader> ArtField::GetClassLoader() {
-  return GetDeclaringClass()->GetClassLoader();
+inline ObjPtr<mirror::ClassLoader> ArtField::GetClassLoader(ObjPtr<mirror::Class> declaring_class) {
+  return declaring_class->GetClassLoader();
 }
 
 inline void ArtField::SetMonotonicField() {
@@ -483,7 +564,13 @@ inline void ArtField::SetMonotonicField() {
   SetAccessFlags(new_access_flags);
 }
 
-inline bool ArtField::IsWriteProtected() {
+inline void ArtField::SetStableField() {
+  DCHECK_EQ(access_flags_ & kAccStable, 0u);
+  uint32_t new_access_flags = access_flags_ | kAccStable;
+  SetAccessFlags(new_access_flags);
+}
+
+inline bool ArtField::IsWriteProtected(ObjPtr<mirror::Class> declaring_class) {
   if (this == WellKnownClasses::java_lang_System_in ||
       this == WellKnownClasses::java_lang_System_out ||
       this == WellKnownClasses::java_lang_System_err) {
@@ -494,9 +581,6 @@ inline bool ArtField::IsWriteProtected() {
   // Once these fields are no longer modified checks below could be removed altogether as released
   // Android versions should not modify these fields.
   if (IsStatic() && IsFinal()) {
-    // No read barrier needed for reading chains of constant references for comparison
-    // with null and for reading constant primitive data.
-    ObjPtr<mirror::Class> declaring_class = GetDeclaringClass<kWithoutReadBarrier>();
     if (!declaring_class->IsBootStrapClassLoaded()) {
       return false;
     }
@@ -508,16 +592,15 @@ inline bool ArtField::IsWriteProtected() {
   return false;
 }
 
-inline bool ArtField::IsUnmodifiable(auto&& get_field_type) {
+inline bool ArtField::IsUnmodifiable(ObjPtr<mirror::Class> declaring_class, auto&& get_field_type) {
   if (!IsFinal()) {
     return false;
   }
 
-  ObjPtr<mirror::Class> declaring_class = GetDeclaringClass();
   DCHECK(declaring_class != nullptr);
 
   // Write-protected fields are `static final`, but can be modified nevertheless.
-  if (IsWriteProtected()) {
+  if (IsWriteProtected(declaring_class)) {
     return false;
   }
 

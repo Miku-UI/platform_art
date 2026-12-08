@@ -25,32 +25,11 @@ flag {
   bug: "391379705"
 }
 
-# Flag for using userfaultfd move ioctl in CMC
-flag {
-  name: "use_uffd_move_ioctl_cmc_gc"
-  namespace: "art_performance"
-  description: "Try to use userfaultfd's move ioctl in CMC GC. We may not be able to use it if "
-  "1. the kernel doesn't support it (<6.1), or "
-  "2. the necessary kernel bug-fixes aren't there, or "
-  "3. app's seccomp filter doesn't allow it."
-  bug: "343220989"
-}
-
 flag {
   name: "enable_time_based_gc_triggering"
   namespace: "system_performance"
   description: "Enable support for time based GC triggering strategy"
   bug: "425665469"
-}
-
-flag {
-  name: "native_alloc_time_based_gc_triggering_bugfix"
-  namespace: "system_performance"
-  description: "Time based gc triggering support for native alloc gc."
-  bug: "469141032"
-  metadata {
-    purpose: PURPOSE_BUGFIX
-  }
 }
 
 flag {
@@ -64,6 +43,26 @@ flag {
 }
 
 flag {
+  name: "time_based_gc_triggering_generational_heuristics"
+  namespace: "system_performance"
+  description: "Update heuristics for young vs full in time based gc triggering"
+  bug: "506220956"
+  metadata {
+    purpose: PURPOSE_BUGFIX
+  }
+}
+
+flag {
+  name: "collector_transition_threshold_skip_on_low_ram"
+  namespace: "system_performance"
+  description: "Allow to skip collector transitions on low ram devices."
+  bug: "502658825"
+  metadata {
+    purpose: PURPOSE_BUGFIX
+  }
+}
+
+flag {
   name: "enable_profile_code_rw"
   namespace: "art_performance"
   description: "Flag to control on-demand method tracing feature"
@@ -71,10 +70,10 @@ flag {
 }
 
 flag {
-  name: "madvise_dex_using_profile"
+  name: "madvise_odex_using_profile"
   namespace: "system_performance"
-  description: "Flag to enable madvise of vdex using startup hints from the profile"
-  bug: "358590127"
+  description: "Flag to enable madvise of odex using startup hints from the profile"
+  bug: "379179925"
 }
 
 flag {
@@ -98,34 +97,6 @@ flag {
   bug: "441818922"
 }
 
-flag {
-    namespace: "core_libraries"
-    name: "read_only_dynamic_code_load_ww_log"
-    description: "This flag controls if the system logs to WW when loading native code and read only is not enforced"
-    bug: "408070506"
-}
-
-flag {
-    namespace: "core_libraries"
-    name: "read_only_dynamic_code_load_throw_exception"
-    description: "This flag controls if the system throws an exception when loading native code and read only is not enforced"
-    bug: "408070506"
-}
-
-
-flag {
-  name: "dynamic_instrumentation_method_entry_hook"
-  namespace: "responsible_apis"
-  description: "Flag to inject the method entry hook when dynamic instrumentation is requested"
-  bug: "408255571"
-}
-
-flag {
-  name: "lower_young_gc_throughput_expectation"
-  namespace: "art_performance"
-  description: "Lower the expectation of 2x throughput from young GCs to reduce zram reads"
-  bug: "469158682"
-}
 
 flag {
   name: "packed_switch_simplification"
@@ -135,33 +106,12 @@ flag {
 }
 
 flag {
-  name: "lse_quick_lock"
-  namespace: "system_performance"
-  description: "Use runtime LSE instructions when available to optimize quick lock entry points"
-  bug: "474165956"
-}
-
-flag {
-  name: "hybrid_pre_reboot_dexopt"
-  namespace: "art_cloud"
-  description: "Flag to enable hybrid pre-reboot dexopt for OTA"
-  bug: "477979368"
-}
-
-flag {
     name: "secure_compilation"
     namespace: "hardware_backed_security"
     description: "Flag for API to enable secure compilation"
     bug: "419024976"
     is_fixed_read_only: false
     is_exported: true
-}
-
-flag {
-  name: "skip_background_classes_in_profiles"
-  namespace: "art_performance"
-  description: "Skips adding background classes to the app profiles"
-  bug: "485143995"
 }
 
 flag {
@@ -176,4 +126,102 @@ flag {
   namespace: "perfetto"
   description: "Flag to collect bitmap metadata (e.g. dimensions) while collecting a perfetto heap dump."
   bug: "493745993"
+}
+
+flag {
+  name: "hprof_process_metadata"
+  namespace: "perfetto"
+  description: "Flag to collect process metadata (pid, uid, process name, version) from a perfetto heap dump."
+  bug: "511177236"
+}
+
+flag {
+  name: "hprof_copy_prefork_smaps"
+  namespace: "perfetto"
+  description: "Flag to copy the original process' /proc/self/smaps into a memfd before the plugin forks."
+  bug: "476126931"
+}
+
+flag {
+  name: "reduce_immune_space_zram_reads"
+  namespace: "art_performance"
+  description: "Optimizing immune space access to reduce zram reads"
+  bug: "469158682"
+}
+
+flag {
+  name: "optional_app_image_support"
+  namespace: "system_performance"
+  description: "Enables conditional support for optional, decoupled app image compilation"
+  bug: "493255920"
+}
+
+flag {
+  name: "skip_background_optional_app_image"
+  namespace: "system_performance"
+  description: "Skips the loading of optional app images for background processes"
+  bug: "493255920"
+}
+
+flag {
+  name: "skip_nonowned_optional_app_image"
+  namespace: "system_performance"
+  description: "Skips the loading of optional app images for non-owned dex files from other packages"
+  bug: "493255920"
+}
+
+flag {
+  name: "compact_object_header"
+  namespace: "art_performance"
+  description: "Reduce the size of object header to 32-bit by maintaining lock word in a hash table"
+  bug: "484909677"
+}
+
+flag {
+  name: "reject_ddm_packets_in_jdwp"
+  namespace: "adb"
+  description: "Disable DDM in JDWP"
+  bug: "333926583"
+}
+
+# Flag for enabling the per process profiles feature
+flag {
+  name: "per_process_profiles_and_app_images"
+  namespace: "art_cloud"
+  description: "Flag to control per process profiles feature"
+  bug: "526074716"
+}
+
+# Flag for enabling the per process app images feature
+flag {
+  name: "per_process_app_images"
+  namespace: "art_cloud"
+  description: "Flag to control per process app images feature"
+  bug: "526074716"
+}
+
+flag {
+  name: "clear_softrefs_early"
+  namespace: "art_performance"
+  description: "Clear SoftReferences before SoftReference leak causes blocking GC"
+  bug: "507052055"
+  metadata {
+    purpose: PURPOSE_BUGFIX
+  }
+}
+flag {
+  name: "enable_inliner_weights"
+  namespace: "art_performance"
+  description: "Flag to enable default inliner weights"
+  bug: "540788097"
+}
+
+flag {
+  name: "eliminate_perfetto_hprof_listener_thread"
+  namespace: "system_performance"
+  description: "Eliminate the background listener thread in perfetto_hprof, routing triggers through SignalCatcher instead."
+  bug: "540540488"
+  metadata {
+    purpose: PURPOSE_BUGFIX
+  }
 }

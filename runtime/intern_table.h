@@ -142,9 +142,6 @@ class InternTable {
   ObjPtr<mirror::String> LookupStrong(Thread* self, ObjPtr<mirror::String> s)
       REQUIRES(!Locks::intern_table_lock_)
       REQUIRES_SHARED(Locks::mutator_lock_);
-  ObjPtr<mirror::String> LookupStrong(Thread* self, uint32_t utf16_length, const char* utf8_data)
-      REQUIRES(!Locks::intern_table_lock_)
-      REQUIRES_SHARED(Locks::mutator_lock_);
   ObjPtr<mirror::String> LookupStrongLocked(ObjPtr<mirror::String> s)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::intern_table_lock_);
 
@@ -154,6 +151,16 @@ class InternTable {
       REQUIRES_SHARED(Locks::mutator_lock_);
   ObjPtr<mirror::String> LookupWeakLocked(ObjPtr<mirror::String> s)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::intern_table_lock_);
+
+  // Lookup an intern, returns null if not found.
+  // Strong interns are always searched, weak interns are searched only if
+  // `search_weak_interns_if_accessible` is true and weak reference access is enabled.
+  ObjPtr<mirror::String> Lookup(Thread* self,
+                                uint32_t utf16_length,
+                                const char* utf8_data,
+                                bool search_weak_interns_if_accessible)
+      REQUIRES(!Locks::intern_table_lock_)
+      REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Total number of interned strings.
   EXPORT size_t Size() const REQUIRES(!Locks::intern_table_lock_);
@@ -190,14 +197,16 @@ class InternTable {
                               const Visitor& visitor)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Locks::intern_table_lock_);
 
-  // Add a new intern table for inserting to, previous intern tables are still there but no
-  // longer inserted into and ideally unmodified. This is done to prevent dirty pages.
-  void AddNewTable()
+  // Freeze a snapshot of the current interns. This is done to prevent dirty pages.
+  void FreezeSnapshot()
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Locks::intern_table_lock_);
 
   // Change the weak root state. May broadcast to waiters.
   void ChangeWeakRootState(gc::WeakRootState new_state)
       REQUIRES(!Locks::intern_table_lock_);
+
+  // Clears non-boot-image (app) strings from the intern table.
+  EXPORT void ClearAppStrings() REQUIRES(!Locks::intern_table_lock_);
 
  private:
   // Table which holds pre zygote and post zygote interned strings. There is one instance for
@@ -226,6 +235,7 @@ class InternTable {
       UnorderedSet set_;
       bool is_boot_image_ = false;
 
+      friend class CompilerDriver;
       friend class InternTable;
       friend class linker::ImageWriter;
       friend class Table;
@@ -247,8 +257,6 @@ class InternTable {
         REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::intern_table_lock_);
     void SweepWeaks(IsMarkedVisitor* visitor)
         REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::intern_table_lock_);
-    // Add a new intern table that will only be inserted into from now on.
-    void AddNewTable() REQUIRES(Locks::intern_table_lock_);
     size_t Size() const REQUIRES(Locks::intern_table_lock_);
     // Read and add an intern table from ptr.
     // Tables read are inserted at the front of the table array. Only checks for conflicts in
@@ -266,10 +274,11 @@ class InternTable {
     void AddInternStrings(UnorderedSet&& intern_strings, bool is_boot_image)
         REQUIRES(Locks::intern_table_lock_) REQUIRES_SHARED(Locks::mutator_lock_);
 
-    // We call AddNewTable when we create the zygote to reduce private dirty pages caused by
+    // We call `FreezeSnapshot()` when we create the zygote to reduce private dirty pages caused by
     // modifying the zygote intern table. The back of table is modified when strings are interned.
     dchecked_vector<InternalTable> tables_;
 
+    friend class CompilerDriver;
     friend class InternTable;
     friend class linker::ImageWriter;
     ART_FRIEND_TEST(InternTableTest, CrossHash);
@@ -327,6 +336,7 @@ class InternTable {
   // Weak root state, used for concurrent system weak processing and more.
   gc::WeakRootState weak_root_state_ GUARDED_BY(Locks::intern_table_lock_);
 
+  friend class CompilerDriver;
   friend class gc::space::ImageSpace;
   friend class linker::ImageWriter;
   friend class Transaction;

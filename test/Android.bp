@@ -313,6 +313,12 @@ art_cc_defaults {
         // symbols with `--exclude-libs` breaks art_standalone_sigchain_tests.
         "libsigchain",
     ],
+    data: [
+        // Perform the validation when building gtests. Many gtests rely on multidex jars and they
+        // will fail if multidex jars are not actually multidex. This validation gives users a clear
+        // message about the actual issue instead of weird test failures.
+        ":art-multidex-build-validation",
+    ],
 }
 
 art_cc_defaults {
@@ -326,6 +332,9 @@ art_cc_defaults {
     target: {
         host: {
             test_suites: ["art-host-tests"],
+            required: [
+                "test-art-host-boot-image-jars",
+            ],
         },
     },
     test_options: {
@@ -763,6 +772,8 @@ art_cc_defaults {
         "libz",
         "slicer_no_rtti",
     ],
+    // Bulk-suppressed; see b/477268523 for details
+    cflags: ["-Wno-nontrivial-memcall"],
 }
 
 art_cc_test_library {
@@ -967,6 +978,9 @@ cc_defaults {
         "2275-pthread-name/native_getname.cc",
         "2392-virtual-thread-pinning-jni/jni.cc",
         "2400-setstaticfield-uninitialized/jni.cc",
+        "2406-synchronization-value-classes/manual_monitors.cc",
+        "2408-public-final-vtable/vtable_test.cc",
+        "2419-jni-unwind-instrumentation/jni.cc",
         "common/runtime_state.cc",
         "common/stack_inspect.cc",
     ],
@@ -1425,34 +1439,131 @@ art_cc_test {
 // Convert ART apex to zip format so that it can be easily consumed in tradefed.
 // TODO: We should create the zip directly from the needed files and remove testing apex.
 cc_genrule {
-    name: "art-test-target-apex",
+    name: "art-test-target-chroot",
     srcs: [
-        ":com.android.art.testing",
+        ":com.android.art",
+        ":com.android.i18n",
+        ":com.android.runtime",
+        ":com.android.tzdata",
+        ":com.android.conscrypt",
+        ":art_fake_com.android.os.statsd",
+        ":libadbconnectiond",
+        ":libartbased",
+        ":libartd",
+        ":libartd-disassembler",
+        ":libarttest",
+        ":libarttestd",
+        ":libdexfiled",
+        ":libopenjdkd",
+        ":libopenjdkjvmd",
+        ":libopenjdkjvmtid",
+        ":libperfetto_hprofd",
+        ":libprofiled",
+        ":libtiagent",
+        ":libtiagentd",
+        ":art_fake_libstatspull",
+        ":dex2oatd",
+        ":imgdiag",
+        ":imgdiagd",
+        ":profman_multilib",
+        ":profmand_multilib",
+        ":signal_dumper",
+        ":art-gtest-jars",
+        ":art_cmdline_tests",
+        ":art_compiler_tests",
+        ":art_dex2oat_tests",
+        ":art_dexanalyze_tests",
+        ":art_dexdump_tests",
+        ":art_dexlist_tests",
+        ":art_dexoptanalyzer_tests",
+        ":art_disassembler_tests",
+        ":art_imgdiag_tests",
+        ":art_libartbase_tests",
+        ":art_libdexfile_support_tests",
+        ":art_libdexfile_tests",
+        ":art_libprofile_tests",
+        ":art_oatdump_tests",
+        ":art_profman_tests",
+        ":art_runtime_tests",
+        ":art_sigchain_tests",
     ],
+    multilib: {
+        lib64: {
+            srcs: [
+                ":libartserviced",
+                ":dexanalyze",
+                ":dexoptanalyzerd",
+                ":oatdumpd",
+                ":profmand",
+                ":art_odrefresh_tests",
+            ],
+        },
+    },
     tools: [
         "deapexer",
         "debugfs_static",
         "fsck.erofs",
         "soong_zip",
     ],
-    cmd: "OUTPUT_DIR=$(genDir)/extracted && " +
-        "mkdir -p $$OUTPUT_DIR && " +
-        "$(location deapexer) " +
-        "  --debugfs_path $(location debugfs_static) " +
-        "  --fsckerofs_path $(location fsck.erofs) " +
-        "  extract $(in) $$OUTPUT_DIR && " +
-        "$(location soong_zip) -o $(out) -P apex/com.android.art -C $$OUTPUT_DIR -D $$OUTPUT_DIR",
+    tool_files: [
+        "build_chroot.py",
+    ],
+    cmd: "$(location build_chroot.py) " +
+        "--out $(out) " +
+        "--deapexer $(location deapexer) " +
+        "--debugfs $(location debugfs_static) " +
+        "--fsck-erofs $(location fsck.erofs) " +
+        "--soong-zip $(location soong_zip) " +
+        "$(in)",
     out: ["art-test-target-apex.zip"],
+}
+
+cc_genrule {
+    name: "art-test-target-runner",
+    srcs: [
+        ":art-runtest-shards",
+        ":art-test-target-chroot",
+        "*-*/*",
+        "testrunner/*.py",
+        "knownfailures.json",
+        "knownfailures.py",
+        "default_run.py",
+        "globals.py",
+        "run-test",
+    ],
+    tools: [
+        "soong_zip",
+    ],
+    tool_files: [
+        "build_runner.py",
+    ],
+    cmd: "$(location build_runner.py) " +
+        "--out $(out) " +
+        "--soong_zip $(location soong_zip) " +
+        "$(in)",
+    out: ["art-test-target-runner.zip"],
+}
+
+cc_genrule {
+    name: "art-test-target-zip",
+    compile_multilib: "both",
+    out: ["art-test-target.zip"],
+    srcs: [
+        ":art-test-target-chroot",
+        ":art-test-target-runner",
+        ":art-runtest-shards",
+    ],
+    tools: [
+        "soong_zip",
+    ],
+    cmd: "echo $(in) | tr ' ' '\\n' > $(genDir)/list.txt && " +
+        "$(location soong_zip) -j -o $(out) -l $(genDir)/list.txt",
 }
 
 art_cc_test {
     name: "art-test-target",
     data: [
-        // We need the ART testing apex, which contains debug binaries and other utilities.
-        ":com.android.art.testing",
-        ":art-test-target-apex",
-        // Archive which contains all run-test data and test-specific bash scripts to run them.
-        ":art-run-test-target-tgz-fg",
+        ":art-test-target-zip",
     ],
     test_suites: [
         "general-tests",
@@ -1491,7 +1602,9 @@ filegroup {
         ":art-gtest-jars-ImageLayoutB",
         ":art-gtest-jars-IMTA",
         ":art-gtest-jars-IMTB",
+        ":art-gtest-jars-IMTConflict",
         ":art-gtest-jars-InlinedString",
+        ":art-gtest-jars-InlinedString2",
         ":art-gtest-jars-Instrumentation",
         ":art-gtest-jars-Interfaces",
         ":art-gtest-jars-Lookup",
@@ -1524,6 +1637,16 @@ filegroup {
         ":art-gtest-jars-VerifierDeps",
         ":art-gtest-jars-VerifierDepsMulti",
         ":art-gtest-jars-VerifySoftFailDuringClinit",
+        ":art-gtest-jars-Dex2oatVdexPublicSdkDex",
+        ":art-gtest-jars-Dex2oatVdexTestDex",
+        ":art-gtest-jars-LinkageTest",
+        ":art-gtest-jars-MainUncompressed",
+        ":art-gtest-jars-MultiDexUncompressed",
+        ":art-gtest-jars-DexVerificationFuzzerFolder",
+        ":art-gtest-jars-ClassVerificationFuzzerFolder",
+        ":art-gtest-jars-OptimizedCompilerFuzzerFolder",
+        ":art-gtest-jars-BaselineCompilerFuzzerFolder",
+        ":art-gtest-jars-FastCompilerFuzzerFolder",
     ],
 }
 
@@ -1535,6 +1658,18 @@ java_defaults {
     },
     sdk_version: "core_platform",
     uncompress_dex: false,
+    // Use `--debug` so that the legacy `--main-dex-list` partitioning takes effect, to force
+    // multi-dex generation (classes.dex + classes2.dex). We currently rely on this unfortunately.
+    //
+    // Note: D8 only applies minimal-main-dex splitting (forcing unlisted classes into classes2.dex)
+    // when compiled in `--debug` mode. In `--release` mode, D8 packs all classes into classes.dex
+    // if they fit under the 64k limit. Adding `--debug` ensures multi-dex output is generated
+    // regardless of whether D8 defaults to release mode.
+    //
+    // TODO(b/530933692): Find a better way to generate multi-dex.
+    dxflags: [
+        "--debug",
+    ],
 }
 
 // The following modules are just trivial compilations (non-trivial cases are the end).
@@ -1666,6 +1801,12 @@ java_library {
 }
 
 java_library {
+    name: "art-gtest-jars-IMTConflict",
+    srcs: ["IMTConflict/**/*.java"],
+    defaults: ["art-gtest-jars-defaults"],
+}
+
+java_library {
     name: "art-gtest-jars-Instrumentation",
     srcs: ["Instrumentation/**/*.java"],
     defaults: ["art-gtest-jars-defaults"],
@@ -1674,6 +1815,13 @@ java_library {
 java_library {
     name: "art-gtest-jars-InlinedString",
     srcs: ["InlinedString/**/*.java"],
+    libs: ["art-gtest-jars-StringLiterals"],
+    defaults: ["art-gtest-jars-defaults"],
+}
+
+java_library {
+    name: "art-gtest-jars-InlinedString2",
+    srcs: ["InlinedString2/**/*.java"],
     libs: ["art-gtest-jars-StringLiterals"],
     defaults: ["art-gtest-jars-defaults"],
 }
@@ -2074,6 +2222,7 @@ phony {
         "libopenjdkjvmtid",
         // Other dependencies
         "art_boot_images",
+        "test-art-host-boot-image-jars",
     ],
 }
 
@@ -2113,7 +2262,10 @@ genrule {
         ":conscrypt-host", //conscrypt.jar
         ":core-icu4j-host", //core-icu4j.jar
     ],
-    tools: ["soong_zip"],
+    tools: [
+        "soong_zip",
+        "zipsync",
+    ],
     out: ["art_test_common_host_jars_zip.zip"],
     cmd: "TEMP_DIR=$(genDir)/tmp && rm -rf $$TEMP_DIR && " +
         "LIB_DIR=$$TEMP_DIR/host/testcases/art_common/out/host/linux-x86/apex/com.android.art/javalib && " +
@@ -2122,7 +2274,7 @@ genrule {
         "mkdir -p $$LIB_DIR && " +
         "mkdir -p $$CONSCRYPT_DIR && " +
         "mkdir -p $$CORE_ICU4J_DIR && " +
-        "unzip $(location :art-bootclasspath-fragment{.encoded_jars_zip}) -d $$LIB_DIR/ && " +
+        "$(location zipsync) -d $$LIB_DIR $(location :art-bootclasspath-fragment{.encoded_jars_zip}) && " +
         "cp $(location :conscrypt-host) $$CONSCRYPT_DIR/conscrypt.jar && " +
         "cp $(location :core-icu4j-host) $$CORE_ICU4J_DIR/core-icu4j.jar && " +
         "$(location soong_zip) -o $(out) -C $$TEMP_DIR -D $$TEMP_DIR/host",
@@ -2256,4 +2408,98 @@ genrule {
         "ln -sf imgdiagd64 $${BIN_DIR}/imgdiagd && " +
         "ln -sf pageinfo64 $${BIN_DIR}/pageinfo && " +
         "$(location soong_zip) -o $(out) -C $${TMP_DIR} -D $${TMP_DIR}",
+}
+
+// These phony modules and install rules are required to enable legacy target
+// compatibility for resolving BCP library, JNI library, and binary deps.
+// TODO(b/509652841): Refactor mk files to (re)use soong modules wherever
+// possible for the SOONG_ONLY=false build and test scenarios.
+
+// Install rules for com.android.i18n APEX jars
+art_host_install_file {
+    name: "install-core-icu4j-host",
+    src: ":core-icu4j-host",
+    install_path: [
+        "apex",
+        "com.android.i18n",
+        "javalib",
+    ],
+}
+
+// Install rules for com.android.conscrypt APEX jars
+art_host_install_file {
+    name: "install-conscrypt-host",
+    src: ":conscrypt-host",
+    install_path: [
+        "apex",
+        "com.android.conscrypt",
+        "javalib",
+    ],
+}
+
+// Extraction rules for com.android.art APEX jars (encoded ensures matching checksums).
+art_host_unzip_file {
+    name: "install-art-bcp-jars",
+    src: ":art-bootclasspath-fragment{.encoded_jars_zip}",
+    install_path: [
+        "apex",
+        "com.android.art",
+        "javalib",
+    ],
+    outs: [
+        "core-oj.jar",
+        "core-libart.jar",
+        "okhttp.jar",
+        "bouncycastle.jar",
+        "apache-xml.jar",
+    ],
+}
+
+phony {
+    name: "test-art-host-boot-image-jars",
+    host_supported: true,
+    target: {
+        host: {
+            required: [
+                "install-core-icu4j-host",
+                "install-conscrypt-host",
+                "install-art-bcp-jars",
+            ],
+        },
+    },
+}
+
+// Legacy phony target explicitly required by the host test runner (testrunner.py)
+// to compile and install all host-side run-test dependencies under SOONG_ONLY=true.
+phony {
+    name: "test-art-host-run-test-dependencies",
+    host_supported: true,
+    required: [
+        "art_test_host_run_test_dependencies",
+        "art-host-tests",
+    ],
+}
+
+genrule {
+    name: "art-multidex-build-validation",
+    device_common_srcs: [
+        ":art-gtest-jars-MultiDex",
+    ],
+    tools: [
+        "dexdump",
+    ],
+    out: ["art-multidex-build-validation.stamp"],
+    cmd: "num_dex=$$($(location dexdump) $(in) | grep -c '^Opened') && " +
+        "if [ \"$${num_dex}\" -lt 2 ]; then " +
+        "echo \"Error: Expected multidex in \"$(in)\" but found $${num_dex}\" DEX; " +
+        "exit 1; " +
+        "fi && " +
+        "touch $(out)",
+    // Include the validation in "device-tests" so that it's run on CI on device build targets (such
+    // as blazer-trunk_staging-userdebug, not test_suites_arm64-trunk_staging). The intention is to
+    // make sure that the multidex jars are good for local testing, where developers use device
+    // build targets.
+    dist: {
+        targets: ["device-tests"],
+    },
 }

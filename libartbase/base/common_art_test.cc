@@ -305,8 +305,12 @@ std::unique_ptr<const DexFile> CommonArtTestImpl::LoadExpectSingleDexFile(const 
   MemMap::Init();
   static constexpr bool kVerifyChecksum = true;
   std::string filename(IsHost() ? GetAndroidBuildTop() + location : location);
-  ArtDexFileLoader dex_file_loader(filename.c_str(), std::string(location));
-  if (!dex_file_loader.Open(/* verify= */ true, kVerifyChecksum, &error_msg, &dex_files)) {
+  ArtDexFileLoader dex_file_loader(filename.c_str());
+  if (!dex_file_loader.Open(std::string(location),
+                            /* verify= */ true,
+                            kVerifyChecksum,
+                            &error_msg,
+                            &dex_files)) {
     LOG(FATAL) << "Could not open .dex file '" << filename << "': " << error_msg << "\n";
     UNREACHABLE();
   }
@@ -392,7 +396,7 @@ std::vector<std::unique_ptr<const DexFile>> CommonArtTestImpl::OpenDexFiles(cons
   std::string error_msg;
   ArtDexFileLoader dex_file_loader(filename);
   std::vector<std::unique_ptr<const DexFile>> dex_files;
-  bool success = dex_file_loader.Open(kVerify, kVerifyChecksum, &error_msg, &dex_files);
+  bool success = dex_file_loader.Open(filename, kVerify, kVerifyChecksum, &error_msg, &dex_files);
   CHECK(success) << "Failed to open '" << filename << "': " << error_msg;
   for (auto& dex_file : dex_files) {
     CHECK(dex_file->IsReadOnly());
@@ -449,9 +453,11 @@ std::string CommonArtTestImpl::GetCoreFileLocation(const char* suffix) {
 std::string CommonArtTestImpl::CreateClassPath(
     const std::vector<std::unique_ptr<const DexFile>>& dex_files) {
   CHECK(!dex_files.empty());
-  std::string classpath = dex_files[0]->GetLocation();
+  DexLocation dex_location = dex_files[0]->GetLocation();
+  std::string classpath = dex_location.ToString();
   for (size_t i = 1; i < dex_files.size(); i++) {
-    classpath += ":" + dex_files[i]->GetLocation();
+    DexLocation loc = dex_files[i]->GetLocation();
+    classpath += ":" + loc.ToString();
   }
   return classpath;
 }
@@ -460,7 +466,8 @@ std::string CommonArtTestImpl::CreateClassPathWithChecksums(
     const std::vector<std::unique_ptr<const DexFile>>& dex_files) {
   CHECK(!dex_files.empty());
   uint32_t checksum = DexFileLoader::GetMultiDexChecksum(dex_files);
-  return dex_files[0]->GetLocation() + "*" + std::to_string(checksum);
+  DexLocation dex_location = dex_files[0]->GetLocation();
+  return dex_location.ToString() + "*" + std::to_string(checksum);
 }
 
 CommonArtTestImpl::ForkAndExecResult CommonArtTestImpl::ForkAndExec(

@@ -380,6 +380,9 @@ ENTRY art_quick_generic_jni_trampoline
     ld   a1, THREAD_TOP_QUICK_FRAME_OFFSET(xSELF)
     addi sp, a1, -1  // Remove the GenericJNI tag.
     call art_deliver_pending_exception
+.hidden art_quick_generic_jni_trampoline_end
+.global art_quick_generic_jni_trampoline_end
+art_quick_generic_jni_trampoline_end:
 END art_quick_generic_jni_trampoline
 
 
@@ -1099,17 +1102,7 @@ ENTRY \c_name
     INVOKE_TRAMPOLINE_BODY \cxx_name
 END \c_name
 .endm
-
-INVOKE_TRAMPOLINE art_quick_invoke_interface_trampoline_with_access_check, \
-                  artInvokeInterfaceTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_static_trampoline_with_access_check, \
-                  artInvokeStaticTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_direct_trampoline_with_access_check, \
-                  artInvokeDirectTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_super_trampoline_with_access_check, \
-                  artInvokeSuperTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_virtual_trampoline_with_access_check, \
-                  artInvokeVirtualTrampolineWithAccessCheck
+INVOKE_TRAMPOLINE art_quick_invoke_trampoline_with_access_check, artInvokeWithAccessCheck
 
     /*
      * Polymorphic method invocation.
@@ -1788,9 +1781,7 @@ ART_QUICK_ALLOC_OBJECT_ROSALLOC art_quick_alloc_object_resolved_rosalloc, \
 ART_QUICK_ALLOC_OBJECT_ROSALLOC art_quick_alloc_object_initialized_rosalloc, \
                                 artAllocObjectFromCodeInitializedRosAlloc, /* isInitialized */ 1
 
-// If isInitialized=1 then the compiler assumes the object's class has already been initialized.
-// If isInitialized=0 the compiler can only assume it's been at least resolved.
-.macro ALLOC_OBJECT_TLAB_FAST_PATH_RESOLVED slowPathLabel isInitialized
+.macro ALLOC_OBJECT_TLAB_FAST_PATH_RESOLVED slowPathLabel
     ld    a4, THREAD_LOCAL_POS_OFFSET(xSELF)
     ld    a5, THREAD_LOCAL_END_OFFSET(xSELF)
     lwu   a7, MIRROR_CLASS_OBJECT_SIZE_ALLOC_FAST_PATH_OFFSET(a0)  // Load the object size (a7).
@@ -1815,14 +1806,13 @@ ART_QUICK_ALLOC_OBJECT_ROSALLOC art_quick_alloc_object_initialized_rosalloc, \
 .endm
 
 // The common code for art_quick_alloc_object_*region_tlab
-// Currently the implementation ignores isInitialized. TODO(b/172087402): clean this up.
 // Caller must execute a constructor fence after this.
-.macro GENERATE_ALLOC_OBJECT_RESOLVED_TLAB name, entrypoint, isInitialized
+.macro GENERATE_ALLOC_OBJECT_RESOLVED_TLAB name, entrypoint
 ENTRY \name
     // Fast path region tlab allocation.
     // a0: type, xSELF(s1): Thread::Current
     // a1-a7: free.
-    ALLOC_OBJECT_TLAB_FAST_PATH_RESOLVED .Lslow_path\name, \isInitialized
+    ALLOC_OBJECT_TLAB_FAST_PATH_RESOLVED .Lslow_path\name
 .Lslow_path\name:
     SETUP_SAVE_REFS_ONLY_FRAME                              // Save callee saves in case of GC.
     mv    a1, xSELF                                         // Pass Thread::Current().
@@ -1834,16 +1824,16 @@ END \name
 
 GENERATE_ALLOC_OBJECT_RESOLVED_TLAB \
     art_quick_alloc_object_resolved_region_tlab, \
-    artAllocObjectFromCodeResolvedRegionTLAB, /* isInitialized */ 0
+    artAllocObjectFromCodeResolvedRegionTLAB
 GENERATE_ALLOC_OBJECT_RESOLVED_TLAB \
     art_quick_alloc_object_initialized_region_tlab, \
-    artAllocObjectFromCodeInitializedRegionTLAB, /* isInitialized */ 1
+    artAllocObjectFromCodeInitializedRegionTLAB
 GENERATE_ALLOC_OBJECT_RESOLVED_TLAB \
     art_quick_alloc_object_resolved_tlab, \
-    artAllocObjectFromCodeResolvedTLAB, /* isInitialized */ 0
+    artAllocObjectFromCodeResolvedTLAB
 GENERATE_ALLOC_OBJECT_RESOLVED_TLAB \
     art_quick_alloc_object_initialized_tlab, \
-    artAllocObjectFromCodeInitializedTLAB, /* isInitialized */ 1
+    artAllocObjectFromCodeInitializedTLAB
 
 .macro ALLOC_ARRAY_TLAB_FAST_PATH_RESOLVED_WITH_SIZE \
     slowPathLabel, class, count, temp0, temp1, temp2
@@ -2001,25 +1991,20 @@ GENERATE_FIELD_ENTRYPOINTS
 //    a1:   char to match (known <= 0xFFFF)
 //    a2:   Starting offset in string data
 ENTRY art_quick_indexof
-#if (STRING_COMPRESSION_FEATURE)
     lwu   a4, MIRROR_STRING_COUNT_OFFSET(a0)
-#else
-    lwu   a3, MIRROR_STRING_COUNT_OFFSET(a0)
-#endif
     addi  a0, a0, MIRROR_STRING_VALUE_OFFSET
-#if (STRING_COMPRESSION_FEATURE)
     /* Split the count into length (a3) and compression flag (a4) */
     srliw a3, a4, 1
     andi  a4, a4, 1
-#endif
+
     /* Clamp start to [0..count) */
     sraiw a5, a2, 31
     andn  a2, a2, a5
     bge   a2, a3, .Lstring_indexof_nomatch
 
-#if (STRING_COMPRESSION_FEATURE)
+    /* Check for compressed string */
     beqz  a4, .Lstring_indexof_compressed
-#endif
+
     /* Build pointers to start and end of the data to compare */
     sh1add a2, a2, a0
     sh1add a3, a3, a0
@@ -2045,7 +2030,6 @@ ENTRY art_quick_indexof
     srli  a0, a0, 1
     ret
 
-#if (STRING_COMPRESSION_FEATURE)
    // Comparing compressed string one character at a time with the input character.
 .Lstring_indexof_compressed:
     add   a2, a2, a0
@@ -2060,5 +2044,4 @@ ENTRY art_quick_indexof
 .Lstring_indexof_compressed_match:
     sub   a0, a2, a0
     ret
-#endif
 END art_quick_indexof

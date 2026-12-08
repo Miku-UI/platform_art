@@ -32,6 +32,7 @@ android.system.Int32Ref
 android.system.Int64Ref
 android.system.NetlinkSocketAddress
 android.system.Os
+android.system.OsConstants$ErrnoNames
 android.system.OsConstants
 android.system.OsConstantsHolder
 android.system.PacketSocketAddress
@@ -56,11 +57,7 @@ android.system.StructUtsname
 android.system.SystemCleaner
 android.system.UnixSocketAddress
 android.system.VmSocketAddress
-com.android.art.flags.FeatureFlags
-com.android.art.flags.FeatureFlagsImpl
 com.android.art.flags.Flags
-com.android.libcore.FeatureFlags
-com.android.libcore.FeatureFlagsImpl
 com.android.libcore.Flags
 com.android.okhttp.Address$$ExternalSyntheticBUOutline0
 com.android.okhttp.Address
@@ -609,6 +606,7 @@ dalvik.system.VMRuntime$HiddenApiUsageLogger
 dalvik.system.VMRuntime$SdkVersionContainer
 dalvik.system.VMRuntime
 dalvik.system.VMStack
+dalvik.system.VirtualThreadContext$$ExternalSyntheticLambda0
 dalvik.system.VirtualThreadContext
 dalvik.system.VirtualThreadFrame
 dalvik.system.VirtualThreadParkedStates
@@ -837,6 +835,8 @@ java.lang.MatchException
 java.lang.Math$$ExternalSyntheticBackport0
 java.lang.Math$$ExternalSyntheticBackport1
 java.lang.Math$$ExternalSyntheticBackport2
+java.lang.Math$$ExternalSyntheticBackport3
+java.lang.Math$$ExternalSyntheticBackport4
 java.lang.Math$RandomNumberGeneratorHolder
 java.lang.Math
 java.lang.NegativeArraySizeException
@@ -884,7 +884,9 @@ java.lang.StackWalker$Option
 java.lang.StackWalker$StackFrame
 java.lang.StackWalker
 java.lang.StrictMath$$ExternalSyntheticBackport11
+java.lang.StrictMath$$ExternalSyntheticBackport13
 java.lang.StrictMath$$ExternalSyntheticBackport4
+java.lang.StrictMath$$ExternalSyntheticBackport5
 java.lang.StrictMath
 java.lang.String$$ExternalSyntheticBackport0
 java.lang.String$$ExternalSyntheticBackport1
@@ -1627,6 +1629,7 @@ java.time.format.DateTimeFormatterBuilder$DayPeriod$$ExternalSyntheticLambda0
 java.time.format.DateTimeFormatterBuilder$DayPeriod
 java.time.format.DateTimeFormatterBuilder$FractionPrinterParser
 java.time.format.DateTimeFormatterBuilder$InstantPrinterParser
+java.time.format.DateTimeFormatterBuilder$NanosPrinterParser
 java.time.format.DateTimeFormatterBuilder$NumberPrinterParser
 java.time.format.DateTimeFormatterBuilder$OffsetIdPrinterParser
 java.time.format.DateTimeFormatterBuilder$PadPrinterParserDecorator
@@ -2075,6 +2078,7 @@ java.util.TreeMap
 java.util.TreeSet
 java.util.Tripwire$$ExternalSyntheticLambda0
 java.util.Tripwire
+java.util.UUID$$ExternalSyntheticBackportWithForwarding0
 java.util.UUID$Holder
 java.util.UUID
 java.util.UnknownFormatConversionException
@@ -2438,7 +2442,9 @@ java.util.stream.Collectors$$ExternalSyntheticLambda25
 java.util.stream.Collectors$$ExternalSyntheticLambda26
 java.util.stream.Collectors$$ExternalSyntheticLambda27
 java.util.stream.Collectors$$ExternalSyntheticLambda28
+java.util.stream.Collectors$$ExternalSyntheticLambda29
 java.util.stream.Collectors$$ExternalSyntheticLambda30
+java.util.stream.Collectors$$ExternalSyntheticLambda32
 java.util.stream.Collectors$$ExternalSyntheticLambda34
 java.util.stream.Collectors$$ExternalSyntheticLambda37
 java.util.stream.Collectors$$ExternalSyntheticLambda39
@@ -2456,12 +2462,15 @@ java.util.stream.Collectors$$ExternalSyntheticLambda53
 java.util.stream.Collectors$$ExternalSyntheticLambda54
 java.util.stream.Collectors$$ExternalSyntheticLambda56
 java.util.stream.Collectors$$ExternalSyntheticLambda57
+java.util.stream.Collectors$$ExternalSyntheticLambda62
 java.util.stream.Collectors$$ExternalSyntheticLambda63
 java.util.stream.Collectors$$ExternalSyntheticLambda64
 java.util.stream.Collectors$$ExternalSyntheticLambda65
 java.util.stream.Collectors$$ExternalSyntheticLambda66
+java.util.stream.Collectors$$ExternalSyntheticLambda67
 java.util.stream.Collectors$$ExternalSyntheticLambda68
 java.util.stream.Collectors$$ExternalSyntheticLambda69
+java.util.stream.Collectors$$ExternalSyntheticLambda71
 java.util.stream.Collectors$$ExternalSyntheticLambda72
 java.util.stream.Collectors$$ExternalSyntheticLambda73
 java.util.stream.Collectors$$ExternalSyntheticLambda74
@@ -2562,6 +2571,7 @@ java.util.stream.Nodes-IA
 java.util.stream.Nodes
 java.util.stream.PipelineHelper
 java.util.stream.ReduceOps$10
+java.util.stream.ReduceOps$10ReducingSink
 java.util.stream.ReduceOps$12
 java.util.stream.ReduceOps$12ReducingSink
 java.util.stream.ReduceOps$15
@@ -2574,10 +2584,12 @@ java.util.stream.ReduceOps$3ReducingSink
 java.util.stream.ReduceOps$5
 java.util.stream.ReduceOps$5ReducingSink
 java.util.stream.ReduceOps$6
+java.util.stream.ReduceOps$7ReducingSink
 java.util.stream.ReduceOps$8
 java.util.stream.ReduceOps$8ReducingSink
 java.util.stream.ReduceOps$AccumulatingSink
 java.util.stream.ReduceOps$Box
+java.util.stream.ReduceOps$CountingSink
 java.util.stream.ReduceOps$ReduceOp
 java.util.stream.ReduceOps
 java.util.stream.ReferencePipeline$$ExternalSyntheticLambda0
@@ -2819,7 +2831,6 @@ jdk.internal.math.FloatingDecimal$ASCIIToBinaryConverter
 jdk.internal.math.FloatingDecimal$BinaryToASCIIBuffer
 jdk.internal.math.FloatingDecimal$BinaryToASCIIConverter
 jdk.internal.math.FloatingDecimal$ExceptionalBinaryToASCIIBuffer
-jdk.internal.math.FloatingDecimal$HexFloatPattern
 jdk.internal.math.FloatingDecimal$PreparedASCIIToBinaryBuffer
 jdk.internal.math.FloatingDecimal
 jdk.internal.math.FormattedFPDecimal
@@ -2827,6 +2838,7 @@ jdk.internal.math.FormattedFloatingDecimal$1
 jdk.internal.math.FormattedFloatingDecimal$Form
 jdk.internal.math.FormattedFloatingDecimal
 jdk.internal.math.MathUtils
+jdk.internal.math.ToDecimal
 jdk.internal.misc.CarrierThreadLocal
 jdk.internal.misc.ScopedMemoryAccess$ScopedAccessError
 jdk.internal.misc.TerminatingThreadLocal$1
@@ -2841,6 +2853,9 @@ jdk.internal.ref.CleanerImpl
 jdk.internal.ref.PhantomCleanable
 jdk.internal.reflect.Reflection
 jdk.internal.util.ArraysSupport
+jdk.internal.util.ByteArrayLittleEndian
+jdk.internal.util.DateTimeHelper
+jdk.internal.util.DecimalDigits
 jdk.internal.util.NullableKeyValueHolder
 jdk.internal.util.Preconditions$1
 jdk.internal.util.Preconditions$2
@@ -2954,6 +2969,7 @@ org.apache.harmony.xml.ExpatAttributes
 org.apache.harmony.xml.ExpatException
 org.apache.harmony.xml.ExpatParser$CurrentAttributes
 org.apache.harmony.xml.ExpatParser$ExpatLocator
+org.apache.harmony.xml.ExpatParser$JniInitializer
 org.apache.harmony.xml.ExpatParser$ParseException
 org.apache.harmony.xml.ExpatParser-IA
 org.apache.harmony.xml.ExpatParser
@@ -3294,6 +3310,7 @@ sun.security.x509.FreshestCRLExtension
 sun.security.x509.GeneralName
 sun.security.x509.GeneralNameInterface
 sun.security.x509.GeneralNames
+sun.security.x509.GeneralSubtrees
 sun.security.x509.IPAddressName
 sun.security.x509.InhibitAnyPolicyExtension
 sun.security.x509.IssuerAlternativeNameExtension

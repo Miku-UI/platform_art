@@ -17,6 +17,7 @@
 #ifndef ART_RUNTIME_RUNTIME_H_
 #define ART_RUNTIME_RUNTIME_H_
 
+#include <atomic>
 #include <jni.h>
 #include <stdio.h>
 
@@ -49,8 +50,6 @@
 #include "metrics/reporter.h"
 #include "obj_ptr.h"
 #include "process_state.h"
-#include "quick/quick_method_frame_info.h"
-#include "reflective_value_visitor.h"
 #include "runtime_stats.h"
 
 namespace art HIDDEN {
@@ -115,9 +114,11 @@ class LinearAlloc;
 class MonitorList;
 class MonitorPool;
 class NullPointerHandler;
-class OatFileAssistantTest;
+class OatFileAssistantBaseTest;
 class OatFileManager;
 class Plugin;
+class QuickMethodFrameInfo;
+class ReflectiveValueVisitor;
 struct RuntimeArgumentMap;
 class RuntimeCallbacks;
 class SignalCatcher;
@@ -132,6 +133,13 @@ using RuntimeOptions = std::vector<std::pair<std::string, const void*>>;
 
 class Runtime {
  public:
+  using JavaHeapDumpTriggerHookFn = void (*)(Thread* self);
+  using OutOfMemoryErrorHookFn = void (*)(Thread* self,
+                                          size_t byte_count,
+                                          size_t total_bytes_free,
+                                          size_t free_bytes_until_oom,
+                                          const std::string& error_msg);
+
   // Parse raw runtime options.
   EXPORT static bool ParseOptions(const RuntimeOptions& raw_options,
                                   bool ignore_unrecognized,
@@ -344,24 +352,24 @@ class Runtime {
   // Dynamically adds an element to boot class path.
   EXPORT void AppendToBootClassPath(
       const std::string& filename,
-      const std::string& location,
+      const DexLocation& location,
       const std::vector<std::unique_ptr<const art::DexFile>>& dex_files);
 
   // Same as above, but takes raw pointers.
   EXPORT void AppendToBootClassPath(const std::string& filename,
-                                    const std::string& location,
+                                    const DexLocation& location,
                                     const std::vector<const art::DexFile*>& dex_files);
 
   // Same as above, but also takes a dex cache for each dex file.
   EXPORT void AppendToBootClassPath(
       const std::string& filename,
-      const std::string& location,
+      const DexLocation& location,
       const std::vector<std::pair<const art::DexFile*, ObjPtr<mirror::DexCache>>>&
           dex_files_and_cache);
 
   // Dynamically adds an element to boot class path and takes ownership of the dex files.
   EXPORT void AddExtraBootDexFiles(const std::string& filename,
-                                   const std::string& location,
+                                   const DexLocation& location,
                                    std::vector<std::unique_ptr<const art::DexFile>>&& dex_files);
 
   ArrayRef<File> GetBootClassPathFiles() { return ArrayRef<File>(boot_class_path_files_); }
@@ -472,17 +480,16 @@ class Runtime {
   // clean_dirty is true then dirty roots will be marked as non-dirty after visiting.
   EXPORT void VisitRoots(RootVisitor* visitor, VisitRootFlags flags = kVisitRootFlagAllRoots)
       REQUIRES(!Locks::classlinker_classes_lock_, !Locks::trace_lock_)
-      REQUIRES_SHARED(Locks::mutator_lock_);
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_);
 
   // Visit image roots, only used for hprof since the GC uses the image space mod union table
   // instead.
   EXPORT void VisitImageRoots(RootVisitor* visitor) REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Visit all of the roots we can safely visit concurrently.
-  void VisitConcurrentRoots(RootVisitor* visitor,
-                            VisitRootFlags flags = kVisitRootFlagAllRoots)
+  void VisitConcurrentRoots(RootVisitor* visitor, VisitRootFlags flags = kVisitRootFlagAllRoots)
       REQUIRES(!Locks::classlinker_classes_lock_, !Locks::trace_lock_)
-      REQUIRES_SHARED(Locks::mutator_lock_);
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_);
 
   // Visit all of the non thread roots, we can do this with mutators unpaused.
   void VisitNonThreadRoots(RootVisitor* visitor)
@@ -499,10 +506,7 @@ class Runtime {
   // Helper for visiting reflective targets with lambdas for both field and method reflective
   // targets.
   template <typename FieldVis, typename MethodVis>
-  void VisitReflectiveTargets(FieldVis&& fv, MethodVis&& mv) REQUIRES(Locks::mutator_lock_) {
-    FunctionReflectiveValueVisitor frvv(fv, mv);
-    VisitReflectiveTargets(&frvv);
-  }
+  void VisitReflectiveTargets(FieldVis&& fv, MethodVis&& mv) REQUIRES(Locks::mutator_lock_);
 
   // Returns a special method that calls into a trampoline for runtime method resolution
   ArtMethod* GetResolutionMethod();
@@ -672,6 +676,10 @@ class Runtime {
     return implicit_null_checks_;
   }
 
+  bool GetFaultingSlowPaths() const {
+    return faulting_slow_paths_;
+  }
+
   void DisableVerifier();
   bool IsVerificationEnabled() const;
   EXPORT bool IsVerificationSoftFail() const;
@@ -702,6 +710,15 @@ class Runtime {
 
   void SetHiddenApiExemptions(const std::vector<std::string>& exemptions) {
     hidden_api_exemptions_ = exemptions;
+    if (hidden_api_exemptions_are_set_) {
+      GetMetrics()->HiddenApiExemptionsOverwrite()->AddOne();
+      LOG(WARNING) << "VMRuntime.setHiddenApiExemptions() was called more than once. In a future"
+                   << " Android release that will either be no-op or throw an exception. If you"
+                   << " believe that there are no alternative APIs for your use case, please see"
+                   << " https://developer.android.com/guide/app-compatibility/restrictions-non-sdk-interfaces";
+    } else {
+      hidden_api_exemptions_are_set_ = true;
+    }
   }
 
   const std::vector<std::string>& GetHiddenApiExemptions() {
@@ -800,10 +817,6 @@ class Runtime {
 
   LinearAlloc* GetLinearAlloc() {
     return linear_alloc_.get();
-  }
-
-  LinearAlloc* GetStartupLinearAlloc() {
-    return startup_linear_alloc_.load(std::memory_order_relaxed);
   }
 
   jit::JitOptions* GetJITOptions() {
@@ -956,9 +969,7 @@ class Runtime {
 
   EXPORT RuntimeCallbacks* GetRuntimeCallbacks();
 
-  bool HasLoadedPlugins() const {
-    return !plugins_.empty();
-  }
+  bool HasLoadedPlugins() const;
 
   void InitThreadGroups(Thread* self);
 
@@ -1030,6 +1041,10 @@ class Runtime {
   // Atomically delete the thread pool if the reference count is 0.
   bool DeleteThreadPool() REQUIRES(!Locks::runtime_thread_pool_lock_);
 
+  ThreadPool* CreateRuntimeImageThreadPool() REQUIRES(!Locks::runtime_thread_pool_lock_);
+  void DeleteRuntimeImageThreadPool() REQUIRES(!Locks::runtime_thread_pool_lock_);
+  void WaitForRuntimeImageWriteToComplete() REQUIRES(!Locks::runtime_thread_pool_lock_);
+
   // Wait for all the thread workers to be attached.
   void WaitForThreadPoolWorkersToStart() REQUIRES(!Locks::runtime_thread_pool_lock_);
 
@@ -1048,10 +1063,6 @@ class Runtime {
    private:
     ThreadPool* const thread_pool_;
   };
-
-  LinearAlloc* ReleaseStartupLinearAlloc() {
-    return startup_linear_alloc_.exchange(nullptr, std::memory_order_relaxed);
-  }
 
   bool LoadAppImageStartupCache() const {
     return load_app_image_startup_cache_;
@@ -1131,6 +1142,13 @@ class Runtime {
   // We try to avoid madvise for 1) background process starts, and 2) secondary dex artifacts.
   bool ShouldMadviseForAppStartup(const char* dex_location);
 
+  // Jank perceptibility signals aren't always reliable at startup (e.g. Android S+ cold starts).
+  // This is a slightly relaxed query to cover such scenarios, useful for operations that are
+  // particularly critical for performance optimizations.
+  // TODO(b/493255920): Either merge this with `InJankPerceptibleProcessState`, or condition
+  // semantics based on startup-specific queries.
+  bool MaybeInJankPerceptibleProcessState() const;
+
   const std::string& GetApexVersions() const {
     return apex_versions_;
   }
@@ -1167,15 +1185,21 @@ class Runtime {
   bool AllowInMemoryCompilation() const { return allow_in_memory_compilation_; }
 
   // Used by plugin code to attach a hook for OOME.
-  void SetOutOfMemoryErrorHook(void (*hook)()) {
-    out_of_memory_error_hook_ = hook;
-  }
+  EXPORT void SetOutOfMemoryErrorHook(OutOfMemoryErrorHookFn hook);
 
-  void OutOfMemoryErrorHook() {
-    if (out_of_memory_error_hook_ != nullptr) {
-      out_of_memory_error_hook_();
-    }
-  }
+  void OutOfMemoryErrorHook(Thread* self,
+                            size_t byte_count,
+                            size_t total_bytes_free,
+                            size_t free_bytes_until_oom,
+                            const std::string& error_msg);
+
+  EXPORT void SetJavaHeapDumpTriggerHook(JavaHeapDumpTriggerHookFn hook);
+
+  void JavaHeapDumpTriggerHook(Thread* self);
+
+  EXPORT void WaitForHeapDumpHookToFinish();
+
+
 
   bool AreMetricsInitialized() const { return metrics_reporter_ != nullptr; }
 
@@ -1191,11 +1215,14 @@ class Runtime {
   Runtime();
 
   bool HandlesSignalsInCompiledCode() const {
-    return !no_sig_chain_ &&
-           (implicit_null_checks_ || implicit_so_checks_ || implicit_suspend_checks_);
+    return !no_sig_chain_ && (implicit_null_checks_ || implicit_so_checks_ ||
+                              implicit_suspend_checks_ || faulting_slow_paths_);
   }
 
   void BlockSignals();
+
+  bool StartHeapDumpHook();
+  void EndHeapDumpHook();
 
   bool Init(RuntimeArgumentMap&& runtime_options)
       SHARED_TRYLOCK_FUNCTION(true, Locks::mutator_lock_);
@@ -1233,7 +1260,7 @@ class Runtime {
   // Caches the apex versions produced by `GetApexVersions`.
   void InitializeApexVersions();
 
-  void AppendToBootClassPath(const std::string& filename, const std::string& location);
+  void AppendToBootClassPath(const std::string& filename, const DexLocation& location);
 
   void DCheckNoTransactionCheckAllowed();
 
@@ -1260,8 +1287,8 @@ class Runtime {
   // for differentiating between unfilled imt slots vs conflict slots in superclasses.
   ArtMethod* imt_unimplemented_method_;
 
-  // Special sentinel object used to invalid conditions in JNI (cleared weak references) and
-  // JDWP (invalid references).
+  // Special sentinel object used to indicate invalid conditions in JNI (cleared weak references)
+  // and JDWP (invalid references).
   GcRoot<mirror::Object> sentinel_;
 
   InstructionSet instruction_set_;
@@ -1316,10 +1343,6 @@ class Runtime {
   // Shared linear alloc for now.
   std::unique_ptr<LinearAlloc> linear_alloc_;
 
-  // Linear alloc used for allocations during startup. Will be deleted after
-  // startup. Atomic because the pointer can be concurrently updated to null.
-  std::atomic<LinearAlloc*> startup_linear_alloc_;
-
   // The number of spins that are done before thread suspension is used to forcibly inflate.
   size_t max_spins_before_thin_lock_inflation_;
   MonitorList* monitor_list_;
@@ -1346,6 +1369,8 @@ class Runtime {
   // Runtime thread pool. The pool is only for startup and gets deleted after.
   std::unique_ptr<ThreadPool> thread_pool_ GUARDED_BY(Locks::runtime_thread_pool_lock_);
   size_t thread_pool_ref_count_ GUARDED_BY(Locks::runtime_thread_pool_lock_);
+  std::unique_ptr<ThreadPool> runtime_image_thread_pool_
+      GUARDED_BY(Locks::runtime_thread_pool_lock_);
 
   // Fault message, printed when we get a SIGSEGV. Stored as a native-heap object and accessed
   // lock-free, so needs to be atomic.
@@ -1431,6 +1456,10 @@ class Runtime {
   bool implicit_null_checks_;       // NullPointer checks are implicit.
   bool implicit_so_checks_;         // StackOverflow checks are implicit.
   bool implicit_suspend_checks_;    // Thread suspension checks are implicit.
+
+  // Use faulting instruction instead of call in some compiler slow paths.
+  // See art/runtime/arch/arm64/faulting_slow_path_arm64.h for more details.
+  bool faulting_slow_paths_;
 
   // Whether or not the sig chain (and implicitly the fault handler) should be
   // disabled. Tools like dex2oat don't need them. This enables
@@ -1524,6 +1553,7 @@ class Runtime {
   // List of signature prefixes of methods that have been removed from the blocklist, and treated
   // as if SDK.
   std::vector<std::string> hidden_api_exemptions_;
+  bool hidden_api_exemptions_are_set_;
 
   // Do not warn about the same hidden API access violation twice.
   // This is only used for testing.
@@ -1607,7 +1637,10 @@ class Runtime {
   bool perfetto_javaheapprof_enabled_;
 
   // Called on out of memory error
-  void (*out_of_memory_error_hook_)();
+  std::atomic<OutOfMemoryErrorHookFn> out_of_memory_error_hook_ = nullptr;
+
+  std::atomic<JavaHeapDumpTriggerHookFn> java_heap_dump_trigger_hook_ = nullptr;
+  std::atomic<bool> heap_dump_hook_in_use_{false};
 
   metrics::ArtMetrics metrics_;
   std::unique_ptr<metrics::MetricsReporter> metrics_reporter_;
@@ -1638,9 +1671,9 @@ class Runtime {
   // Note: See comments on GetFaultMessage.
   friend std::string GetFaultMessageForAbortLogging();
   friend class Dex2oatImageTest;
-  friend class RuntimeMadviseTest;
+  friend class RuntimeStartupTest;
   friend class ScopedThreadPoolUsage;
-  friend class OatFileAssistantTest;
+  friend class OatFileAssistantBaseTest;
   class SetupLinearAllocForZygoteFork;
 
   DISALLOW_COPY_AND_ASSIGN(Runtime);

@@ -15,16 +15,6 @@
 package: "com.android.art.flags"
 container: "com.android.art"
 
-# Flag for generational CMC feature
-flag {
-  name: "use_generational_cmc"
-  namespace: "art_performance"
-  description: "Use CMC's generational logic"
-  bug: "343220989"
-  is_fixed_read_only: true
-  is_exported: false
-}
-
 # Flag for the experimental feature of on-demand method tracing
 flag {
   name: "always_enable_profile_code"
@@ -74,16 +64,6 @@ flag {
   namespace: "art_performance"
   description: "Flag to control whether loading string references from .data.img.rel.ro is enabled"
   bug: "475414908"
-  is_fixed_read_only: true
-  is_exported: false
-}
-
-# Flag for x86/x86-64 optimizations with LEA instructions.
-flag {
-  name: "x86_lea_optimizations"
-  namespace: "art_performance"
-  description: "Flag to control whether optimizations with x86/x86-64 LEA instructions are enabled"
-  bug: "481977362"
   is_fixed_read_only: true
   is_exported: false
 }

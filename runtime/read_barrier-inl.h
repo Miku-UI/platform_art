@@ -17,8 +17,7 @@
 #ifndef ART_RUNTIME_READ_BARRIER_INL_H_
 #define ART_RUNTIME_READ_BARRIER_INL_H_
 
-#include "read_barrier.h"
-
+#include "com_android_art_rw_flags.h"
 #include "gc/accounting/read_barrier_table.h"
 #include "gc/collector/concurrent_copying-inl.h"
 #include "gc/collector/mark_compact.h"
@@ -26,9 +25,15 @@
 #include "mirror/object-readbarrier-inl.h"
 #include "mirror/object_reference.h"
 #include "mirror/reference.h"
+#include "obj_ptr-inl.h"
+#include "read_barrier.h"
 #include "runtime.h"
 
 namespace art HIDDEN {
+
+inline bool UseCompactObjectHeader() {
+  return gUseUserfaultfd && com::android::art::rw::flags::compact_object_header();
+}
 
 template <typename MirrorType, bool kIsVolatile, ReadBarrierOption kReadBarrierOption,
           bool kAlwaysUpdateField>
@@ -91,12 +96,6 @@ inline MirrorType* ReadBarrier::Barrier(
       LOG(FATAL) << "Unexpected read barrier type";
       UNREACHABLE();
     }
-  } else if (kReadBarrierOption == kWithFromSpaceBarrier) {
-    DCHECK(gUseUserfaultfd);
-    MirrorType* old = ref_addr->template AsMirrorPtr<kIsVolatile>();
-    mirror::Object* ref =
-        Runtime::Current()->GetHeap()->MarkCompactCollector()->GetFromSpaceAddrFromBarrier(old);
-    return reinterpret_cast<MirrorType*>(ref);
   } else {
     // No read barrier.
     return ref_addr->template AsMirrorPtr<kIsVolatile>();
@@ -141,11 +140,6 @@ inline MirrorType* ReadBarrier::BarrierForRoot(MirrorType** root,
       LOG(FATAL) << "Unexpected read barrier type";
       UNREACHABLE();
     }
-  } else if (kReadBarrierOption == kWithFromSpaceBarrier) {
-    DCHECK(gUseUserfaultfd);
-    mirror::Object* from_ref =
-        Runtime::Current()->GetHeap()->MarkCompactCollector()->GetFromSpaceAddrFromBarrier(ref);
-    return reinterpret_cast<MirrorType*>(from_ref);
   } else {
     return ref;
   }
@@ -192,11 +186,6 @@ inline MirrorType* ReadBarrier::BarrierForRoot(mirror::CompressedReference<Mirro
       LOG(FATAL) << "Unexpected read barrier type";
       UNREACHABLE();
     }
-  } else if (kReadBarrierOption == kWithFromSpaceBarrier) {
-    DCHECK(gUseUserfaultfd);
-    mirror::Object* from_ref =
-        Runtime::Current()->GetHeap()->MarkCompactCollector()->GetFromSpaceAddrFromBarrier(ref);
-    return reinterpret_cast<MirrorType*>(from_ref);
   } else {
     return ref;
   }
@@ -259,6 +248,12 @@ inline void ReadBarrier::AssertToSpaceInvariant(GcRootSource* gc_root_source,
     }
     Runtime::Current()->GetHeap()->ConcurrentCopyingCollector()->
         AssertToSpaceInvariant(gc_root_source, ref);
+  }
+}
+
+inline void ReadBarrier::MaybeAssertToSpaceInvariant(ObjPtr<mirror::Object> ref) {
+  if (gUseReadBarrier) {
+    AssertToSpaceInvariant(ref.Ptr());
   }
 }
 

@@ -411,12 +411,7 @@ ENTRY \c_name
 END \c_name
 .endm
 
-INVOKE_TRAMPOLINE art_quick_invoke_interface_trampoline_with_access_check, artInvokeInterfaceTrampolineWithAccessCheck
-
-INVOKE_TRAMPOLINE art_quick_invoke_static_trampoline_with_access_check, artInvokeStaticTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_direct_trampoline_with_access_check, artInvokeDirectTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_super_trampoline_with_access_check, artInvokeSuperTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_virtual_trampoline_with_access_check, artInvokeVirtualTrampolineWithAccessCheck
+INVOKE_TRAMPOLINE art_quick_invoke_trampoline_with_access_check, artInvokeWithAccessCheck
 
     /*
      * Quick invocation stub internal.
@@ -1081,10 +1076,7 @@ ART_QUICK_ALLOC_OBJECT_ROSALLOC art_quick_alloc_object_initialized_rosalloc, art
 //
 // r0: type, rSELF (r9): Thread::Current, r1, r2, r3, r12: free.
 // Need to preserve r0 to the slow path.
-//
-// If isInitialized=1 then the compiler assumes the object's class has already been initialized.
-// If isInitialized=0 the compiler can only assume it's been at least resolved.
-.macro ALLOC_OBJECT_RESOLVED_TLAB_FAST_PATH slowPathLabel isInitialized
+.macro ALLOC_OBJECT_RESOLVED_TLAB_FAST_PATH slowPathLabel
                                                              // Load thread_local_pos (r12) and
                                                              // thread_local_end (r3) with ldrd.
                                                              // Check constraints for ldrd.
@@ -1133,14 +1125,13 @@ ART_QUICK_ALLOC_OBJECT_ROSALLOC art_quick_alloc_object_initialized_rosalloc, art
 .endm
 
 // The common code for art_quick_alloc_object_*region_tlab
-// Currently the implementation ignores isInitialized. TODO(b/172087402): clean this up.
 // Caller must execute a constructor fence after this.
-.macro GENERATE_ALLOC_OBJECT_RESOLVED_TLAB name, entrypoint, isInitialized
+.macro GENERATE_ALLOC_OBJECT_RESOLVED_TLAB name, entrypoint
 ENTRY \name
     // Fast path tlab allocation.
     // r0: type, rSELF (r9): Thread::Current
     // r1, r2, r3, r12: free.
-    ALLOC_OBJECT_RESOLVED_TLAB_FAST_PATH .Lslow_path\name, \isInitialized
+    ALLOC_OBJECT_RESOLVED_TLAB_FAST_PATH .Lslow_path\name
 .Lslow_path\name:
     SETUP_SAVE_REFS_ONLY_FRAME r2                             // Save callee saves in case of GC.
     mov    r1, rSELF                                          // Pass Thread::Current.
@@ -1151,10 +1142,10 @@ ENTRY \name
 END \name
 .endm
 
-GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_resolved_region_tlab, artAllocObjectFromCodeResolvedRegionTLAB, /* isInitialized */ 0
-GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_initialized_region_tlab, artAllocObjectFromCodeInitializedRegionTLAB, /* isInitialized */ 1
-GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_resolved_tlab, artAllocObjectFromCodeResolvedTLAB, /* isInitialized */ 0
-GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_initialized_tlab, artAllocObjectFromCodeInitializedTLAB, /* isInitialized */ 1
+GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_resolved_region_tlab, artAllocObjectFromCodeResolvedRegionTLAB
+GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_initialized_region_tlab, artAllocObjectFromCodeInitializedRegionTLAB
+GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_resolved_tlab, artAllocObjectFromCodeResolvedTLAB
+GENERATE_ALLOC_OBJECT_RESOLVED_TLAB art_quick_alloc_object_initialized_tlab, artAllocObjectFromCodeInitializedTLAB
 
 
 // The common fast path code for art_quick_alloc_array_resolved/initialized_tlab
@@ -1521,6 +1512,10 @@ ENTRY art_quick_generic_jni_trampoline
     add ip, ip, #-1  // Remove the GenericJNI tag. ADD/SUB writing directly to SP is UNPREDICTABLE.
     mov sp, ip
     bl art_deliver_pending_exception
+.hidden art_quick_generic_jni_trampoline_end
+.global art_quick_generic_jni_trampoline_end
+.type art_quick_generic_jni_trampoline_end, #function
+art_quick_generic_jni_trampoline_end:
 END art_quick_generic_jni_trampoline
 
 ENTRY art_deliver_pending_exception
@@ -1683,16 +1678,10 @@ ENTRY art_quick_indexof
     .cfi_rel_offset r10, 4
     .cfi_rel_offset r11, 8
     .cfi_rel_offset lr, 12
-#if (STRING_COMPRESSION_FEATURE)
     ldr   r4, [r0, #MIRROR_STRING_COUNT_OFFSET]
-#else
-    ldr   r3, [r0, #MIRROR_STRING_COUNT_OFFSET]
-#endif
     add   r0, #MIRROR_STRING_VALUE_OFFSET
-#if (STRING_COMPRESSION_FEATURE)
-    /* r4 count (with flag) and r3 holds actual length */
+    /* r4 holds `count` with the compression flag, extract the actual length to r3 */
     lsr   r3, r4, #1
-#endif
     /* Clamp start to [0..count] */
     cmp   r2, #0
     it    lt
@@ -1704,11 +1693,11 @@ ENTRY art_quick_indexof
     /* Save a copy in r12 to later compute result */
     mov   r12, r0
 
-    /* Build pointer to start of data to compare and pre-bias */
-#if (STRING_COMPRESSION_FEATURE)
+    /* Check for compressed string */
     lsrs  r4, r4, #1
     bcc   .Lstring_indexof_compressed
-#endif
+
+    /* Build pointer to start of data to compare and pre-bias */
     add   r0, r0, r2, lsl #1
     sub   r0, #2
 
@@ -1778,7 +1767,7 @@ ENTRY art_quick_indexof
     sub   r0, r12
     asr   r0, r0, #1
     pop {r4, r10-r11, pc}
-#if (STRING_COMPRESSION_FEATURE)
+
 .Lstring_indexof_compressed:
     add   r0, r0, r2
     sub   r0, #1
@@ -1793,7 +1782,6 @@ ENTRY art_quick_indexof
 .Lstring_indexof_compressed_matched:
     sub   r0, r12
     pop {r4, r10-r11, pc}
-#endif
 END art_quick_indexof
 
     /* Assembly routines used to handle ABI differences. */

@@ -29,6 +29,7 @@
 #include "gc/heap.h"
 #include "gc/space/image_space.h"
 #include "handle_scope-inl.h"
+#include "intern_table.h"
 #include "jit/jit.h"
 #include "mirror/dex_cache.h"
 #include "mirror/string.h"
@@ -53,7 +54,7 @@ static bool IsInBootImage(ArtMethod* method) {
 static bool ImageAOTCanEmbedMethod(ArtMethod* method, const CompilerOptions& compiler_options) {
   DCHECK(compiler_options.IsBootImage() ||
          compiler_options.IsBootImageExtension() ||
-         compiler_options.IsAppImage());
+         compiler_options.IsRequiredAppImage());
   ScopedObjectAccess soa(Thread::Current());
   ObjPtr<mirror::Class> klass = method->GetDeclaringClass();
   DCHECK(klass != nullptr);
@@ -139,7 +140,7 @@ HInvokeStaticOrDirect::DispatchInfo HSharpening::SharpenLoadMethod(
     code_ptr_location = CodePtrLocation::kCallArtMethod;
   } else {
     DCHECK(!callee->IsCopied());
-    if (compiler_options.IsAppImage() && ImageAOTCanEmbedMethod(callee, compiler_options)) {
+    if (compiler_options.IsRequiredAppImage() && ImageAOTCanEmbedMethod(callee, compiler_options)) {
       // Use PC-relative access to the .data.img.rel.ro app image methods array.
       method_load_kind = MethodLoadKind::kAppImageRelRo;
     } else {
@@ -181,7 +182,7 @@ HLoadClass::LoadKind HSharpening::ComputeLoadClassKind(
   const CompilerOptions& compiler_options = codegen->GetCompilerOptions();
 
   auto is_class_in_current_image = [&]() REQUIRES_SHARED(Locks::mutator_lock_) {
-    if (!compiler_options.IsGeneratingImage() ||  klass == nullptr) {
+    if (!compiler_options.IsRequiredImage() || klass == nullptr) {
       return false;
     }
     auto [component_type, array_dim] =
@@ -297,7 +298,7 @@ HLoadClass::LoadKind HSharpening::ComputeLoadClassKind(
       } else if (is_in_image) {
         // AOT app compilation, boot image class.
         desired_load_kind = HLoadClass::LoadKind::kBootImageRelRo;
-      } else if (compiler_options.IsAppImage() && is_class_in_current_image()) {
+      } else if (compiler_options.IsRequiredAppImage() && is_class_in_current_image()) {
         // AOT app compilation, app image class.
         is_in_image = true;
         desired_load_kind = HLoadClass::LoadKind::kAppImageRelRo;
@@ -430,7 +431,10 @@ void HSharpening::ProcessLoadString(
       if (compiler_options.GetCompilePic()) {
         if (com::android::art::flags::weak_const_string()) {
           if (compiler_options.IsBootImageExtension()) {
-            string = class_linker->LookupString(string_index, dex_cache.Get());
+            // Look for an intern present in the boot image we're compiling against. Weak interns
+            // can be found in the dex cache but they cannot be in the loaded boot image spaces.
+            string = class_linker->LookupString(
+                string_index, dex_cache.Get(), /*search_weak_interns_if_accessible=*/ false);
           }
           if (string != nullptr && runtime->GetHeap()->ObjectIsInBootImageSpace(string)) {
             desired_load_kind = HLoadString::LoadKind::kBootImageRelRo;
@@ -438,6 +442,7 @@ void HSharpening::ProcessLoadString(
             // We shall collect and strongly intern all strings that make it to the
             // linking stage, referenced by a corresponding `LinkerPatch`.
             desired_load_kind = HLoadString::LoadKind::kBootImageLinkTimePcRelative;
+            string = nullptr;  // Storing a weak intern could result in non-deterministic output.
           }
         } else {
           if (compiler_options.IsForceDeterminism()) {
@@ -448,7 +453,8 @@ void HSharpening::ProcessLoadString(
             // by ordering the roots we walk in ImageWriter.) Therefore we avoid allocating these
             // strings even if that results in omitting them from the boot image and using the
             // sub-optimal load kind kBssEntry.
-            string = class_linker->LookupString(string_index, dex_cache.Get());
+            string = class_linker->LookupString(
+                string_index, dex_cache.Get(), /*search_weak_interns_if_accessible=*/ false);
           } else {
             string = class_linker->ResolveString(string_index, dex_cache);
             CHECK(string != nullptr);
@@ -470,7 +476,11 @@ void HSharpening::ProcessLoadString(
       }
     } else if (compiler_options.IsJitCompiler()) {
       DCHECK(!codegen->GetCompilerOptions().GetCompilePic());
-      string = class_linker->LookupString(string_index, dex_cache.Get());
+      // Search also weak intern table if accessible. We may fall back to the runtime
+      // call in case the string is a weak intern but it's not in the dex cache and
+      // weak reference access is currently disabled.
+      string = class_linker->LookupString(
+          string_index, dex_cache.Get(), /*search_weak_interns_if_accessible=*/ true);
       if (string != nullptr) {
         gc::Heap* heap = runtime->GetHeap();
         if (heap->ObjectIsInBootImageSpace(string)) {
@@ -490,14 +500,26 @@ void HSharpening::ProcessLoadString(
       }
     } else {
       // AOT app compilation. Try to lookup the string without allocating if not found.
-      string = class_linker->LookupString(string_index, dex_cache.Get());
+      // Look only for a strong intern. Interns in the boot image we're compiling against
+      // are strong interns and for required app image there should be no weak interns.
+      // If we find a weak intern in the dex cache, we shall take the `kBssEntry` path
+      // and avoid storing the string in the `HLoadString`.
+      string = class_linker->LookupString(
+          string_index, dex_cache.Get(), /*search_weak_interns_if_accessible=*/ false);
       if (string != nullptr && runtime->GetHeap()->ObjectIsInBootImageSpace(string)) {
         desired_load_kind = HLoadString::LoadKind::kBootImageRelRo;
       } else if (com::android::art::flags::load_string_img_rel_ro() &&
-                 (com::android::art::flags::weak_const_string() || string != nullptr)) {
+                 compiler_options.IsRequiredAppImage() &&
+                 string != nullptr) {
+        // For a required app image, we should not have any weak interns.
+        DCHECK_IMPLIES(com::android::art::flags::weak_const_string(),
+                       Runtime::Current()->GetInternTable()->WeakSize() == 0u);
         desired_load_kind = HLoadString::LoadKind::kAppImageRelRo;
       } else {
         desired_load_kind = HLoadString::LoadKind::kBssEntry;
+        if (com::android::art::flags::weak_const_string()) {
+          string = nullptr;  // Storing a weak intern could result in non-deterministic output.
+        }
       }
     }
     if (string != nullptr) {

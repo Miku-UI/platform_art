@@ -107,22 +107,22 @@ TEST_F(ProxyTest, ProxyFieldHelper) {
 
   // Test "Class[] interfaces" field.
   ArtField* field = &fields->At(0);
-  EXPECT_STREQ("interfaces", field->GetName());
-  EXPECT_STREQ("[Ljava/lang/Class;", field->GetTypeDescriptor());
-  EXPECT_EQ("[Ljava/lang/Class;", field->GetTypeDescriptorView());
-  EXPECT_OBJ_PTR_EQ(interfacesFieldClass.Get(), field->ResolveType());
+  EXPECT_STREQ("interfaces", field->GetName(proxyClass.Get()));
+  EXPECT_STREQ("[Ljava/lang/Class;", field->GetTypeDescriptor(proxyClass.Get()));
+  EXPECT_EQ("[Ljava/lang/Class;", field->GetTypeDescriptorView(proxyClass.Get()));
+  EXPECT_OBJ_PTR_EQ(interfacesFieldClass.Get(), field->ResolveType(proxyClass.Get()));
   std::string temp;
-  EXPECT_STREQ("L$Proxy1234;", field->GetDeclaringClass()->GetDescriptor(&temp));
-  EXPECT_FALSE(field->IsPrimitiveType());
+  EXPECT_STREQ("L$Proxy1234;", proxyClass->GetDescriptor(&temp));
+  EXPECT_FALSE(field->IsPrimitiveType(proxyClass.Get()));
 
   // Test "Class[][] throws" field.
   field = &fields->At(1);
-  EXPECT_STREQ("throws", field->GetName());
-  EXPECT_STREQ("[[Ljava/lang/Class;", field->GetTypeDescriptor());
-  EXPECT_EQ("[[Ljava/lang/Class;", field->GetTypeDescriptorView());
-  EXPECT_OBJ_PTR_EQ(throwsFieldClass.Get(), field->ResolveType());
-  EXPECT_STREQ("L$Proxy1234;", field->GetDeclaringClass()->GetDescriptor(&temp));
-  EXPECT_FALSE(field->IsPrimitiveType());
+  EXPECT_STREQ("throws", field->GetName(proxyClass.Get()));
+  EXPECT_STREQ("[[Ljava/lang/Class;", field->GetTypeDescriptor(proxyClass.Get()));
+  EXPECT_EQ("[[Ljava/lang/Class;", field->GetTypeDescriptorView(proxyClass.Get()));
+  EXPECT_OBJ_PTR_EQ(throwsFieldClass.Get(), field->ResolveType(proxyClass.Get()));
+  EXPECT_STREQ("L$Proxy1234;", proxyClass->GetDescriptor(&temp));
+  EXPECT_FALSE(field->IsPrimitiveType(proxyClass.Get()));
 }
 
 // Creates two proxy classes and check the art/mirror fields of their static fields.
@@ -155,21 +155,21 @@ TEST_F(ProxyTest, CheckArtMirrorFieldsOfProxyStaticFields) {
   ASSERT_TRUE(static_fields1 != nullptr);
   ASSERT_EQ(2u, static_fields1->size());
 
-  EXPECT_OBJ_PTR_EQ(static_fields0->At(0).GetDeclaringClass(), proxyClass0.Get());
-  EXPECT_OBJ_PTR_EQ(static_fields0->At(1).GetDeclaringClass(), proxyClass0.Get());
-  EXPECT_OBJ_PTR_EQ(static_fields1->At(0).GetDeclaringClass(), proxyClass1.Get());
-  EXPECT_OBJ_PTR_EQ(static_fields1->At(1).GetDeclaringClass(), proxyClass1.Get());
+  EXPECT_OBJ_PTR_EQ(static_fields0->At(0).GetDeclaringClassDeprecated(), proxyClass0.Get());
+  EXPECT_OBJ_PTR_EQ(static_fields0->At(1).GetDeclaringClassDeprecated(), proxyClass0.Get());
+  EXPECT_OBJ_PTR_EQ(static_fields1->At(0).GetDeclaringClassDeprecated(), proxyClass1.Get());
+  EXPECT_OBJ_PTR_EQ(static_fields1->At(1).GetDeclaringClassDeprecated(), proxyClass1.Get());
 
   ASSERT_EQ(Runtime::Current()->GetClassLinker()->GetImagePointerSize(), kRuntimePointerSize);
   ASSERT_FALSE(Runtime::Current()->IsActiveTransaction());
-  Handle<mirror::Field> field00 =
-      hs.NewHandle(mirror::Field::CreateFromArtField(soa.Self(), &static_fields0->At(0), true));
-  Handle<mirror::Field> field01 =
-      hs.NewHandle(mirror::Field::CreateFromArtField(soa.Self(), &static_fields0->At(1), true));
-  Handle<mirror::Field> field10 =
-      hs.NewHandle(mirror::Field::CreateFromArtField(soa.Self(), &static_fields1->At(0), true));
-  Handle<mirror::Field> field11 =
-      hs.NewHandle(mirror::Field::CreateFromArtField(soa.Self(), &static_fields1->At(1), true));
+  Handle<mirror::Field> field00 = hs.NewHandle(
+      mirror::Field::CreateFromArtField(soa.Self(), proxyClass0, &static_fields0->At(0), true));
+  Handle<mirror::Field> field01 = hs.NewHandle(
+      mirror::Field::CreateFromArtField(soa.Self(), proxyClass0, &static_fields0->At(1), true));
+  Handle<mirror::Field> field10 = hs.NewHandle(
+      mirror::Field::CreateFromArtField(soa.Self(), proxyClass1, &static_fields1->At(0), true));
+  Handle<mirror::Field> field11 = hs.NewHandle(
+      mirror::Field::CreateFromArtField(soa.Self(), proxyClass1, &static_fields1->At(1), true));
   EXPECT_EQ(field00->GetArtField(), &static_fields0->At(0));
   EXPECT_EQ(field01->GetArtField(), &static_fields0->At(1));
   EXPECT_EQ(field10->GetArtField(), &static_fields1->At(0));

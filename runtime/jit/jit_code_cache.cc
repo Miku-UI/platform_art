@@ -16,17 +16,17 @@
 
 #include "jit_code_cache.h"
 
-#include <sstream>
-
 #include <android-base/logging.h>
+
+#include <sstream>
 
 #include "arch/context.h"
 #include "art_method-inl.h"
 #include "base/histogram-inl.h"
 #include "base/logging.h"  // For VLOG.
+#include "base/mem_map.h"
 #include "base/membarrier.h"
 #include "base/memfd.h"
-#include "base/mem_map.h"
 #include "base/pointer_size.h"
 #include "base/quasi_atomic.h"
 #include "base/stl_util.h"
@@ -34,6 +34,7 @@
 #include "base/time_utils.h"
 #include "base/utils.h"
 #include "cha.h"
+#include "class_linker-inl.h"
 #include "debugger_interface.h"
 #include "dex/dex_file_loader.h"
 #include "dex/method_reference.h"
@@ -47,8 +48,9 @@
 #include "instrumentation.h"
 #include "intern_table.h"
 #include "jit/jit.h"
-#include "jit/profiling_info.h"
 #include "jit/jit_scoped_code_cache_write.h"
+#include "jit/profiling_info.h"
+#include "jit_code_cache-inl.h"
 #include "linear_alloc.h"
 #include "mirror/method_type.h"
 #include "oat/oat_file-inl.h"
@@ -68,6 +70,36 @@ namespace jit {
 
 static constexpr size_t kCodeSizeLogThreshold = 50 * KB;
 static constexpr size_t kStackMapSizeLogThreshold = 50 * KB;
+
+static LinearAlloc* GetLinearAllocForMethod(ArtMethod* method)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  // This function is called in contexts where we cannot use read barriers as they
+  // might try to insert class-loader reference to mark-stack at a time when it's
+  // not allowed by the GC algorithm. Luckily, we do not need read barriers to
+  // retrieve the `LinearAlloc` as we're effectively reading a chain of constant
+  // reference fields for comparison with null and for retrieving a native pointer
+  // which is a primitive constant as far as the managed heap is concerned.
+  //
+  // Note that the initialization sequence in `ClassLinker::DefineClass()` ensures
+  // that we never see an uninitialized field when starting from a method:
+  //   - `RegisterDexFile()` ensures that the `ClassLoader` has an allocator, then
+  //   - `SetupClass()` initializes the class loader field in the `Class` with
+  //     a to-space reference to the `ClassLoader`, then
+  //   - methods are loaded and initialized with a to-space reference to the `Class`.
+  // Even if the to-space `ClassLoader` and/or `Class` become from-space objects at
+  // any time, they still hold initialized values of the fields we need.
+  ObjPtr<mirror::Class> declaring_klass = method->GetDeclaringClass<kWithoutReadBarrier>();
+  ObjPtr<mirror::ClassLoader> class_loader =
+      declaring_klass->GetClassLoader<kDefaultVerifyFlags, kWithoutReadBarrier>();
+  // The `ClassLinker::GetAllocatorForClassLoader()` is explicitly inlined to make
+  // it available locally for reasoning about the read barriers.
+  if (class_loader == nullptr) {
+    return Runtime::Current()->GetLinearAlloc();
+  }
+  LinearAlloc* allocator = class_loader->GetAllocator();
+  DCHECK(allocator != nullptr);
+  return allocator;
+}
 
 class JitCodeCache::JniStubKey {
  public:
@@ -203,7 +235,7 @@ JitCodeCache* JitCodeCache::Create(bool used_only_for_profile_data,
                                    std::string* error_msg) {
   // Register for membarrier expedited sync core if JIT will be generating code.
   if (!used_only_for_profile_data) {
-    if (art::membarrier(art::MembarrierCommand::kRegisterPrivateExpeditedSyncCore) != 0) {
+    if (art::membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) != 0) {
       // MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE ensures that CPU instruction pipelines are
       // flushed and it's used when adding code to the JIT. The memory used by the new code may
       // have just been released and, in theory, the old code could still be in a pipeline.
@@ -263,6 +295,7 @@ JitCodeCache::JitCodeCache()
       inline_cache_cond_("Jit inline cache condition variable", *Locks::jit_lock_),
       reserved_capacity_(GetInitialCapacity() * kReservedCapacityMultiplier),
       zygote_map_(&shared_region_),
+      log_new_bcp_code_ptrs_(false),
       lock_cond_("Jit code cache condition variable", *Locks::jit_lock_),
       collection_in_progress_(false),
       garbage_collect_code_(true),
@@ -394,18 +427,19 @@ static void DCheckRootsAreValid(const std::vector<Handle<mirror::Object>>& roots
     // Check that the string is interned. b/32995596
     if (object->IsString()) {
       ObjPtr<mirror::String> str = object->AsString();
-      ClassLinker* class_linker = Runtime::Current()->GetClassLinker();
-      ObjPtr<mirror::String> interned = com::android::art::flags::weak_const_string()
-          ? class_linker->GetInternTable()->LookupWeak(Thread::Current(), str)
-          : nullptr;
-      if (interned == nullptr) {
-        interned = class_linker->GetInternTable()->LookupStrong(Thread::Current(), str);
+      InternTable* intern_table = Runtime::Current()->GetInternTable();
+      MutexLock mu(Thread::Current(), *Locks::intern_table_lock_);
+      ObjPtr<mirror::String> interned = intern_table->LookupStrongLocked(str);
+      if (com::android::art::flags::weak_const_string() && interned == nullptr) {
+        // Note: We search the weak interns even if weak ref access is disabled. If the string
+        // is there, it cannot be sweeped because it's reachable through the handle in `roots`.
+        interned = intern_table->LookupWeakLocked(str);
       }
       CHECK(str == interned);
     }
     // Check that we don't put movable objects in the shared region.
     if (is_shared_region) {
-      CHECK(!Runtime::Current()->GetHeap()->IsMovableObject(object.Get()));
+      CHECK(Runtime::Current()->GetHeap()->IsNonMovable(object.Get()));
     }
   }
 }
@@ -590,12 +624,29 @@ void JitCodeCache::RemoveMethodsIn(Thread* self, const LinearAlloc& alloc) {
       }
     }
     for (auto it = method_code_map_.begin(); it != method_code_map_.end();) {
-      if (alloc.ContainsUnsafe(it->second)) {
-        method_headers.insert(OatQuickMethodHeader::FromCodePointer(it->first));
-        VLOG(jit) << "JIT removed " << it->second->PrettyMethod() << ": " << it->first;
-        zombie_code_.erase(it->first);
-        processed_zombie_code_.erase(it->first);
-        method_code_map_reversed_.erase(it->second);
+      ArtMethod* method = it->second;
+      if (alloc.ContainsUnsafe(method)) {
+        const void* code_ptr = it->first;
+        method_headers.insert(OatQuickMethodHeader::FromCodePointer(code_ptr));
+        VLOG(jit) << "JIT removed " << method->PrettyMethod() << ": " << code_ptr;
+        zombie_code_.erase(code_ptr);
+        processed_zombie_code_.erase(code_ptr);
+        // Ensure copied methods are erased from the interface's linear-alloc code-set.
+        LinearAlloc* alloc_for_method = GetLinearAllocForMethod(method);
+        if (alloc_for_method != &alloc) {
+          DCHECK(method->IsCopied());
+          auto latcs_it = linear_alloc_to_code_set_.find(alloc_for_method);
+          if (latcs_it != linear_alloc_to_code_set_.end()) {
+            auto code_ptrs_it = latcs_it->second.find(code_ptr);
+            if (code_ptrs_it != latcs_it->second.end()) {
+              latcs_it->second.erase(code_ptrs_it);
+              // Erase the map entry if no code_ptrs are left.
+              if (latcs_it->second.empty()) {
+                linear_alloc_to_code_set_.erase(latcs_it);
+              }
+            }
+          }
+        }
         it = method_code_map_.erase(it);
       } else {
         ++it;
@@ -610,6 +661,10 @@ void JitCodeCache::RemoveMethodsIn(Thread* self, const LinearAlloc& alloc) {
       } else {
         ++it;
       }
+    }
+    auto latcs_it = linear_alloc_to_code_set_.find(&alloc);
+    if (latcs_it != linear_alloc_to_code_set_.end()) {
+      linear_alloc_to_code_set_.erase(latcs_it);
     }
   }
 
@@ -691,6 +746,36 @@ void JitCodeCache::CopyInlineCacheInto(
     if (object != nullptr) {
       DCHECK_LT(classes->Size(), classes->Capacity());
       classes->NewHandle(object);
+    }
+  }
+}
+
+void JitCodeCache::VisitBcpRoots(RootVisitor* visitor, VisitRootFlags flags) {
+  Thread* self = Thread::Current();
+  ClassLinker* class_linker = Runtime::Current()->GetClassLinker();
+  // When enabling logging new roots, it should be done in the same critical
+  // section of jit_mutator_lock_ in which all roots from code-ptrs are visited.
+  // This ensures that we don't miss any new root from being logged.
+  WriterMutexLock mu(self, *Locks::jit_mutator_lock_);
+  if ((flags & kVisitRootFlagAllRoots) != 0) {
+    UnbufferedRootVisitor cache_visitor(visitor, RootInfo(kRootVMInternal));
+    // ScopedDebugDisallowReadBarriers is done by VisitRootsLocked().
+    VisitRootsLocked(class_linker->GetAllocatorForClassLoader(nullptr), cache_visitor);
+  } else if (!gUseReadBarrier && (flags & kVisitRootFlagNewRoots) != 0) {
+    UnbufferedRootVisitor cache_visitor(visitor, RootInfo(kRootVMInternal));
+    ScopedDebugDisallowReadBarriers sddrb(self);
+    // Visit all newly jitted code-ptrs for boot-classpath classes since heap-GC
+    // asked to log new roots.
+    VisitRootTables(new_bcp_code_ptrs_, cache_visitor);
+  }
+  if (!gUseReadBarrier) {
+    if ((flags & kVisitRootFlagClearRootLog) != 0) {
+      new_bcp_code_ptrs_.clear();
+    }
+    if ((flags & kVisitRootFlagStartLoggingNewRoots) != 0) {
+      log_new_bcp_code_ptrs_ = true;
+    } else if ((flags & kVisitRootFlagStopLoggingNewRoots) != 0) {
+      log_new_bcp_code_ptrs_ = false;
     }
   }
 }
@@ -813,20 +898,33 @@ bool JitCodeCache::Commit(Thread* self,
         // the corresponding ArtMethod is not removed.
         ObjPtr<mirror::Class> method_type_class =
             WellKnownClasses::java_lang_invoke_MethodType.Get();
-
+        ObjPtr<mirror::ClassLoader> class_loader = method->GetClassLoader();
+        LinearAlloc* linear_alloc =
+            Runtime::Current()->GetClassLinker()->GetAllocatorForClassLoader(class_loader);
+        auto code_ptrs_it = linear_alloc_to_code_set_.find(linear_alloc);
+        HashSet<const void*>* code_ptrs;
+        if (code_ptrs_it == linear_alloc_to_code_set_.end()) {
+          auto [it, success] =
+              linear_alloc_to_code_set_.emplace(linear_alloc, HashSet<const void*>());
+          DCHECK(success);
+          code_ptrs = &it->second;
+        } else {
+          code_ptrs = &code_ptrs_it->second;
+        }
         for (const Handle<mirror::Object>& root : roots) {
           ObjPtr<mirror::Class> klass = root->GetClass<kDefaultVerifyFlags>();
           if ((com::android::art::flags::weak_const_string() && klass->IsStringClass()) ||
               klass == method_type_class) {
-            auto it = method_code_map_reversed_.FindOrAdd(method, std::vector<const void*>());
-            std::vector<const void*>& code_ptrs = it->second;
-
-            DCHECK(std::find(code_ptrs.begin(), code_ptrs.end(), code_ptr) == code_ptrs.end());
-            it->second.emplace_back(code_ptr);
+            auto [it, success] = code_ptrs->insert(code_ptr);
+            DCHECK(success);
 
             // `String`s (with `weak_const_string` enabled) and `MethodType`s are strong
             // GC roots and need a write barrier.
-            WriteBarrier::ForEveryFieldWrite(method->GetDeclaringClass());
+            if (class_loader != nullptr) {
+              WriteBarrier::ForEveryFieldWrite(class_loader);
+            } else if (log_new_bcp_code_ptrs_) {
+              new_bcp_code_ptrs_.push_back(code_ptr);
+            }
             break;
           }
         }
@@ -920,6 +1018,9 @@ bool JitCodeCache::RemoveMethodLocked(ArtMethod* method, bool release_memory) {
       processed_zombie_jni_code_.erase(method);
     }
   } else {
+    auto latcs_it = linear_alloc_to_code_set_.find(GetLinearAllocForMethod(method));
+    HashSet<const void*>* code_ptrs =
+        (latcs_it != linear_alloc_to_code_set_.end()) ? &latcs_it->second : nullptr;
     for (auto it = method_code_map_.begin(); it != method_code_map_.end();) {
       if (it->second == method) {
         in_cache = true;
@@ -928,12 +1029,23 @@ bool JitCodeCache::RemoveMethodLocked(ArtMethod* method, bool release_memory) {
         }
         VLOG(jit) << "JIT removed " << it->second->PrettyMethod() << ": " << it->first;
         zombie_code_.erase(it->first);
+        if (code_ptrs != nullptr) {
+          auto code_ptrs_it = code_ptrs->find(it->first);
+          if (code_ptrs_it != code_ptrs->end()) {
+            code_ptrs->erase(code_ptrs_it);
+            for (auto iter = new_bcp_code_ptrs_.begin(); iter != new_bcp_code_ptrs_.end(); iter++) {
+              if (*iter == it->first) {
+                new_bcp_code_ptrs_.erase(iter);
+                break;
+              }
+            }
+          }
+        }
         it = method_code_map_.erase(it);
       } else {
         ++it;
       }
     }
-    method_code_map_reversed_.erase(method);
 
     auto osr_it = osr_code_map_.find(method);
     if (osr_it != osr_code_map_.end()) {
@@ -984,12 +1096,6 @@ void JitCodeCache::MoveObsoleteMethod(ArtMethod* old_method, ArtMethod* new_meth
   if (code_map != osr_code_map_.end()) {
     osr_code_map_.Put(new_method, code_map->second);
     osr_code_map_.erase(old_method);
-  }
-
-  auto node = method_code_map_reversed_.extract(old_method);
-  if (!node.empty()) {
-    node.key() = new_method;
-    method_code_map_reversed_.insert(std::move(node));
   }
 }
 
@@ -1045,6 +1151,7 @@ bool JitCodeCache::Reserve(Thread* self,
                            ArtMethod* method,
                            /*out*/ArrayRef<const uint8_t>* reserved_code,
                            /*out*/ArrayRef<const uint8_t>* reserved_data) {
+  DCHECK(region->HasCodeMapping());
   code_size = OatQuickMethodHeader::InstructionAlignedSize() + code_size;
   size_t data_size = RoundUp(ComputeRootTableSize(number_of_roots) + stack_map_size, sizeof(void*));
 
@@ -1191,25 +1298,32 @@ void JitCodeCache::RemoveUnmarkedCode(Thread* self) {
     } else {
       OatQuickMethodHeader* header = OatQuickMethodHeader::FromCodePointer(code_ptr);
       method_headers.insert(header);
-      {
-        WriterMutexLock mu2(self, *Locks::jit_mutator_lock_);
-        auto method_it = method_code_map_.find(header->GetCode());
-        if (method_it != method_code_map_.end()) {
-          ArtMethod* method = method_it->second;
-          auto reversed_it = method_code_map_reversed_.find(method);
-          if (reversed_it != method_code_map_reversed_.end()) {
-            std::vector<const void*>& code_ptrs = reversed_it->second;
-            auto code_ptr_it = std::find(code_ptrs.begin(), code_ptrs.end(), code_ptr);
-            if (code_ptr_it != code_ptrs.end()) {
-              code_ptrs.erase(code_ptr_it);
-              if (code_ptrs.empty()) {
-                method_code_map_reversed_.erase(reversed_it);
+      ArtMethod* method;
+      WriterMutexLock mu2(self, *Locks::jit_mutator_lock_);
+      auto method_it = method_code_map_.find(header->GetCode());
+      if (method_it != method_code_map_.end()) {
+        method = method_it->second;
+        method_code_map_.erase(method_it);
+        auto latcs_it = linear_alloc_to_code_set_.find(GetLinearAllocForMethod(method));
+        HashSet<const void*>* code_ptrs =
+            (latcs_it != linear_alloc_to_code_set_.end()) ? &latcs_it->second : nullptr;
+        if (code_ptrs != nullptr) {
+          auto code_ptrs_it = code_ptrs->find(code_ptr);
+          if (code_ptrs_it != code_ptrs->end()) {
+            code_ptrs->erase(code_ptrs_it);
+            for (auto iter = new_bcp_code_ptrs_.begin(); iter != new_bcp_code_ptrs_.end(); iter++) {
+              if (*iter == code_ptr) {
+                new_bcp_code_ptrs_.erase(iter);
+                break;
               }
             }
           }
         }
-
-        method_code_map_.erase(header->GetCode());
+        if (kIsDebugBuild) {
+          for (auto&& [alloc, code_ptr_set] : linear_alloc_to_code_set_) {
+            CHECK(code_ptr_set.find(code_ptr) == code_ptr_set.end());
+          }
+        }
       }
       VLOG(jit) << "JIT removed " << *it;
       it = processed_zombie_code_.erase(it);
@@ -1229,7 +1343,7 @@ void JitCodeCache::RemoveUnmarkedCode(Thread* self) {
         OatQuickMethodHeader* header = OatQuickMethodHeader::FromCodePointer(data.GetCode());
         method_headers.insert(header);
         CHECK(ContainsPc(header));
-        VLOG(jit) << "JIT removed native code of" << method->PrettyMethod();
+        VLOG(jit) << "JIT removed native code of " << method->PrettyMethod();
         jni_stubs_map_.erase(stub);
       } else {
         stub->first.UpdateShorty(stub->second.GetMethods().front());
@@ -1568,7 +1682,7 @@ void JitCodeCache::GetProfiledMethods(const std::set<std::string>& dex_base_loca
     self->AllowThreadSuspension();
 
     const DexFile* dex_file = method->GetDexFile();
-    const std::string base_location = DexFileLoader::GetBaseLocation(dex_file->GetLocation());
+    const std::string base_location(dex_file->GetLocation().Base());
     if (!ContainsElement(dex_base_locations, base_location)) {
       // Skip dex files which are not profiled.
       continue;
@@ -1630,7 +1744,7 @@ void JitCodeCache::GetProfiledMethods(const std::set<std::string>& dex_base_loca
           continue;
         }
         if (ContainsElement(dex_base_locations,
-                            DexFileLoader::GetBaseLocation(class_dex_file->GetLocation()))) {
+                            class_dex_file->GetLocation().Base())) {
           // Only consider classes from the same apk (including multidex).
           profile_classes.emplace_back(/*ProfileMethodInfo::ProfileClassReference*/
               class_dex_file, type_index);
@@ -1925,6 +2039,12 @@ void JitCodeCache::PostForkChildAction(bool is_system_server, bool is_zygote) {
     const MemMap* exec_pages = private_region_.GetExecPages();
     runtime->AddGeneratedCodeRange(exec_pages->Begin(), exec_pages->Size());
   }
+}
+
+void JitCodeCache::PostPerfettoForkChildAction(Thread* self) {
+  MutexLock mu(self, *Locks::jit_lock_);
+  shared_region_.ResetWritableMappings();
+  private_region_.ResetWritableMappings();
 }
 
 JitMemoryRegion* JitCodeCache::GetCurrentRegion() {

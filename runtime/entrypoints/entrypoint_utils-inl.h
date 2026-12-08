@@ -21,6 +21,7 @@
 
 #include <sstream>
 
+#include "android-base/stringprintf.h"
 #include "art_field-inl.h"
 #include "art_method-inl.h"
 #include "base/pointer_size.h"
@@ -33,6 +34,7 @@
 #include "handle_scope-inl.h"
 #include "imt_conflict_table.h"
 #include "imtable-inl.h"
+#include "interpreter/mterp/nterp_entrypoints.h"
 #include "mirror/array-alloc-inl.h"
 #include "mirror/class-alloc-inl.h"
 #include "mirror/class-inl.h"
@@ -44,6 +46,7 @@
 #include "reflective_handle_scope-inl.h"
 #include "runtime.h"
 #include "thread.h"
+#include "interpreter/mterp/nterp.h"
 #include "well_known_classes.h"
 
 namespace art HIDDEN {
@@ -373,88 +376,94 @@ inline ObjPtr<mirror::Array> AllocArrayFromCodeResolved(ObjPtr<mirror::Class> kl
 }
 
 FLATTEN
-inline ArtField* ResolveFieldWithAccessChecks(Thread* self,
-                                              ClassLinker* class_linker,
-                                              uint16_t field_index,
-                                              ArtMethod* caller,
-                                              bool is_static,
-                                              bool is_put,
-                                              size_t resolve_field_type)  // Resolve if not zero
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> ResolveFieldWithAccessChecks(
+    Thread* self,
+    ClassLinker* class_linker,
+    uint16_t field_index,
+    ArtMethod* caller,
+    bool is_static,
+    bool is_put,
+    size_t resolve_field_type)  // Resolve if not zero
     REQUIRES_SHARED(Locks::mutator_lock_) {
   if (caller->SkipAccessChecks()) {
     return class_linker->ResolveField(field_index, caller, is_static);
   }
 
   caller = caller->GetInterfaceMethodIfProxy(class_linker->GetImagePointerSize());
-  ArtField* resolved_field = caller->GetDexCache()->GetResolvedField(field_index);
+  ObjPtr<mirror::Class> field_class;
+  ArtField* resolved_field = nullptr;
+  {
+    StackHandleScope<2> hs_caller(self);
+    Handle<mirror::DexCache> h_dex_cache(hs_caller.NewHandle(caller->GetDexCache()));
+    Handle<mirror::ClassLoader> h_class_loader(hs_caller.NewHandle(caller->GetClassLoader()));
+    std::tie(field_class, resolved_field) =
+        class_linker->ResolveFieldJLS(field_index, h_dex_cache, h_class_loader);
+  }
   if (resolved_field == nullptr) {
-    StackHandleScope<2> hs(self);
-    Handle<mirror::DexCache> h_dex_cache(hs.NewHandle(caller->GetDexCache()));
-    Handle<mirror::ClassLoader> h_class_loader(hs.NewHandle(caller->GetClassLoader()));
-    resolved_field = class_linker->ResolveFieldJLS(field_index, h_dex_cache, h_class_loader);
-    if (resolved_field == nullptr) {
-      return nullptr;
-    }
+    return std::make_pair(nullptr, nullptr);
   }
 
-  ObjPtr<mirror::Class> fields_class = resolved_field->GetDeclaringClass();
   if (UNLIKELY(resolved_field->IsStatic() != is_static)) {
-    ThrowIncompatibleClassChangeErrorField(resolved_field, is_static, caller);
-    return nullptr;
+    ThrowIncompatibleClassChangeErrorField(field_class, resolved_field, is_static, caller);
+    return std::make_pair(nullptr, nullptr);
   }
   ObjPtr<mirror::Class> referring_class = caller->GetDeclaringClass();
-  if (UNLIKELY(!referring_class->CheckResolvedFieldAccess(fields_class,
+  if (UNLIKELY(!referring_class->CheckResolvedFieldAccess(field_class,
                                                           resolved_field,
                                                           caller->GetDexCache(),
                                                           field_index))) {
     DCHECK(self->IsExceptionPending());
-    return nullptr;
+    return std::make_pair(nullptr, nullptr);
   }
-  if (UNLIKELY(is_put && !resolved_field->CanBeChangedBy(caller))) {
-    ThrowIllegalAccessErrorFinalField(caller, resolved_field);
-    return nullptr;
+  if (UNLIKELY(is_put && !resolved_field->CanBeChangedBy(field_class, caller))) {
+    ThrowIllegalAccessErrorFinalField(caller, field_class, resolved_field);
+    return std::make_pair(nullptr, nullptr);
   }
 
   if (resolve_field_type != 0u && caller->GetDeclaringClass()->HasTypeChecksFailure()) {
+    StackHandleScope<1> hs(self);
+    Handle<mirror::Class> h_field_class(hs.NewHandle(field_class));
     StackArtFieldHandleScope<1> rhs(self);
     ReflectiveHandle<ArtField> field_handle(rhs.NewHandle(resolved_field));
-    if (resolved_field->ResolveType().IsNull()) {
+    if (resolved_field->ResolveType(field_class).IsNull()) {
       DCHECK(self->IsExceptionPending());
-      return nullptr;
+      return std::make_pair(nullptr, nullptr);
     }
     resolved_field = field_handle.Get();
+    field_class = h_field_class.Get();
   }
-  return resolved_field;
+  return std::make_pair(field_class, resolved_field);
 }
 
 template<FindFieldType type>
-inline ArtField* FindFieldFromCode(uint32_t field_idx,
-                                   ArtMethod* referrer,
-                                   Thread* self,
-                                   bool should_resolve_type = false) {
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> FindFieldFromCode(
+    uint32_t field_idx,
+    ArtMethod* referrer,
+    Thread* self,
+    bool should_resolve_type = false) {
   constexpr bool is_set = (type & FindFieldFlags::WriteBit) != 0;
   constexpr bool is_static = (type & FindFieldFlags::StaticBit) != 0;
   ClassLinker* class_linker = Runtime::Current()->GetClassLinker();
-  ArtField* resolved_field = ResolveFieldWithAccessChecks(
+  auto [fields_class, resolved_field] = ResolveFieldWithAccessChecks(
       self, class_linker, field_idx, referrer, is_static, is_set, should_resolve_type ? 1u : 0u);
   if (!is_static || resolved_field == nullptr) {
     // instance fields must be being accessed on an initialized class
-    return resolved_field;
+    return std::make_pair(fields_class, resolved_field);
   } else {
-    ObjPtr<mirror::Class> fields_class = resolved_field->GetDeclaringClass();
     // If the class is initialized we're done.
     if (LIKELY(fields_class->IsVisiblyInitialized())) {
-      return resolved_field;
+      return std::make_pair(fields_class, resolved_field);
     } else {
       StackHandleScope<1> hs(self);
+      Handle<mirror::Class> h_cls = hs.NewHandle(fields_class);
       StackArtFieldHandleScope<1> rhs(self);
       ReflectiveHandle<ArtField> resolved_field_handle(rhs.NewHandle(resolved_field));
-      if (LIKELY(class_linker->EnsureInitialized(self, hs.NewHandle(fields_class), true, true))) {
+      if (LIKELY(class_linker->EnsureInitialized(self, h_cls, true, true))) {
         // Otherwise let's ensure the class is initialized before resolving the field.
-        return resolved_field_handle.Get();
+        return std::make_pair(h_cls.Get(), resolved_field_handle.Get());
       }
       DCHECK(self->IsExceptionPending());  // Throw exception and unwind
-      return nullptr;  // Failure.
+      return std::make_pair(nullptr, nullptr);  // Failure.
     }
   }
 }
@@ -463,7 +472,7 @@ inline ArtField* FindFieldFromCode(uint32_t field_idx,
 // Explicit template declarations of FindFieldFromCode for all field access types.
 #define EXPLICIT_FIND_FIELD_FROM_CODE_TEMPLATE_DECL(_type) \
 template REQUIRES_SHARED(Locks::mutator_lock_) ALWAYS_INLINE \
-ArtField* FindFieldFromCode<_type>(uint32_t field_idx, \
+std::pair<ObjPtr<mirror::Class>, ArtField*> FindFieldFromCode<_type>(uint32_t field_idx, \
                                    ArtMethod* referrer, \
                                    Thread* self, \
                                    bool should_resolve_type = false) \
@@ -507,18 +516,13 @@ static inline bool IsStringInit(const Instruction& instr, ArtMethod* caller)
   return false;
 }
 
-LIBART_PROTECTED
-extern "C" size_t NterpGetMethod(
-    Thread* self, ArtMethod* caller, const uint16_t* dex_pc_ptr, uint32_t* registers);
-
-template <InvokeType type>
-ArtMethod* FindMethodToCall(Thread* self,
-                            ArtMethod* caller,
-                            ObjPtr<mirror::Object>* this_object,
-                            const Instruction& inst,
-                            bool only_lookup_tls_cache,
-                            /*out*/ bool* string_init)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
+inline ArtMethod* FindMethodToCall(Thread* self,
+                                   ArtMethod* caller,
+                                   ObjPtr<mirror::Object>* this_object,
+                                   const Instruction& inst,
+                                   InvokeType type,
+                                   bool only_lookup_tls_cache,
+                                   /*out*/ bool* string_init) {
   PointerSize pointer_size = Runtime::Current()->GetClassLinker()->GetImagePointerSize();
 
   // Try to find the method in thread-local cache.
@@ -556,7 +560,8 @@ ArtMethod* FindMethodToCall(Thread* self,
   }
 
   static constexpr size_t kStringInitMethodFlag = 0b1;
-  static constexpr size_t kInvokeInterfaceOnObjectMethodFlag = 0b1;
+  static constexpr size_t kInvokeInterfaceOnObjectMethodFlag =
+      interpreter::kNterpInterfaceOnObjectFlag;
   static constexpr size_t kMethodMask = ~0b11;
 
   ArtMethod* called_method = nullptr;
@@ -571,7 +576,13 @@ ArtMethod* FindMethodToCall(Thread* self,
       called_method = reinterpret_cast<ArtMethod*>(tls_value & kMethodMask);
       break;
     case kInterface:
-      if ((tls_value & kInvokeInterfaceOnObjectMethodFlag) != 0) {
+      if ((tls_value & interpreter::kNterpInterfaceOnObjectFinalFlag) ==
+          interpreter::kNterpInterfaceOnObjectFinalFlag) {
+        // invokeinterface on a final j.l.Object method.
+        called_method = reinterpret_cast<ArtMethod*>(tls_value & kMethodMask);
+        DCHECK(called_method->IsFinal());
+        DCHECK(called_method->GetDeclaringClass()->IsObjectClass());
+      } else if ((tls_value & kInvokeInterfaceOnObjectMethodFlag) != 0) {
         // invokeinterface on a j.l.Object method.
         uint16_t method_index = tls_value >> 16;
         called_method = (*this_object)->GetClass()->GetVTableEntry(method_index, pointer_size);
@@ -591,8 +602,15 @@ ArtMethod* FindMethodToCall(Thread* self,
       }
       break;
     case kVirtual:
-      called_method = (*this_object)->GetClass()->GetVTableEntry(tls_value, pointer_size);
+      if (interpreter::IsNterpEncodedMethodPointer(tls_value)) {
+        called_method = interpreter::NterpDecodeMethodPointer(tls_value);
+      } else {
+        called_method = (*this_object)->GetClass()->GetVTableEntry(tls_value, pointer_size);
+      }
       break;
+    default:
+      LOG(FATAL) << "Unexpected invoke type: " << type;
+      UNREACHABLE();
   }
 
   if (UNLIKELY(!called_method->IsInvokable())) {
@@ -650,7 +668,18 @@ ALWAYS_INLINE ArtMethod* FindSuperMethodToCall(uint32_t method_idx,
   DCHECK(resolved_method->IsCopied() ||
          !resolved_method->GetDeclaringClass()->IsInterface());
 
-  uint16_t vtable_index = resolved_method->GetMethodIndex();
+  if (resolved_method->IsFinalMethodWithoutVTableEntry()) {
+    if (access_check && resolved_method->GetDeclaringClass() == referrer->GetDeclaringClass()) {
+      ThrowNoSuchMethodError(kSuper,
+                             resolved_method->GetDeclaringClass(),
+                             resolved_method->GetName(),
+                             resolved_method->GetSignature());
+      return nullptr;
+    }
+    return resolved_method;
+  }
+
+  uint16_t vtable_index = resolved_method->GetVtableIndex();
   ObjPtr<mirror::Class> super_class = referrer->GetDeclaringClass()->GetSuperClass();
   if (access_check) {
     DCHECK(super_class == nullptr || super_class->HasVTable());
@@ -679,6 +708,12 @@ inline ObjPtr<mirror::Class> ResolveVerifyAndClinit(dex::TypeIndex type_idx,
   ObjPtr<mirror::Class> klass = class_linker->ResolveType(type_idx, referrer);
   if (UNLIKELY(klass == nullptr)) {
     CHECK(self->IsExceptionPending());
+    if (self->GetException() == Runtime::Current()->GetPreAllocatedNoClassDefFoundError()) {
+      const DexFile* dex_file = referrer->GetDexFile();
+      std::string msg = android::base::StringPrintf("Failed resolution of: %s",
+                                                    dex_file->GetTypeDescriptor(type_idx));
+      self->ThrowNewWrappedException("Ljava/lang/NoClassDefFoundError;", msg.c_str());
+    }
     return nullptr;  // Failure - Indicate to caller to deliver exception
   }
   // Perform access check if necessary.

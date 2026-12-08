@@ -286,8 +286,8 @@ bool UseWallClock(TraceClockSource clock_source) {
 bool UseFastTraceListeners(TraceClockSource clock_source) {
   // Thread cpu clocks needs a kernel call, so we don't directly support them in JITed code.
   bool is_fast_trace = !UseThreadCpuClock(clock_source);
-#if defined(__arm__)
-  // On ARM 32 bit, we don't always have access to the timestamp counters from
+#if defined(__arm__) || defined(ART_USE_SIMULATOR)
+  // On ARM 32 bit and simulator, we don't always have access to the timestamp counters from
   // user space. See comment in TimestampCounter::GetTimestamp for more details.
   is_fast_trace = false;
 #endif
@@ -827,9 +827,9 @@ void Trace::StopTracing(bool flush_entries) {
   bool stop_alloc_counting = (the_trace->flags_ & Trace::kTraceCountAllocs) != 0;
   // Stop the trace sources adding more entries to the trace buffer and synchronise stores.
   {
+    jit::ScopedJitSuspend suspend_jit;
     gc::ScopedGCCriticalSection gcs(
         self, gc::kGcCauseInstrumentation, gc::kCollectorTypeInstrumentation);
-    jit::ScopedJitSuspend suspend_jit;
     ScopedSuspendAll ssa(__FUNCTION__);
 
     if (the_trace->trace_mode_ == TraceMode::kSampling) {
@@ -1037,7 +1037,14 @@ TraceWriter::TraceWriter(File* trace_file,
     Append2LE(buf_.get() + 4, trace_version);
     Append8LE(buf_.get() + 6, start_time_monotonic);
     Append8LE(buf_.get() + 14, start_time_tsc_);
-    Append8LE(buf_.get() + 22, TimestampCounter::GetFrequency());
+    if (UseWallClock(clock_source_)) {
+      // We only need the frequency if we are using wall clock time.
+      Append8LE(buf_.get() + 22, TimestampCounter::GetFrequency());
+    } else {
+      DCHECK(UseThreadCpuClock(clock_source_));
+      // Set the multiplicative factor to 1 if we are using only thread cpu time.
+      Append8LE(buf_.get() + 22, 1u);
+    }
     cur_offset_ = kTraceHeaderLengthV2;
   }
 
@@ -1263,6 +1270,7 @@ void Trace::FieldRead([[maybe_unused]] Thread* thread,
                       [[maybe_unused]] Handle<mirror::Object> this_object,
                       ArtMethod* method,
                       uint32_t dex_pc,
+                      [[maybe_unused]] Handle<mirror::Class> declaring_class,
                       [[maybe_unused]] ArtField* field) REQUIRES_SHARED(Locks::mutator_lock_) {
   // We're not recorded to listen to this kind of event, so complain.
   LOG(ERROR) << "Unexpected field read event in tracing " << ArtMethod::PrettyMethod(method)
@@ -1273,6 +1281,7 @@ void Trace::FieldWritten([[maybe_unused]] Thread* thread,
                          [[maybe_unused]] Handle<mirror::Object> this_object,
                          ArtMethod* method,
                          uint32_t dex_pc,
+                         [[maybe_unused]] Handle<mirror::Class> declaring_class,
                          [[maybe_unused]] ArtField* field,
                          [[maybe_unused]] const JValue& field_value)
     REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -1401,11 +1410,13 @@ void TraceWriter::PreProcessTraceForMethodInfos(
   // actually put into the method_id_map_.
   MutexLock mu(Thread::Current(), trace_writer_lock_);
   size_t curr_trace_entry_index = kPerThreadBufSize;
-  bool has_dual_clock = UseThreadCpuClock(clock_source_) && UseWallClock(clock_source_);
   while (curr_trace_entry_index > end_offset) {
     MethodTraceRecord record;
-    curr_trace_entry_index =
-        ReadValuesFromRecord(method_trace_entries, curr_trace_entry_index, record, has_dual_clock);
+    curr_trace_entry_index = ReadValuesFromRecord(method_trace_entries,
+                                                  curr_trace_entry_index,
+                                                  record,
+                                                  UseWallClock(clock_source_),
+                                                  UseThreadCpuClock(clock_source_));
     if (record.action == TraceAction::kTraceMethodEnter) {
       if (!HasMethodEncoding(record.method) &&
           method_infos.find(record.method) == method_infos.end()) {
@@ -1646,18 +1657,21 @@ void TraceWriter::FlushBuffer(Thread* thread, bool is_sync, bool release) {
 size_t TraceWriter::ReadValuesFromRecord(uintptr_t* method_trace_entries,
                                          size_t record_index,
                                          MethodTraceRecord& record,
-                                         bool has_dual_clock) {
-  uint64_t timestamp_and_action = method_trace_entries[--record_index];
-  if (art::kRuntimePointerSize == PointerSize::k32) {
-    // On 32-bit architectures timestamp is stored as two 32-bit values.
-    uint64_t low_timestamp = method_trace_entries[--record_index];
-    timestamp_and_action = (timestamp_and_action << 32 | low_timestamp);
+                                         bool has_wall_clock,
+                                         bool has_thread_cpu_clock) {
+  if (has_wall_clock) {
+    uint64_t timestamp_and_action = method_trace_entries[--record_index];
+    if (art::kRuntimePointerSize == PointerSize::k32) {
+      // On 32-bit architectures timestamp is stored as two 32-bit values.
+      uint64_t low_timestamp = method_trace_entries[--record_index];
+      timestamp_and_action = (timestamp_and_action << 32 | low_timestamp);
+    }
+    record.action = DecodeTraceAction(timestamp_and_action);
+    record.wall_clock_time =
+        TimestampCounter::GetNanoTime(timestamp_and_action >> TraceActionBits) - start_time_;
   }
-  record.action = DecodeTraceAction(timestamp_and_action);
-  record.wall_clock_time =
-      TimestampCounter::GetNanoTime(timestamp_and_action >> TraceActionBits) - start_time_;
 
-  if (has_dual_clock) {
+  if (has_thread_cpu_clock) {
     record.thread_cpu_time = method_trace_entries[--record_index];
     if (art::kRuntimePointerSize == PointerSize::k32) {
       // On 32-bit architectures threadcputime is stored as two 32-bit values.
@@ -1700,7 +1714,6 @@ size_t TraceWriter::FlushEntriesFormatV1(
 
   size_t num_records = 0;
   uint16_t thread_id = GetThreadEncoding(tid);
-  bool has_dual_clock = UseThreadCpuClock(clock_source_) && UseWallClock(clock_source_);
   size_t curr_trace_entry_index = kPerThreadBufSize;
 
   if (thread_stack_.find(tid) == thread_stack_.end()) {
@@ -1709,8 +1722,11 @@ size_t TraceWriter::FlushEntriesFormatV1(
 
   while (curr_trace_entry_index > end_trace_entry_index) {
     MethodTraceRecord record;
-    curr_trace_entry_index =
-        ReadValuesFromRecord(method_trace_entries, curr_trace_entry_index, record, has_dual_clock);
+    curr_trace_entry_index = ReadValuesFromRecord(method_trace_entries,
+                                                  curr_trace_entry_index,
+                                                  record,
+                                                  UseWallClock(clock_source_),
+                                                  UseThreadCpuClock(clock_source_));
     if (record.action == TraceAction::kTraceMethodEnter) {
       thread_stack_[tid].push(record.method);
     } else {

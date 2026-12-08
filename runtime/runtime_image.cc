@@ -17,9 +17,11 @@
 #include "runtime_image.h"
 
 #include <lz4.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "android-base/file.h"
+#include "android-base/scopeguard.h"
 #include "android-base/stringprintf.h"
 #include "android-base/strings.h"
 #include "arch/instruction_set.h"
@@ -38,7 +40,9 @@
 #include "class_loader_utils.h"
 #include "class_root-inl.h"
 #include "dex/class_accessor-inl.h"
+#include "gc/heap.h"
 #include "gc/space/image_space.h"
+#include "gc/task_processor.h"
 #include "mirror/object-inl.h"
 #include "mirror/object-refvisitor-inl.h"
 #include "mirror/object_array-alloc-inl.h"
@@ -50,6 +54,7 @@
 #include "oat/oat.h"
 #include "profile/profile_compilation_info.h"
 #include "scoped_thread_state_change-inl.h"
+#include "thread_pool.h"
 #include "vdex_file.h"
 
 namespace art HIDDEN {
@@ -141,37 +146,36 @@ class RuntimeImageHelper {
     uint32_t boot_image_checksums = 0u;
     const std::vector<gc::space::ImageSpace*>& image_spaces = heap->GetBootImageSpaces();
     for (size_t i = 0u, size = image_spaces.size(); i != size; ) {
-      const ImageHeader& header = image_spaces[i]->GetImageHeader();
+      const GlobalImageHeader& header = image_spaces[i]->GetGlobalImageHeader();
       boot_image_components += header.GetComponentCount();
       boot_image_checksums ^= header.GetImageChecksum();
       DCHECK_LE(header.GetImageSpaceCount(), size - i);
       i += header.GetImageSpaceCount();
     }
 
-    header_ = ImageHeader(
-        /* image_reservation_size= */ RoundUp(sections_end, kElfSegmentAlignment),
-        /* component_count= */ 1,
+    global_header_ = GlobalImageHeader(
+        /*image_reservation_size=*/0u,
+        /*component_count=*/1,
         image_begin_,
-        sections_end,
-        sections_.data(),
-        /* image_roots= */ image_begin_ + sizeof(ImageHeader),
-        /* oat_checksum= */ 0,
-        /* oat_file_begin= */ 0,
-        /* oat_data_begin= */ 0,
-        /* oat_data_end= */ 0,
-        /* oat_file_end= */ 0,
-        heap->GetBootImagesStartAddress(),
-        heap->GetBootImagesSize(),
+        /*image_checksum=*/0,
+        /*oat_checksum=*/0,
+        /*oat_file_begin=*/0,
+        /*oat_data_begin=*/0,
+        /*oat_data_end=*/0,
+        /*oat_file_end=*/0,
+        boot_image_begin_,
+        boot_image_size_,
         boot_image_components,
         boot_image_checksums,
-        kRuntimePointerSize);
+        /*process_count=*/1,
+        /*process_metadata_section_offset=*/0,
+        GlobalImageHeader::ImageType::kRuntimeImage);
 
-    // Data size includes everything except the bitmap and the header.
-    header_.data_size_ = sections_end - sizeof(ImageHeader);
+    header_ = ImageHeader(
+        sections_end, sections_.data(), image_begin_ + sizeof(ImageHeader), kRuntimePointerSize);
 
     // Write image methods - needs to happen after creation of the header.
     WriteImageMethods();
-
     return true;
   }
 
@@ -219,6 +223,8 @@ class RuntimeImageHelper {
   ImageHeader* GetHeader() {
     return &header_;
   }
+
+  GlobalImageHeader* GetGlobalHeader() { return &global_header_; }
 
   const gc::accounting::ContinuousSpaceBitmap& GetImageBitmap() const {
     return image_bitmap_;
@@ -676,11 +682,6 @@ class RuntimeImageHelper {
    public:
     explicit NativePointerVisitor(RuntimeImageHelper* helper) : helper_(helper) {}
 
-    template <typename T>
-    T* operator()(T* ptr, [[maybe_unused]] void** dest_addr) const {
-      return helper_->NativeLocationInImage(ptr, /* must_have_relocation= */ true);
-    }
-
     template <typename T> T* operator()(T* ptr, bool must_have_relocation = true) const {
       return helper_->NativeLocationInImage(ptr, must_have_relocation);
     }
@@ -803,10 +804,6 @@ class RuntimeImageHelper {
     cache->SetResolvedMethodsArray(visitor(old_method_array));
     RelocateNativeDexCacheArray(old_method_array, dex_file.NumMethodIds(), visitor);
 
-    mirror::NativeArray<ArtField>* old_field_array = cache->GetResolvedFieldsArray();
-    cache->SetResolvedFieldsArray(visitor(old_field_array));
-    RelocateNativeDexCacheArray(old_field_array, dex_file.NumFieldIds(), visitor);
-
     mirror::GcRootArray<mirror::String>* old_strings_array = cache->GetStringsArray();
     cache->SetStringsArray(visitor(old_strings_array));
 
@@ -879,8 +876,10 @@ class RuntimeImageHelper {
 
     // Update the class pointer of individual fields.
     for (size_t i = 0; i != number_of_fields; ++i) {
-      dest_array->At(i).GetDeclaringClassAddressWithoutBarrier()->Assign(
-          reinterpret_cast<mirror::Class*>(class_image_address));
+      if (cur_fields->At(i).IsValid()) {
+        dest_array->At(i).GetDeclaringClassAddressWithoutBarrier()->Assign(
+            reinterpret_cast<mirror::Class*>(class_image_address));
+      }
     }
   }
 
@@ -1018,15 +1017,23 @@ class RuntimeImageHelper {
       return;
     }
 
-    // Lock the file, it could be concurrently updated by the system. Don't block
-    // as this is app startup sensitive.
-    std::string error;
-    ScopedFlock profile =
-        LockedFile::Open(profile_file.c_str(), O_RDONLY, /*block=*/false, &error);
-
+    std::unique_ptr<File> profile(OS::OpenFileForReading(profile_file.c_str()));
     if (profile == nullptr) {
-      LOG(DEBUG) << "Couldn't lock the profile file " << profile_file << ": " << error;
+      PLOG(WARNING) << "Could not open the profile file: " << profile_file;
       return;
+    }
+
+    ScopedFlock scoped_flock = nullptr;
+    if (!ProfileCompilationInfo::HasArtService()) {
+      // Lock the file, it could be concurrently updated by the system. Don't block
+      // as this is app startup sensitive.
+      std::string error;
+      scoped_flock = LockedFile::DupOf(
+          profile->Fd(), profile->GetPath(), /*read_only_mode=*/true, /*block=*/false, &error);
+      if (scoped_flock == nullptr) {
+        LOG(DEBUG) << "Couldn't lock the profile file " << profile_file << ": " << error;
+        return;
+      }
     }
 
     ProfileCompilationInfo profile_info(/* for_boot_image= */ false);
@@ -1096,7 +1103,7 @@ class RuntimeImageHelper {
     const OatDexFile* oat_dex_file = dex_caches[0]->GetDexFile()->GetOatDexFile();
     VdexFile* vdex_file = oat_dex_file->GetOatFile()->GetVdexFile();
     // The first entry in `dex_caches` contains the location of the primary APK.
-    dex_location_ = oat_dex_file->GetDexFileLocation();
+    dex_location_ = oat_dex_file->GetDexFileLocation().ToString();
 
     size_t number_of_dex_files = vdex_file->GetNumberOfDexFiles();
     if (number_of_dex_files != dex_caches.size()) {
@@ -1329,14 +1336,6 @@ class RuntimeImageHelper {
     // Store the array pointer in the dex cache, which will be relocated at the end.
     reinterpret_cast<mirror::DexCache*>(copy)->SetResolvedMethodsArray(resolved_methods);
 
-    // Copy the ArtField array.
-    mirror::NativeArray<ArtField>* resolved_fields = cache->GetResolvedFieldsArray();
-    CopyNativeDexCacheArray(cache->GetDexFile()->NumFieldIds(),
-                            mirror::DexCache::kDexCacheFieldCacheSize,
-                            resolved_fields);
-    // Store the array pointer in the dex cache, which will be relocated at the end.
-    reinterpret_cast<mirror::DexCache*>(copy)->SetResolvedFieldsArray(resolved_fields);
-
     // Copy the type array.
     mirror::GcRootArray<mirror::Class>* resolved_types = cache->GetResolvedTypesArray();
     CreateGcRootDexCacheArray(cache->GetDexFile()->NumTypeIds(),
@@ -1456,7 +1455,7 @@ class RuntimeImageHelper {
       if (!it.HasNext()) {
         break;
       }
-      ArtField* art_field = linker->LookupResolvedField(field.GetIndex(),
+      auto [_, art_field] = linker->LookupResolvedField(field.GetIndex(),
                                                         cls->GetDexCache(),
                                                         cls->GetClassLoader(),
                                                         /* is_static= */ true);
@@ -1491,8 +1490,13 @@ class RuntimeImageHelper {
           copy->SetFieldObject<false>(offset, nullptr);
           break;
         case EncodedArrayValueIterator::ValueType::kString: {
-          ObjPtr<mirror::String> str =
-              linker->LookupString(dex::StringIndex(it.GetJavaValue().i), cls->GetDexCache());
+          // Search also weak intern table if accessible. We may fail to initialize
+          // the class in case the string is a weak intern but it's not in the dex
+          // cache and weak reference access is currently disabled.
+          ObjPtr<mirror::String> str = linker->LookupString(
+              dex::StringIndex(it.GetJavaValue().i),
+              cls->GetDexCache(),
+              /*search_weak_interns_if_accessible=*/ true);
           mirror::String* str_copy = nullptr;
           if (str == nullptr) {
             // String wasn't created yet.
@@ -1536,7 +1540,7 @@ class RuntimeImageHelper {
           } else if (IsInBootImage(type.Ptr())) {
             // Make sure the type is in our class table.
             uint32_t hash = type->DescriptorHash();
-            class_table_.InsertWithHash(ClassTable::TableSlot(type.Ptr(), hash), hash);
+            class_table_.InsertWithHash(ClassTable::TableSlot(type, hash), hash);
             type_copy = type.Ptr();
           } else if (type->IsArrayClass()) {
             std::string class_name;
@@ -1723,8 +1727,8 @@ class RuntimeImageHelper {
     // Find the primary APK.
     AppInfo* app_info = Runtime::Current()->GetAppInfo();
     for (Handle<mirror::DexCache> cache : visitor.GetDexCaches()) {
-      if (app_info->GetRegisteredCodeType(cache->GetDexFile()->GetLocation()) ==
-              AppInfo::CodeType::kPrimaryApk) {
+      if (app_info->GetRegisteredCodeType(cache->GetDexFile()->GetLocation().ToString()) ==
+          AppInfo::CodeType::kPrimaryApk) {
         dex_caches.push_back(handles.NewHandle(cache.Get()));
         break;
       }
@@ -1763,30 +1767,33 @@ class RuntimeImageHelper {
     ScopedObjectAccess soa(Thread::Current());
     // We can just use plain runtime pointers.
     Runtime* runtime = Runtime::Current();
-    header_.image_methods_[ImageHeader::kResolutionMethod] =
-        PointerToUint64(runtime->GetResolutionMethod());
-    header_.image_methods_[ImageHeader::kImtConflictMethod] =
-        PointerToUint64(runtime->GetImtConflictMethod());
-    header_.image_methods_[ImageHeader::kImtUnimplementedMethod] =
-        PointerToUint64(runtime->GetImtUnimplementedMethod());
-    header_.image_methods_[ImageHeader::kSaveAllCalleeSavesMethod] =
-        PointerToUint64(runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveAllCalleeSaves));
-    header_.image_methods_[ImageHeader::kSaveRefsOnlyMethod] =
-        PointerToUint64(runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsOnly));
-    header_.image_methods_[ImageHeader::kSaveRefsAndArgsMethod] =
-        PointerToUint64(runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs));
-    header_.image_methods_[ImageHeader::kSaveEverythingMethod] =
-        PointerToUint64(runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverything));
-    header_.image_methods_[ImageHeader::kSaveEverythingMethodForClinit] =
-        PointerToUint64(runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverythingForClinit));
-    header_.image_methods_[ImageHeader::kSaveEverythingMethodForSuspendCheck] =
-        PointerToUint64(
-            runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverythingForSuspendCheck));
+    global_header_.SetImageMethod(GlobalImageHeader::kResolutionMethod,
+                                  runtime->GetResolutionMethod());
+    global_header_.SetImageMethod(GlobalImageHeader::kImtConflictMethod,
+                                  runtime->GetImtConflictMethod());
+    global_header_.SetImageMethod(GlobalImageHeader::kImtUnimplementedMethod,
+                                  runtime->GetImtUnimplementedMethod());
+    global_header_.SetImageMethod(
+        GlobalImageHeader::kSaveAllCalleeSavesMethod,
+        runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveAllCalleeSaves));
+    global_header_.SetImageMethod(GlobalImageHeader::kSaveRefsOnlyMethod,
+                                  runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsOnly));
+    global_header_.SetImageMethod(GlobalImageHeader::kSaveRefsAndArgsMethod,
+                                  runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs));
+    global_header_.SetImageMethod(GlobalImageHeader::kSaveEverythingMethod,
+                                  runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverything));
+    global_header_.SetImageMethod(
+        GlobalImageHeader::kSaveEverythingMethodForClinit,
+        runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverythingForClinit));
+    global_header_.SetImageMethod(
+        GlobalImageHeader::kSaveEverythingMethodForSuspendCheck,
+        runtime->GetCalleeSaveMethod(CalleeSaveType::kSaveEverythingForSuspendCheck));
   }
 
   // Header for the image, created at the end once we know the size of all
   // sections.
   ImageHeader header_;
+  GlobalImageHeader global_header_;
 
   // Allocator for the various data structures to allocate while generating the
   // image.
@@ -1906,16 +1913,27 @@ bool RuntimeImage::WriteImageToDisk(std::string* error_msg) {
   // We first generate the app image in a temporary file, which we will then
   // move to `path`.
   const std::string temp_path = ReplaceFileExtension(path, std::to_string(getpid()) + ".tmp");
-  ImageFileGuard image_file;
-  image_file.reset(OS::CreateEmptyFileWriteOnly(temp_path.c_str()));
+  std::unique_ptr<File> image_file(OS::CreateEmptyFileWriteOnly(temp_path.c_str()));
 
   if (image_file == nullptr) {
     *error_msg = "Could not open " + temp_path + " for writing";
     return false;
   }
 
+  auto remove_temp_guard = android::base::make_scope_guard([&]() { unlink(temp_path.c_str()); });
+
+  // Make the file read-only immediately after creation to prevent tampering
+  // during the generation window. Writes to the open file descriptor will
+  // still succeed.
+  if (fchmod(image_file->Fd(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
+    *error_msg = "Failed to make runtime image read-only: " + std::string(strerror(errno));
+    return false;
+  }
+
   std::vector<uint8_t> full_data(image->GetHeader()->GetImageSize());
   image->FillData(full_data);
+
+  uint32_t file_offset = sizeof(GlobalImageHeader);
 
   // Specify default block size of 512K to enable parallel image decompression.
   static constexpr size_t kMaxImageBlockSize = 524288;
@@ -1924,30 +1942,94 @@ bool RuntimeImage::WriteImageToDisk(std::string* error_msg) {
   static constexpr ImageHeader::StorageMode kImageStorageMode = ImageHeader::kStorageModeLZ4;
   // Note: no need to update the checksum of the runtime app image: we have no
   // use for it, and computing it takes CPU time.
+  ProcessMetadata process_metadata;
   if (!image->GetHeader()->WriteData(
-          image_file,
+          image_file.get(),
           full_data.data(),
           reinterpret_cast<const uint8_t*>(image->GetImageBitmap().Begin()),
           kImageStorageMode,
           kMaxImageBlockSize,
           /* update_checksum= */ false,
+          /* file_offset= */ file_offset,
+          &process_metadata,
+          /* out_image_checksum= */ nullptr,
           error_msg)) {
     return false;
   }
 
-  if (!image_file.WriteHeaderAndClose(temp_path, image->GetHeader(), error_msg)) {
+  // Runtime images are currently generated for a single running app.
+  // We use the default wildcard process name (ProcessMetadata::kWildcardProcessName).
+  ProcessTocEntry entry = {
+      ProcessMetadata::kWildcardProcessName,
+      process_metadata,
+  };
+  const gc::accounting::ContinuousSpaceBitmap& bitmap = image->GetImageBitmap();
+  if (!image->GetGlobalHeader()->WriteGlobalContainerMetadata(
+          image_file.get(),
+          ArrayRef<ProcessTocEntry>(&entry, 1u),
+          ArrayRef<const gc::accounting::ContinuousSpaceBitmap>(&bitmap, 1u),
+          error_msg)) {
+    return false;
+  }
+
+  if (!image_file->PwriteFully(image->GetHeader(), sizeof(ImageHeader), file_offset)) {
+    *error_msg =
+        "Failed to write image file header " + temp_path + ": " + std::string(strerror(errno));
+    return false;
+  }
+
+  if (image_file->FlushCloseOrErase() != 0) {
+    *error_msg =
+        "Failed to flush and close image file " + temp_path + ": " + std::string(strerror(errno));
     return false;
   }
 
   if (rename(temp_path.c_str(), path.c_str()) != 0) {
     *error_msg =
         "Failed to move runtime app image to " + path + ": " + std::string(strerror(errno));
-    // Unlink directly: we cannot use `out` as we have closed it.
-    unlink(temp_path.c_str());
     return false;
   }
 
+  remove_temp_guard.Disable();
   return true;
+}
+
+namespace gc {
+class DeleteRuntimeImageThreadPoolTask : public HeapTask {
+ public:
+  explicit DeleteRuntimeImageThreadPoolTask(uint64_t target_run_time)
+      : HeapTask(target_run_time) {}
+  void Run([[maybe_unused]] Thread* self) override {
+    Runtime::Current()->DeleteRuntimeImageThreadPool();
+  }
+};
+}  // namespace gc
+
+class RuntimeImageWriteTask : public SelfDeletingTask {
+ public:
+  RuntimeImageWriteTask() {}
+
+  void Run([[maybe_unused]] Thread* self) override {
+    std::string error_msg;
+    if (!RuntimeImage::WriteImageToDisk(&error_msg)) {
+      LOG(DEBUG) << "Could not write temporary image to disk " << error_msg;
+    }
+  }
+
+  void Finalize() override {
+    Runtime::Current()->GetHeap()->AddHeapTask(
+        new gc::DeleteRuntimeImageThreadPoolTask(NanoTime()));
+    SelfDeletingTask::Finalize();
+  }
+};
+
+void RuntimeImage::WriteImageToDiskAsync() {
+  Thread* self = Thread::Current();
+  Runtime* runtime = Runtime::Current();
+  ThreadPool* pool = runtime->CreateRuntimeImageThreadPool();
+  if (pool != nullptr) {
+    pool->AddTask(self, new RuntimeImageWriteTask());
+  }
 }
 
 }  // namespace art

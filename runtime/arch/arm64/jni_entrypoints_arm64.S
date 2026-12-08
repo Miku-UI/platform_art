@@ -85,7 +85,7 @@ ENTRY art_jni_dlsym_lookup_critical_stub
     mov   x14, x0
 
     // Restore args, the hidden arg and caller PC.
-    ldp   x15, lr, [sp, #128]
+    ldp   x15, lr, [sp, #ALL_ARGS_SIZE]
     .cfi_restore lr
     RESTORE_ALL_ARGS_DECREASE_FRAME 2 * 8
 
@@ -284,6 +284,9 @@ ENTRY art_jni_dlsym_lookup_critical_stub
     str   x29, [xSELF, #THREAD_TOP_QUICK_FRAME_OFFSET]
 
     DELIVER_PENDING_EXCEPTION_FRAME_READY
+.hidden art_jni_dlsym_lookup_critical_stub_end
+.global art_jni_dlsym_lookup_critical_stub_end
+art_jni_dlsym_lookup_critical_stub_end:
 END art_jni_dlsym_lookup_critical_stub
 
     /*

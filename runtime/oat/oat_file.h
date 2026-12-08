@@ -29,6 +29,7 @@
 #include "base/macros.h"
 #include "base/mutex.h"
 #include "base/os.h"
+#include "base/runtime_debug.h"
 #include "base/safe_map.h"
 #include "base/tracking_safe_map.h"
 #include "class_status.h"
@@ -213,9 +214,7 @@ class OatFile {
 
   const char* GetCompilationReason() const;
 
-  const std::string& GetLocation() const {
-    return location_;
-  }
+  const std::string& GetLocation() const { return location_; }
 
   EXPORT const OatHeader& GetOatHeader() const;
 
@@ -323,11 +322,11 @@ class OatFile {
   // returned if it has a matching checksum.
   // If error_msg is non-null and no OatDexFile is returned, error_msg will
   // be updated with a description of why no OatDexFile was returned.
-  const OatDexFile* GetOatDexFile(const char* dex_location,
+  const OatDexFile* GetOatDexFile(const DexLocation& dex_location,
                                   /*out*/ std::string* error_msg = nullptr) const
       REQUIRES(!secondary_lookup_lock_);
 
-  EXPORT std::unique_ptr<const DexFile> OpenOatDexFile(const char* location,
+  EXPORT std::unique_ptr<const DexFile> OpenOatDexFile(const DexLocation& location,
                                                        std::string* error_msg) const
       REQUIRES(!secondary_lookup_lock_);
 
@@ -381,6 +380,15 @@ class OatFile {
   EXPORT const uint8_t* Begin() const;
   EXPORT const uint8_t* End() const;
 
+  struct MadviseRegion {
+    const uint8_t* begin;
+    size_t size;
+  };
+  // Returns regions within the oat file that should be madvised during startup.
+  // When `only_startup` is true, only startup code and image relocations are returned.
+  // Otherwise, the entire oat file range is returned.
+  EXPORT std::vector<MadviseRegion> GetMadviseRegions(bool only_startup) const;
+
   const uint8_t* DataImgRelRoBegin() const { return data_img_rel_ro_begin_; }
   const uint8_t* DataImgRelRoEnd() const { return data_img_rel_ro_end_; }
   const uint8_t* DataImgRelRoAppImage() const { return data_img_rel_ro_app_image_; }
@@ -398,9 +406,10 @@ class OatFile {
   EXPORT ArrayRef<GcRoot<mirror::Object>> GetBssStrings() const;  // Note: typed as `Object`.
 
   // Initialize relocation sections (.data.img.rel.ro and .bss).
-  void InitializeRelocations(ArtMethod* resolution_method,
-                             const void* boot_image_begin,
-                             const void* app_image_begin = nullptr) const;
+  void InitializeRelocations(
+      ArtMethod* resolution_method,
+      const void* boot_image_begin,
+      const std::function<void(ArrayRef<uint32_t>)>* init_app_image_relocations = nullptr) const;
 
   // Finds the associated oat class for a dex_file and descriptor. Returns an invalid OatClass on
   // error and sets found to false.
@@ -416,7 +425,7 @@ class OatFile {
   }
 
   // Returns whether an image (e.g. app image) is required to safely execute this OAT file.
-  bool RequiresImage() const;
+  EXPORT bool RequiresImage() const;
 
   struct BssMappingInfo {
     const IndexBssMapping* method_bss_mapping = nullptr;
@@ -553,17 +562,13 @@ class OatDexFile final {
   EXPORT size_t FileSize() const;
 
   // Returns original path of DexFile that was the source of this OatDexFile.
-  const std::string& GetDexFileLocation() const {
-    return dex_file_location_;
-  }
+  const DexLocation& GetDexFileLocation() const { return dex_file_location_; }
 
   // Returns original path of DexFile that was the source of this OatDexFile.
-  const std::string& GetLocation() const { return dex_file_location_; }
+  const DexLocation& GetLocation() const { return dex_file_location_; }
 
   // Returns the canonical location of DexFile that was the source of this OatDexFile.
-  const std::string& GetCanonicalDexFileLocation() const {
-    return canonical_dex_file_location_;
-  }
+  const DexLocation& GetCanonicalDexFileLocation() const { return canonical_dex_file_location_; }
 
   DexFile::Magic GetMagic() const { return dex_file_magic_; }
 
@@ -640,14 +645,16 @@ class OatDexFile final {
   // Optional per-dex startup information.
   const DexProfileMetadata* GetDexProfileMetadata() const { return dex_profile_metadata_; }
 
+  DECLARE_RUNTIME_DEBUG_FLAG(kCheckTypeLookupTable);
+
  private:
   OatDexFile(const OatFile* oat_file,
-             const std::string& dex_file_location,
-             const std::string& canonical_dex_file_location,
+             DexLocation dex_file_location,
+             DexLocation canonical_dex_file_location,
              DexFile::Magic dex_file_magic,
              uint32_t dex_file_checksum,
              DexFile::Sha1 dex_file_sha1,
-             const std::shared_ptr<DexFileContainer>& dex_file_container_,
+             const std::shared_ptr<DexStorage>& dex_file_storage_,
              const uint8_t* dex_file_pointer,
              const uint8_t* lookup_table_data,
              const OatFile::BssMappingInfo& bss_mapping_info,
@@ -658,13 +665,13 @@ class OatDexFile final {
   // Create an OatDexFile wrapping an existing DexFile. Will set the OatDexFile
   // pointer in the DexFile.
   OatDexFile(const OatFile* oat_file,
-             const std::shared_ptr<DexFileContainer>& dex_file_container_,
+             const std::shared_ptr<DexStorage>& dex_file_storage_,
              const uint8_t* dex_file_pointer,
              DexFile::Magic dex_file_magic,
              uint32_t dex_file_checksum,
              DexFile::Sha1 dex_file_sha1,
-             const std::string& dex_file_location,
-             const std::string& canonical_dex_file_location,
+             DexLocation dex_file_location,
+             DexLocation canonical_dex_file_location,
              const uint8_t* lookup_table_data,
              uint32_t vdex_index);
 
@@ -674,8 +681,8 @@ class OatDexFile final {
   static void AssertAotCompiler();
 
   const OatFile* const oat_file_ = nullptr;
-  const std::string dex_file_location_;
-  const std::string canonical_dex_file_location_;
+  const DexLocation dex_file_location_;
+  const DexLocation canonical_dex_file_location_;
   const DexFile::Magic dex_file_magic_ = {};
   const uint32_t dex_file_location_checksum_ = 0u;
   const DexFile::Sha1 dex_file_sha1_ = {};
@@ -683,7 +690,7 @@ class OatDexFile final {
   // Note that several boot jar files might be represented by a single vdex file,
   // so this mapping might be non-trivial (not just the multidex location suffix).
   const std::optional<uint32_t> vdex_index_;
-  const std::shared_ptr<DexFileContainer> dex_file_container_;
+  const std::shared_ptr<DexStorage> dex_file_storage_;
   const uint8_t* const dex_file_pointer_ = nullptr;
   const uint8_t* const lookup_table_data_ = nullptr;
   const OatFile::BssMappingInfo bss_mapping_info_;

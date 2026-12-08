@@ -108,7 +108,8 @@ class CompilerOptions final {
     kNone,                    // JIT or AOT app compilation producing only an oat file but no image.
     kBootImage,               // Creating boot image.
     kBootImageExtension,      // Creating boot image extension.
-    kAppImage,                // Creating app image.
+    kRequiredAppImage,        // Creating a required (default) app image.
+    kOptionalAppImage,        // Creating an optional app image.
   };
 
   EXPORT CompilerOptions();
@@ -260,8 +261,16 @@ class CompilerOptions final {
     return implicit_suspend_checks_;
   }
 
+  bool GetFaultingSlowPaths() const {
+    return faulting_slow_paths_;
+  }
+
   bool IsGeneratingImage() const {
     return IsBootImage() || IsBootImageExtension() || IsAppImage();
+  }
+
+  bool IsRequiredImage() const {
+    return IsBootImage() || IsBootImageExtension() || IsRequiredAppImage();
   }
 
   // Are we compiling a boot image?
@@ -288,7 +297,15 @@ class CompilerOptions final {
 
   // Are we compiling an app image?
   bool IsAppImage() const {
-    return image_type_ == ImageType::kAppImage;
+    return IsRequiredAppImage() || IsOptionalAppImage();
+  }
+
+  bool IsRequiredAppImage() const {
+    return image_type_ == ImageType::kRequiredAppImage;
+  }
+
+  bool IsOptionalAppImage() const {
+    return image_type_ == ImageType::kOptionalAppImage;
   }
 
   bool IsMultiImage() const {
@@ -361,7 +378,7 @@ class CompilerOptions final {
   // Returns whether the given `klass` is a no-preload class (one that is not allowed to be
   // initialized in zygote, either because it fails initialization, or because it is a logical
   // error to initialize it once for all processes).
-  EXPORT bool IsNoPreloadClass(Handle<mirror::Class> klass) const;
+  EXPORT bool IsNoPreloadClass(Handle<mirror::Class> klass, const char* descriptor) const;
 
   bool ParseCompilerOptions(const std::vector<std::string>& options,
                             bool ignore_unrecognized,
@@ -495,6 +512,7 @@ class CompilerOptions final {
   bool implicit_null_checks_;
   bool implicit_so_checks_;
   bool implicit_suspend_checks_;
+  bool faulting_slow_paths_;
   bool compile_pic_;
   bool dump_timings_;
   bool dump_pass_timings_;
@@ -565,6 +583,7 @@ class CompilerOptions final {
   bool enable_profile_code_;
 
   friend class Dex2Oat;
+  friend class CodegenTest;
   friend class CommonCompilerDriverTest;
   friend class CommonCompilerTestImpl;
   friend class jit::JitCompiler;

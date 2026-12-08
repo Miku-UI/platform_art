@@ -96,7 +96,7 @@ jvmtiError ObjectUtil::GetObjectMonitorUsage(
     art::ScopedSuspendAll ssa("GetObjectMonitorUsage", /*long_suspend=*/false);
     art::ObjPtr<art::mirror::Object> target(self->DecodeJObject(obj));
     // This gets the list of threads trying to lock or wait on the monitor.
-    art::MonitorInfo info(target.Ptr());
+    art::MonitorInfo info(target);
     if (info.owner_ == nullptr) {
       usage->owner = nullptr;
     } else if (info.owner_.IsVirtualThread()) {
@@ -121,7 +121,7 @@ jvmtiError ObjectUtil::GetObjectMonitorUsage(
       thread_list = art::Runtime::Current()->GetThreadList()->GetList();
     }
     for (art::Thread* thd : thread_list) {
-      if (thd != info.owner_ && target.Ptr() == thd->GetMonitorEnterObject()) {
+      if (thd != info.owner_ && target == thd->GetMonitorEnterObject()) {
         art::mirror::Object* peer = thd->GetPeerFromOtherThread();
         wait.push_back(jni->AddLocalReference<jthread>(peer));
       }

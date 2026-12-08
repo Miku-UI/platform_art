@@ -32,6 +32,22 @@ class InternTableTest : public CommonRuntimeTest {
   InternTableTest() {
     use_boot_image_ = true;  // Make the Runtime creation cheaper.
   }
+
+  void DisallowWeakReferenceAccess(InternTable* intern_table) {
+    if (gUseReadBarrier) {
+      Thread::Current()->SetWeakRefAccessEnabled(false);
+    } else {
+      intern_table->ChangeWeakRootState(gc::kWeakRootStateNoReadsOrWrites);
+    }
+  }
+
+  void AllowWeakReferenceAccess(InternTable* intern_table) {
+    if (gUseReadBarrier) {
+      Thread::Current()->SetWeakRefAccessEnabled(true);
+    } else {
+      intern_table->ChangeWeakRootState(gc::kWeakRootStateNormal);
+    }
+  }
 };
 
 TEST_F(InternTableTest, Intern) {
@@ -256,39 +272,131 @@ TEST_F(InternTableTest, LookupStrong) {
   ASSERT_NE(foo.Get(), bar.Get());
   ASSERT_NE(foo.Get(), foobar.Get());
   ASSERT_NE(bar.Get(), foobar.Get());
-  ObjPtr<mirror::String> lookup_foo = intern_table.LookupStrong(soa.Self(), 3, "foo");
-  EXPECT_OBJ_PTR_EQ(lookup_foo, foo.Get());
-  ObjPtr<mirror::String> lookup_bar = intern_table.LookupStrong(soa.Self(), 3, "bar");
-  EXPECT_OBJ_PTR_EQ(lookup_bar, bar.Get());
-  ObjPtr<mirror::String> lookup_foobar = intern_table.LookupStrong(soa.Self(), 6, "foobar");
-  EXPECT_OBJ_PTR_EQ(lookup_foobar, foobar.Get());
-  ObjPtr<mirror::String> lookup_foox = intern_table.LookupStrong(soa.Self(), 4, "foox");
-  EXPECT_TRUE(lookup_foox == nullptr);
-  ObjPtr<mirror::String> lookup_fooba = intern_table.LookupStrong(soa.Self(), 5, "fooba");
-  EXPECT_TRUE(lookup_fooba == nullptr);
-  ObjPtr<mirror::String> lookup_foobaR = intern_table.LookupStrong(soa.Self(), 6, "foobaR");
-  EXPECT_TRUE(lookup_foobaR == nullptr);
+  auto lookup_strong = [&](uint32_t utf16_length, const char* utf8_data)
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    return intern_table.Lookup(
+        soa.Self(), utf16_length, utf8_data, /*search_weak_interns_if_accessible=*/ false);
+  };
+  EXPECT_OBJ_PTR_EQ(foo.Get(), lookup_strong(3, "foo"));
+  EXPECT_OBJ_PTR_EQ(bar.Get(), lookup_strong(3, "bar"));
+  EXPECT_OBJ_PTR_EQ(foobar.Get(), lookup_strong(6, "foobar"));
+  EXPECT_TRUE(lookup_strong(4, "foox") == nullptr);
+  EXPECT_TRUE(lookup_strong(5, "fooba") == nullptr);
+  EXPECT_TRUE(lookup_strong(6, "foobaR") == nullptr);
   // Try a hash conflict.
   ASSERT_EQ(ComputeUtf16HashFromModifiedUtf8("foobar", 6),
             ComputeUtf16HashFromModifiedUtf8("foobbS", 6));
-  ObjPtr<mirror::String> lookup_foobbS = intern_table.LookupStrong(soa.Self(), 6, "foobbS");
-  EXPECT_TRUE(lookup_foobbS == nullptr);
+  EXPECT_TRUE(lookup_strong(6, "foobbS") == nullptr);
+  // Try with weak reference access disabled and then enabled again.
+  if (com::android::art::flags::weak_const_string()) {
+    DisallowWeakReferenceAccess(&intern_table);
+    EXPECT_OBJ_PTR_EQ(foo.Get(), lookup_strong(3, "foo"));
+    EXPECT_OBJ_PTR_EQ(bar.Get(), lookup_strong(3, "bar"));
+    EXPECT_OBJ_PTR_EQ(foobar.Get(), lookup_strong(6, "foobar"));
+    AllowWeakReferenceAccess(&intern_table);
+    EXPECT_OBJ_PTR_EQ(foo.Get(), lookup_strong(3, "foo"));
+    EXPECT_OBJ_PTR_EQ(bar.Get(), lookup_strong(3, "bar"));
+    EXPECT_OBJ_PTR_EQ(foobar.Get(), lookup_strong(6, "foobar"));
+  }
 }
 
-TEST_F(InternTableTest, InternStrongFrozenWeak) {
+TEST_F(InternTableTest, LookupWeak) {
+  if (!com::android::art::flags::weak_const_string()) {
+    GTEST_SKIP() << "Weak const-string interns disabled.";
+  }
   ScopedObjectAccess soa(Thread::Current());
   InternTable intern_table;
-  StackHandleScope<1> hs(soa.Self());
-  Handle<mirror::String> foo(
-      hs.NewHandle(mirror::String::AllocFromModifiedUtf8(soa.Self(), "foo")));
+  StackHandleScope<3> hs(soa.Self());
+  Handle<mirror::String> foo(hs.NewHandle(intern_table.InternWeak(3, "foo")));
+  Handle<mirror::String> bar(hs.NewHandle(intern_table.InternWeak(3, "bar")));
+  Handle<mirror::String> foobar(hs.NewHandle(intern_table.InternWeak(6, "foobar")));
   ASSERT_TRUE(foo != nullptr);
-  ObjPtr<mirror::String> weak_foo = intern_table.InternWeak(foo.Get());
-  ASSERT_TRUE(weak_foo == foo.Get());
+  ASSERT_TRUE(bar != nullptr);
+  ASSERT_TRUE(foobar != nullptr);
+  ASSERT_TRUE(foo->Equals("foo"));
+  ASSERT_TRUE(bar->Equals("bar"));
+  ASSERT_TRUE(foobar->Equals("foobar"));
+  ASSERT_NE(foo.Get(), bar.Get());
+  ASSERT_NE(foo.Get(), foobar.Get());
+  ASSERT_NE(bar.Get(), foobar.Get());
+  auto lookup_weak = [&](uint32_t utf16_length, const char* utf8_data)
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    return intern_table.Lookup(
+        soa.Self(), utf16_length, utf8_data, /*search_weak_interns_if_accessible=*/ true);
+  };
+  EXPECT_OBJ_PTR_EQ(foo.Get(), lookup_weak(3, "foo"));
+  EXPECT_OBJ_PTR_EQ(bar.Get(), lookup_weak(3, "bar"));
+  EXPECT_OBJ_PTR_EQ(foobar.Get(), lookup_weak(6, "foobar"));
+  EXPECT_TRUE(lookup_weak(4, "foox") == nullptr);
+  EXPECT_TRUE(lookup_weak(5, "fooba") == nullptr);
+  EXPECT_TRUE(lookup_weak(6, "foobaR") == nullptr);
+  // Try a hash conflict.
+  ASSERT_EQ(ComputeUtf16HashFromModifiedUtf8("foobar", 6),
+            ComputeUtf16HashFromModifiedUtf8("foobbS", 6));
+  EXPECT_TRUE(lookup_weak(6, "foobbS") == nullptr);
+  // Try with weak reference access disabled and then enabled again.
+  DisallowWeakReferenceAccess(&intern_table);
+  EXPECT_TRUE(lookup_weak(3, "foo") == nullptr);
+  EXPECT_TRUE(lookup_weak(3, "bar") == nullptr);
+  EXPECT_TRUE(lookup_weak(6, "foobar") == nullptr);
+  AllowWeakReferenceAccess(&intern_table);
+  EXPECT_OBJ_PTR_EQ(foo.Get(), lookup_weak(3, "foo"));
+  EXPECT_OBJ_PTR_EQ(bar.Get(), lookup_weak(3, "bar"));
+  EXPECT_OBJ_PTR_EQ(foobar.Get(), lookup_weak(6, "foobar"));
+}
 
-  intern_table.AddNewTable();
+TEST_F(InternTableTest, FreezeSnapshot) {
+  Thread* self = Thread::Current();
+  ScopedObjectAccess soa(self);
+  StackHandleScope<2> hs(self);
+  Handle<mirror::String> foo(hs.NewHandle(mirror::String::AllocFromModifiedUtf8(self, "foo")));
+  ASSERT_TRUE(foo != nullptr);
+  Handle<mirror::String> bar(hs.NewHandle(mirror::String::AllocFromModifiedUtf8(self, "bar")));
+  ASSERT_TRUE(bar != nullptr);
 
+  InternTable intern_table;
   ObjPtr<mirror::String> strong_foo = intern_table.InternStrong(foo.Get());
   ASSERT_TRUE(strong_foo == foo.Get());
+  ObjPtr<mirror::String> weak_bar = intern_table.InternWeak(bar.Get());
+  ASSERT_TRUE(weak_bar == bar.Get());
+
+  ASSERT_TRUE(intern_table.LookupStrong(self, foo.Get()) == foo.Get());
+  ASSERT_TRUE(intern_table.LookupWeak(self, foo.Get()) == nullptr);
+  ASSERT_TRUE(intern_table.LookupStrong(self, bar.Get()) == nullptr);
+  ASSERT_TRUE(intern_table.LookupWeak(self, bar.Get()) == bar.Get());
+
+  intern_table.FreezeSnapshot();
+
+  // No change for "foo". The "bar" is promoted to strong intern.
+  ASSERT_TRUE(intern_table.LookupStrong(self, foo.Get()) == foo.Get());
+  ASSERT_TRUE(intern_table.LookupWeak(self, foo.Get()) == nullptr);
+  ASSERT_TRUE(intern_table.LookupStrong(self, bar.Get()) == bar.Get());
+  ASSERT_TRUE(intern_table.LookupWeak(self, bar.Get()) == nullptr);
+}
+
+TEST_F(InternTableTest, ClearAppStrings) {
+  ScopedObjectAccess soa(Thread::Current());
+  InternTable intern_table;
+
+  StackHandleScope<2> hs(soa.Self());
+  Handle<mirror::String> foo(hs.NewHandle(intern_table.InternStrong(3, "foo")));
+  Handle<mirror::String> bar(hs.NewHandle(intern_table.InternWeak(3, "bar")));
+
+  ASSERT_TRUE(foo != nullptr);
+  ASSERT_TRUE(bar != nullptr);
+  EXPECT_EQ(2U, intern_table.Size());
+
+  // Verify strings are present before clearing.
+  EXPECT_OBJ_PTR_EQ(foo.Get(), intern_table.LookupStrong(soa.Self(), foo.Get()));
+  EXPECT_OBJ_PTR_EQ(bar.Get(), intern_table.LookupWeak(soa.Self(), bar.Get()));
+
+  // Clear app strings.
+  intern_table.ClearAppStrings();
+
+  // Verify that the table size is reset and the interned strings are no longer found.
+  EXPECT_EQ(0U, intern_table.Size());
+  EXPECT_TRUE(intern_table.LookupStrong(soa.Self(), foo.Get()) == nullptr);
+  EXPECT_TRUE(intern_table.LookupWeak(soa.Self(), bar.Get()) == nullptr);
 }
 
 }  // namespace art

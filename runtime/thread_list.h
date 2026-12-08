@@ -61,7 +61,7 @@ class ThreadList {
       kIsDebugBuild ? 2'000'000'000ull : 4'000'000'000ull;
   // We fail more aggressively in debug builds to catch potential issues early.
   // The number of times we may retry when we find ourselves in a suspend-unfriendly state.
-  static constexpr int kMaxSuspendRetries = kIsDebugBuild ? 500 : 5000;
+  static constexpr int kMaxSuspendRetries = kIsDebugBuild ? 1000 : 5000;
   static constexpr useconds_t kThreadSuspendSleepUs = 100;
 
   explicit ThreadList(uint64_t thread_suspend_timeout_ns);
@@ -89,6 +89,9 @@ class ThreadList {
   // Suspends all other threads and gets exclusive access to the mutator lock.
   // If long_suspend is true, then other threads who try to suspend will never timeout.
   // long_suspend is currenly used for hprof since large heaps take a long time.
+  // Suspension requests for the initiating thread are currently deferred until
+  // this thread resumes and becomes runnable again. TODO: Revisit, if there are
+  // cases in which we don't quickly become runnable again.
   EXPORT void SuspendAll(const char* cause, bool long_suspend = false)
       EXCLUSIVE_LOCK_FUNCTION(Locks::mutator_lock_)
       REQUIRES(!Locks::thread_list_lock_,
@@ -205,10 +208,14 @@ class ThreadList {
   // function to be run on each thread. Run flip_callback while threads are suspended.
   // Thread_flip_visitors are run by each thread before it becomes runnable, or by us. We do not
   // return until all thread_flip_visitors have been run.
+  //
+  // 'addresses_change' indicates if we need to sync with JNI GetCriticalArray calls or not.
+  // Required only when the mutators' view of the heap changes because objects are moved.
   void FlipThreadRoots(Closure* thread_flip_visitor,
                        Closure* flip_callback,
                        gc::collector::GarbageCollector* collector,
-                       gc::GcPauseListener* pause_listener)
+                       gc::GcPauseListener* pause_listener,
+                       bool addresses_change)
       REQUIRES(!Locks::mutator_lock_,
                !Locks::thread_list_lock_,
                !Locks::thread_suspend_count_lock_);

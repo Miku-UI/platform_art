@@ -39,6 +39,7 @@
 #include "handle_scope-inl.h"
 #include "hprof/hprof.h"
 #include "jit/jit.h"
+#include "jit/jit_code_cache.h"
 #include "jni/java_vm_ext.h"
 #include "jni/jni_internal.h"
 #include "mirror/array-alloc-inl.h"
@@ -428,13 +429,9 @@ static jobject GetAotExecutableMethodFileOffsets(JNIEnv* env,
  * memory and thus incompatible with uprobes.
  */
 static jobject GetJitExecutableMethodFileOffsets(JNIEnv* env, ArtMethod* art_method) {
-  if (!com::android::art::rw::flags::dynamic_instrumentation_method_entry_hook()) {
-    return nullptr;
-  }
   jit::Jit* jit = Runtime::Current()->GetJit();
-  if (jit == nullptr) {
-    LOG(ERROR) << "JIT compiler is null. JIT compilation may be disabled on device. Thus, cannot "
-                  "attach dynamic instrumentation.";
+  if (jit == nullptr || !jit->UseJitCompilation()) {
+    LOG(ERROR) << "JIT compilation is disabled. Thus, cannot attach dynamic instrumentation.";
     return nullptr;
   }
   ScopedObjectAccess soa(env);

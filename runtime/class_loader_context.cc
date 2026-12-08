@@ -480,7 +480,7 @@ bool ClassLoaderContext::OpenDexFiles(const std::string& classpath_dir,
         bool zip_file_only_contains_uncompress_dex;
         ArtDexFileLoader dex_file_loader(&file, location);
         if (!dex_file_loader.GetMultiDexChecksum(
-                &dex_checksum, &error_msg, &zip_file_only_contains_uncompress_dex)) {
+                location, &dex_checksum, &error_msg, &zip_file_only_contains_uncompress_dex)) {
           LOG(WARNING) << "Could not get dex checksums for location " << location
                        << ", fd=" << file.Fd();
           dex_files_state_ = kDexFilesOpenFailed;
@@ -489,11 +489,12 @@ bool ClassLoaderContext::OpenDexFiles(const std::string& classpath_dir,
       } else {
         // When opening the dex files from the context we expect their checksum to match their
         // contents. So pass true to verify_checksum.
-        // We don't need to do structural dex file verification, we only need to
-        // check the checksum, so pass false to verify.
+        // We need to do structural dex file verification, because these dex files
+        // may be used for class loading. So pass true to verify.
         size_t i = info->opened_dex_files.size();
         ArtDexFileLoader dex_file_loader(&file, location);
-        if (!dex_file_loader.Open(/*verify=*/false,
+        if (!dex_file_loader.Open(location,
+                                  /*verify=*/true,
                                   /*verify_checksum=*/true,
                                   &error_msg,
                                   &info->opened_dex_files)) {
@@ -607,7 +608,7 @@ std::map<std::string, std::string> ClassLoaderContext::EncodeClassPathContexts(
   for (const std::string& path : class_loader_chain_->classpath) {
     // The classpath will contain multiple entries for multidex files, so make sure this is the
     // first time we're seeing this file.
-    const std::string base_location(DexFileLoader::GetBaseLocation(path));
+    const std::string base_location(DexLocation(path).Base());
     if (!seen_locations.insert(base_location).second) {
       continue;
     }
@@ -980,7 +981,9 @@ static bool CollectDexFilesFromJavaDexFile(ObjPtr<mirror::Object> java_dex_file,
     return true;
   }
   // On the Java side, the dex files are stored in the cookie field.
-  ObjPtr<mirror::LongArray> long_array = cookie_field->GetObject(java_dex_file)->AsLongArray();
+  ObjPtr<mirror::Class> dex_file_class = WellKnownClasses::dalvik_system_DexFile.Get();
+  ObjPtr<mirror::LongArray> long_array =
+      cookie_field->GetObject(dex_file_class, java_dex_file)->AsLongArray();
   if (long_array == nullptr) {
     // This should never happen so log a warning.
     LOG(ERROR) << "Unexpected null cookie";
@@ -1013,8 +1016,9 @@ static bool CollectDexFilesFromSupportedClassLoader(Thread* self,
   // We need to get the DexPathList and loop through it.
   ArtField* const cookie_field = WellKnownClasses::dalvik_system_DexFile_cookie;
   ArtField* const dex_file_field = WellKnownClasses::dalvik_system_DexPathList__Element_dexFile;
-  ObjPtr<mirror::Object> dex_path_list =
-      WellKnownClasses::dalvik_system_BaseDexClassLoader_pathList->GetObject(class_loader.Get());
+  ArtField* const path_list_field = WellKnownClasses::dalvik_system_BaseDexClassLoader_pathList;
+  ObjPtr<mirror::Object> dex_path_list = path_list_field->GetObject(
+      WellKnownClasses::dalvik_system_BaseDexClassLoader.Get(), class_loader.Get());
   CHECK(cookie_field != nullptr);
   CHECK(dex_file_field != nullptr);
   if (dex_path_list == nullptr) {
@@ -1023,8 +1027,9 @@ static bool CollectDexFilesFromSupportedClassLoader(Thread* self,
     return true;
   }
   // DexPathList has an array dexElements of Elements[] which each contain a dex file.
-  ObjPtr<mirror::Object> dex_elements_obj =
-      WellKnownClasses::dalvik_system_DexPathList_dexElements->GetObject(dex_path_list);
+  ArtField* const dex_elements_field = WellKnownClasses::dalvik_system_DexPathList_dexElements;
+  ObjPtr<mirror::Object> dex_elements_obj = dex_elements_field->GetObject(
+      WellKnownClasses::dalvik_system_DexPathList.Get(), dex_path_list);
   // Loop through each dalvik.system.DexPathList$Element's dalvik.system.DexFile and look
   // at the mCookie which is a DexFile vector.
   if (dex_elements_obj == nullptr) {
@@ -1044,7 +1049,8 @@ static bool CollectDexFilesFromSupportedClassLoader(Thread* self,
         LOG(ERROR) << "Unexpected null in the dex element list";
         return false;
       }
-      ObjPtr<mirror::Object> dex_file = dex_file_field->GetObject(element);
+      ObjPtr<mirror::Object> dex_file = dex_file_field->GetObject(
+          WellKnownClasses::dalvik_system_DexPathList__Element.Get(), element);
       if (!CollectDexFilesFromJavaDexFile(dex_file, cookie_field, out_dex_files)) {
         return false;
       }
@@ -1078,7 +1084,7 @@ static bool GetDexFilesFromDexElementsArray(
     // a historical glitch. All the java code opens dex files using an array of Elements.
     ObjPtr<mirror::Object> dex_file;
     if (element_class == element->GetClass()) {
-      dex_file = dex_file_field->GetObject(element);
+      dex_file = dex_file_field->GetObject(element_class, element);
     } else if (dexfile_class == element->GetClass()) {
       dex_file = element;
     } else {
@@ -1162,9 +1168,9 @@ bool ClassLoaderContext::CreateInfoFromClassLoader(
     uint32_t checksum = DexFileLoader::GetMultiDexChecksum(dex_files_loaded, &i);
     // Dex location of dex files loaded with InMemoryDexClassLoader is always bogus.
     // Use a magic value for the classpath instead.
-    info->classpath.push_back((type == kInMemoryDexClassLoader) ?
-                                  kInMemoryDexClassLoaderDexLocationMagic :
-                                  dex_file->GetLocation());
+    info->classpath.push_back((type == kInMemoryDexClassLoader)
+                                  ? kInMemoryDexClassLoaderDexLocationMagic
+                                  : dex_file->GetLocation().ToString());
     info->checksums.push_back(checksum);
   }
   for (auto* dex_file : dex_files_loaded) {
@@ -1176,9 +1182,12 @@ bool ClassLoaderContext::CreateInfoFromClassLoader(
   ScopedNullHandle<mirror::ObjectArray<mirror::Object>> null_dex_elements;
 
   // Add the shared libraries.
-  StackHandleScope<5> hs(Thread::Current());
+  StackHandleScope<6> hs(Thread::Current());
+  Handle<mirror::Class> loader_class =
+      hs.NewHandle(WellKnownClasses::dalvik_system_BaseDexClassLoader.Get());
   ArtField* field = WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoaders;
-  ObjPtr<mirror::Object> raw_shared_libraries = field->GetObject(class_loader.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries =
+      field->GetObject(loader_class.Get(), class_loader.Get());
   if (raw_shared_libraries != nullptr) {
     Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries =
         hs.NewHandle(raw_shared_libraries->AsObjectArray<mirror::ClassLoader>());
@@ -1196,7 +1205,8 @@ bool ClassLoaderContext::CreateInfoFromClassLoader(
     }
   }
   ArtField* field2 = WellKnownClasses::dalvik_system_BaseDexClassLoader_sharedLibraryLoadersAfter;
-  ObjPtr<mirror::Object> raw_shared_libraries_after = field2->GetObject(class_loader.Get());
+  ObjPtr<mirror::Object> raw_shared_libraries_after =
+      field2->GetObject(loader_class.Get(), class_loader.Get());
   if (raw_shared_libraries_after != nullptr) {
     Handle<mirror::ObjectArray<mirror::ClassLoader>> shared_libraries_after =
         hs.NewHandle(raw_shared_libraries_after->AsObjectArray<mirror::ClassLoader>());
@@ -1273,7 +1283,7 @@ std::map<std::string, std::string> ClassLoaderContext::EncodeClassPathContextsFo
 
   std::map<std::string, std::string> results;
   for (const DexFile* dex_file : dex_files_loaded) {
-    results.emplace(DexFileLoader::GetBaseLocation(dex_file->GetLocation()),
+    results.emplace(dex_file->GetLocation().Base(),
                     ClassLoaderContext::kUnsupportedClassLoaderContextEncoding);
   }
   return results;
@@ -1325,15 +1335,17 @@ static std::string ResolveIfAbsolutePath(const std::string& path) {
     return path;
   }
 
-  auto [filename, index] = DexFileLoader::SplitMultiDexLocation(path);
+  DexLocation loc(path);
+  std::string base_location(loc.Base());
+  size_t index = loc.Index();
 
   std::string resolved_filename;
-  if (!android::base::Realpath(std::string(filename), &resolved_filename)) {
+  if (!android::base::Realpath(base_location, &resolved_filename)) {
     PLOG(ERROR) << "Unable to resolve path '" << path << "'";
     return path;
   }
 
-  return DexFileLoader::GetMultiDexLocation(resolved_filename.c_str(), index);
+  return DexLocation(resolved_filename, index).ToString();
 }
 
 // Returns true if the given dex names are mathing, false otherwise.
@@ -1482,7 +1494,7 @@ std::set<const DexFile*> ClassLoaderContext::CheckForDuplicateDexFiles(
       const DexFile* dex_file = dex_files_to_check[i];
       uint32_t checksum = DexFileLoader::GetMultiDexChecksum(dex_files_to_check, &i);
       if (info->checksums[k] == checksum &&
-          AreDexNameMatching(info->classpath[k], dex_file->GetLocation())) {
+          AreDexNameMatching(info->classpath[k], dex_file->GetLocation().ToString())) {
         result.insert(dex_file);
       }
     }

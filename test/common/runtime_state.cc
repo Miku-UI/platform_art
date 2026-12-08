@@ -21,6 +21,8 @@
 #include "art_field.h"
 #include "art_method-inl.h"
 #include "base/pointer_size.h"
+#include "com_android_art_flags.h"
+#include "com_android_art_rw_flags.h"
 #include "common_throws.h"
 #include "dex/dex_file-inl.h"
 #include "dex/dex_file_types.h"
@@ -35,6 +37,7 @@
 #include "mirror/class-inl.h"
 #include "mirror/class.h"
 #include "mirror/executable.h"
+#include "mirror/field-inl.h"
 #include "nativehelper/ScopedUtfChars.h"
 #include "oat/oat.h"
 #include "oat/oat_file.h"
@@ -574,7 +577,9 @@ extern "C" JNIEXPORT void JNICALL Java_Main_setTargetSdkVersion(JNIEnv*, jclass,
 extern "C" JNIEXPORT jlong JNICALL Java_Main_genericFieldOffset(JNIEnv* env, jclass, jobject fld) {
   jfieldID fid = env->FromReflectedField(fld);
   ScopedObjectAccess soa(env);
-  ArtField* af = jni::DecodeArtField(fid);
+  ObjPtr<mirror::Object> obj_field = soa.Decode<mirror::Object>(fld);
+  ObjPtr<mirror::Field> f_field = ObjPtr<mirror::Field>::DownCast(obj_field);
+  auto [cls, af] = jni::DecodeArtField(fid, f_field->GetDeclaringClass());
   return af->GetOffset().Int32Value();
 }
 
@@ -617,6 +622,45 @@ extern "C" JNIEXPORT jboolean JNICALL Java_Main_isInImageSpace(JNIEnv* env,
 // Ensures the profile saver does its usual processing.
 extern "C" JNIEXPORT void JNICALL Java_Main_ensureProfileProcessing(JNIEnv*, jclass) {
   ProfileSaver::ForceProcessProfiles();
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_Main_getPerProcessProfileFilename(JNIEnv* env,
+                                                                            jclass,
+                                                                            jstring filename) {
+  ScopedUtfChars filename_chars(env, filename);
+  CHECK(filename_chars.c_str() != nullptr);
+  std::string per_process_filename = ProfileSaver::GetPerProcessProfileFilename(
+      filename_chars.c_str(), ProfileSaver::GetCachedProcessName());
+  return env->NewStringUTF(per_process_filename.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_Main_setProcessName(JNIEnv* env,
+                                                           jclass,
+                                                           jstring package_name,
+                                                           jstring process_name) {
+  ScopedUtfChars package_name_chars(env, package_name);
+  CHECK(package_name_chars.c_str() != nullptr);
+  Runtime::Current()->SetProcessPackageName(package_name_chars.c_str());
+
+  ScopedUtfChars process_name_chars(env, process_name);
+  CHECK(process_name_chars.c_str() != nullptr);
+#ifdef ART_TARGET_ANDROID
+  static std::string prog_name_storage;
+  prog_name_storage = process_name_chars.c_str();
+  setprogname(prog_name_storage.c_str());
+#endif
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_Main_isTargetAndroid(JNIEnv*, jclass) {
+#ifdef ART_TARGET_ANDROID
+  return JNI_TRUE;
+#else
+  return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_Main_isPerProcessProfilesFlagEnabled(JNIEnv*, jclass) {
+  return com::android::art::rw::flags::per_process_profiles_and_app_images() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_Main_isForBootImage(JNIEnv* env,
@@ -721,6 +765,14 @@ extern "C" JNIEXPORT jboolean Java_Main_removeJitCompiledMethod(JNIEnv* env,
   ScopedSuspendAll suspend("Removing JIT compiled method", /*long_suspend=*/true);
   bool removed = code_cache->RemoveMethod(method, static_cast<bool>(release_memory));
   return removed ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean Java_Main_valueClassesEnabled(JNIEnv*, jclass) {
+  return com::android::art::flags::value_classes();
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_Main_getCurrentQuickInstructionSet(JNIEnv* env, jclass) {
+  return env->NewStringUTF(GetInstructionSetString(kRuntimeQuickCodeISA));
 }
 
 }  // namespace art

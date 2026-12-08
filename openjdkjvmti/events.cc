@@ -446,7 +446,8 @@ class JvmtiParkListener : public art::ParkCallback {
       art::Thread* self = art::Thread::Current();
       art::JNIEnvExt* jnienv = self->GetJniEnv();
       art::ObjPtr<art::mirror::Object> blocker_obj =
-          art::WellKnownClasses::java_lang_Thread_parkBlocker->GetObj(self->GetPeer());
+          art::WellKnownClasses::java_lang_Thread_parkBlocker->GetObj(
+              art::WellKnownClasses::java_lang_Thread.Get(), self->GetPeer());
       if (blocker_obj.IsNull()) {
         blocker_obj = self->GetPeer();
       }
@@ -476,7 +477,7 @@ class JvmtiParkListener : public art::ParkCallback {
           timeout_ms = 1;
         }
       }
-      ScopedLocalRef<jobject> blocker(jnienv, AddLocalRef<jobject>(jnienv, blocker_obj.Ptr()));
+      ScopedLocalRef<jobject> blocker(jnienv, AddLocalRef<jobject>(jnienv, blocker_obj));
       RunEventCallback<ArtJvmtiEvent::kMonitorWait>(
           handler_,
           self,
@@ -503,11 +504,12 @@ class JvmtiParkListener : public art::ParkCallback {
       art::Thread* self = art::Thread::Current();
       art::JNIEnvExt* jnienv = self->GetJniEnv();
       art::ObjPtr<art::mirror::Object> blocker_obj =
-          art::WellKnownClasses::java_lang_Thread_parkBlocker->GetObj(self->GetPeer());
+          art::WellKnownClasses::java_lang_Thread_parkBlocker->GetObj(
+              art::WellKnownClasses::java_lang_Thread.Get(), self->GetPeer());
       if (blocker_obj.IsNull()) {
         blocker_obj = self->GetPeer();
       }
-      ScopedLocalRef<jobject> blocker(jnienv, AddLocalRef<jobject>(jnienv, blocker_obj.Ptr()));
+      ScopedLocalRef<jobject> blocker(jnienv, AddLocalRef<jobject>(jnienv, blocker_obj));
       RunEventCallback<ArtJvmtiEvent::kMonitorWaited>(
           handler_,
           self,
@@ -792,6 +794,7 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
                  art::Handle<art::mirror::Object> this_object,
                  art::ArtMethod* method_p,
                  uint32_t dex_pc,
+                 art::Handle<art::mirror::Class> declaring_class,
                  art::ArtField* field_p)
       REQUIRES_SHARED(art::Locks::mutator_lock_) override {
     if (event_handler_->IsEventEnabledAnywhere(ArtJvmtiEvent::kFieldAccess)) {
@@ -803,15 +806,16 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
       ScopedLocalRef<jobject> this_ref(jnienv, AddLocalRef<jobject>(jnienv, this_object.Get()));
       ScopedLocalRef<jobject> fklass(jnienv,
                                      AddLocalRef<jobject>(jnienv,
-                                                          field->GetDeclaringClass().Ptr()));
-      RunEventCallback<ArtJvmtiEvent::kFieldAccess>(event_handler_,
-                                                    self,
-                                                    jnienv,
-                                                    art::jni::EncodeArtMethod(method),
-                                                    static_cast<jlocation>(dex_pc),
-                                                    static_cast<jclass>(fklass.get()),
-                                                    this_ref.get(),
-                                                    art::jni::EncodeArtField(field));
+                                                          declaring_class.Get()));
+      RunEventCallback<ArtJvmtiEvent::kFieldAccess>(
+          event_handler_,
+          self,
+          jnienv,
+          art::jni::EncodeArtMethod(method.Get()),
+          static_cast<jlocation>(dex_pc),
+          static_cast<jclass>(fklass.get()),
+          this_ref.get(),
+          art::jni::EncodeArtField(declaring_class.Get(), field.Get()));
     }
   }
 
@@ -819,6 +823,7 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
                     art::Handle<art::mirror::Object> this_object,
                     art::ArtMethod* method_p,
                     uint32_t dex_pc,
+                    art::Handle<art::mirror::Class> declaring_class,
                     art::ArtField* field_p,
                     art::Handle<art::mirror::Object> new_val)
       REQUIRES_SHARED(art::Locks::mutator_lock_) override {
@@ -831,7 +836,7 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
       ScopedLocalRef<jobject> this_ref(jnienv, AddLocalRef<jobject>(jnienv, this_object.Get()));
       ScopedLocalRef<jobject> fklass(jnienv,
                                      AddLocalRef<jobject>(jnienv,
-                                                          field->GetDeclaringClass().Ptr()));
+                                                          declaring_class.Get()));
       ScopedLocalRef<jobject> fval(jnienv, AddLocalRef<jobject>(jnienv, new_val.Get()));
       jvalue val;
       val.l = fval.get();
@@ -839,11 +844,11 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
           event_handler_,
           self,
           jnienv,
-          art::jni::EncodeArtMethod(method),
+          art::jni::EncodeArtMethod(method.Get()),
           static_cast<jlocation>(dex_pc),
           static_cast<jclass>(fklass.get()),
           field->IsStatic() ? nullptr :  this_ref.get(),
-          art::jni::EncodeArtField(field),
+          art::jni::EncodeArtField(declaring_class.Get(), field.Get()),
           'L',  // type_char
           val);
     }
@@ -854,6 +859,7 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
                     art::Handle<art::mirror::Object> this_object,
                     art::ArtMethod* method_p,
                     uint32_t dex_pc,
+                    art::Handle<art::mirror::Class> declaring_class,
                     art::ArtField* field_p,
                     const art::JValue& field_value)
       REQUIRES_SHARED(art::Locks::mutator_lock_) override {
@@ -866,8 +872,9 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
       ScopedLocalRef<jobject> this_ref(jnienv, AddLocalRef<jobject>(jnienv, this_object.Get()));
       ScopedLocalRef<jobject> fklass(jnienv,
                                      AddLocalRef<jobject>(jnienv,
-                                                          field->GetDeclaringClass().Ptr()));
-      char type_char = art::Primitive::Descriptor(field->GetTypeAsPrimitiveType())[0];
+                                                          declaring_class.Get()));
+      char type_char =
+          art::Primitive::Descriptor(field->GetTypeAsPrimitiveType(declaring_class.Get()))[0];
       jvalue val;
       // 64bit integer is the largest value in the union so we should be fine simply copying it into
       // the union.
@@ -876,13 +883,13 @@ class JvmtiMethodTraceListener final : public art::instrumentation::Instrumentat
           event_handler_,
           self,
           jnienv,
-          art::jni::EncodeArtMethod(method),
+          art::jni::EncodeArtMethod(method.Get()),
           static_cast<jlocation>(dex_pc),
           static_cast<jclass>(fklass.get()),
           field->IsStatic() ? nullptr :  this_ref.get(),  // nb static field modification get given
                                                           // the class as this_object for some
                                                           // reason.
-          art::jni::EncodeArtField(field),
+          art::jni::EncodeArtField(declaring_class.Get(), field.Get()),
           type_char,
           val);
     }

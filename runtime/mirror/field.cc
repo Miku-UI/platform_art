@@ -28,18 +28,14 @@ namespace mirror {
 void Field::VisitTarget(ReflectiveValueVisitor* v) {
   HeapReflectiveSourceInfo hrsi(kSourceJavaLangReflectField, this);
   ArtField* orig = GetArtField();
-  ArtField* new_value = v->VisitField(orig, hrsi);
-  if (orig != new_value) {
-    SetOffset<false>(new_value->GetOffset().Int32Value());
-    SetDeclaringClass<false>(new_value->GetDeclaringClass());
-    auto new_range = GetDeclaringClass()->GetFields();
-    auto position = std::find_if(
-        new_range.begin(), new_range.end(), [&](const auto& f) { return &f == new_value; });
-    DCHECK(position != new_range.end());
-    SetArtFieldIndex<false>(std::distance(new_range.begin(), position));
+  std::optional<RedefinedFieldInfo> field_info = v->VisitField(orig, hrsi);
+  if (field_info.has_value()) {
+    SetOffset<false>(field_info->new_field->GetOffset().Int32Value());
+    SetDeclaringClass<false>(field_info->new_class);
+    SetArtFieldIndex<false>(GetDeclaringClass()->GetFieldIndex(field_info->new_field));
     WriteBarrier::ForEveryFieldWrite(this);
   }
-  DCHECK_EQ(new_value, GetArtField());
+  DCHECK_EQ(field_info.has_value() ? field_info->new_field : orig, GetArtField());
 }
 
 ArtField* Field::GetArtField() {
@@ -48,11 +44,12 @@ ArtField* Field::GetArtField() {
 }
 
 ObjPtr<mirror::Field> Field::CreateFromArtField(Thread* self,
+                                                Handle<mirror::Class> declaring_class,
                                                 ArtField* field,
                                                 bool force_resolve) {
   StackHandleScope<2> hs(self);
   // Try to resolve type before allocating since this is a thread suspension point.
-  Handle<mirror::Class> type = hs.NewHandle(field->ResolveType());
+  Handle<mirror::Class> type = hs.NewHandle(field->ResolveType(declaring_class.Get()));
 
   if (type == nullptr) {
     DCHECK(self->IsExceptionPending());
@@ -76,15 +73,11 @@ ObjPtr<mirror::Field> Field::CreateFromArtField(Thread* self,
   // a transaction. If the transaction is aborted, the whole object shall be unreachable.
   ret->SetType</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(type.Get());
   ret->SetDeclaringClass</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
-      field->GetDeclaringClass());
+      declaring_class.Get());
   ret->SetAccessFlags</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
       field->GetAccessFlags());
-  auto iter_range = field->GetDeclaringClass()->GetFields();
-  auto position = std::find_if(
-      iter_range.begin(), iter_range.end(), [&](const auto& f) { return &f == field; });
-  DCHECK(position != iter_range.end());
   ret->SetArtFieldIndex</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
-      std::distance(iter_range.begin(), position));
+      declaring_class->GetFieldIndex(field));
   ret->SetOffset</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
       field->GetOffset().Int32Value());
   return ret.Get();

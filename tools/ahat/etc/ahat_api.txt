@@ -182,7 +182,8 @@ package com.android.ahat.heapdump {
     method public com.android.ahat.heapdump.AhatInstance findInstance(long);
     method public java.util.List<com.android.ahat.heapdump.AhatInstance> getActivityLeaks();
     method public com.android.ahat.heapdump.AhatSnapshot getBaseline();
-    method public java.util.List<java.util.List<com.android.ahat.heapdump.AhatInstance>> getDuplicateStrings();
+    method public java.util.List<com.android.ahat.heapdump.DuplicateStringInfo> getDuplicateStringInfos();
+    method @Deprecated public java.util.List<java.util.List<com.android.ahat.heapdump.AhatInstance>> getDuplicateStrings();
     method public com.android.ahat.heapdump.AhatHeap getHeap(String);
     method public java.util.List<com.android.ahat.heapdump.AhatHeap> getHeaps();
     method public com.android.ahat.heapdump.AhatMessageInstance.MessageDumpData getMessageDumpData();
@@ -225,6 +226,17 @@ package com.android.ahat.heapdump {
     enum_constant public static final com.android.ahat.heapdump.DiffedFieldValue.Status MATCHED;
   }
 
+  public class DuplicateStringInfo implements com.android.ahat.heapdump.Diffable<com.android.ahat.heapdump.DuplicateStringInfo> {
+    method public com.android.ahat.heapdump.DuplicateStringInfo getBaseline();
+    method public int getCount();
+    method public boolean isPlaceHolder();
+    field public final com.android.ahat.heapdump.AhatHeap heap;
+    field public final int id;
+    field public final java.util.List<com.android.ahat.heapdump.AhatInstance> instances;
+    field public final String stringValue;
+    field public final com.android.ahat.heapdump.Size totalSize;
+  }
+
   public class Field {
     ctor public Field(String, com.android.ahat.heapdump.Type);
     field public final String name;
@@ -247,6 +259,7 @@ package com.android.ahat.heapdump {
     method public com.android.ahat.heapdump.Parser map(com.android.ahat.proguard.ProguardMap);
     method public com.android.ahat.heapdump.AhatSnapshot parse() throws com.android.ahat.heapdump.HprofFormatException, java.io.IOException;
     method public static com.android.ahat.heapdump.AhatSnapshot parseHeapDump(java.io.File, com.android.ahat.proguard.ProguardMap) throws com.android.ahat.heapdump.HprofFormatException, java.io.IOException;
+    method public static com.android.ahat.heapdump.AhatSnapshot parseHeapDump(java.io.File, com.android.ahat.proguard.ProguardMap, int) throws com.android.ahat.heapdump.HprofFormatException, java.io.IOException;
     method public static com.android.ahat.heapdump.AhatSnapshot parseHeapDump(java.nio.ByteBuffer, com.android.ahat.proguard.ProguardMap) throws com.android.ahat.heapdump.HprofFormatException, java.io.IOException;
     method public com.android.ahat.heapdump.Parser progress(com.android.ahat.progress.Progress);
     method public com.android.ahat.heapdump.Parser retained(com.android.ahat.heapdump.Reachability);
@@ -340,6 +353,7 @@ package com.android.ahat.heapdump {
     method public static java.util.Comparator<com.android.ahat.heapdump.AhatInstance> defaultInstanceCompare(com.android.ahat.heapdump.AhatSnapshot);
     method public static java.util.Comparator<com.android.ahat.heapdump.Site> defaultSiteCompare(com.android.ahat.heapdump.AhatSnapshot);
     method @java.lang.SafeVarargs public static <T> java.util.Comparator<T> withPriority(java.util.Comparator<T>...);
+    field public static final java.util.Comparator<com.android.ahat.heapdump.AhatHeap> DEFAULT_HEAP_COMPARE;
     field public static final java.util.Comparator<com.android.ahat.heapdump.FieldValue> FIELD_VALUE_BY_NAME;
     field public static final java.util.Comparator<com.android.ahat.heapdump.FieldValue> FIELD_VALUE_BY_TYPE;
     field public static final java.util.Comparator<com.android.ahat.heapdump.AhatInstance> INSTANCE_BY_TOTAL_RETAINED_SIZE;

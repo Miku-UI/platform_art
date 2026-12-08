@@ -35,12 +35,14 @@
 #include "base/systrace.h"
 #include "class_linker.h"
 #include "class_loader_context.h"
+#include "com_android_art_flags.h"
 #include "com_android_art_rw_flags.h"
 #include "dex/art_dex_file_loader.h"
 #include "dex/dex_file-inl.h"
 #include "dex/dex_file_loader.h"
 #include "dex/dex_file_profile.h"
 #include "dex/dex_file_tracking_registrar.h"
+#include "gc/accounting/mod_union_table-inl.h"
 #include "gc/scoped_gc_critical_section.h"
 #include "gc/space/image_space.h"
 #include "handle_scope-inl.h"
@@ -83,12 +85,12 @@ const OatFile* OatFileManager::RegisterOatFile(std::unique_ptr<const OatFile> oa
   PaletteNotifyOatFileLoaded(oat_file->GetLocation().c_str());
 
   WriterMutexLock mu(Thread::Current(), *Locks::oat_file_manager_lock_);
-  CHECK(in_memory ||
-        !only_use_system_oat_files_ ||
-        LocationIsTrusted(oat_file->GetLocation(), !Runtime::Current()->DenyArtApexDataFiles()) ||
+  CHECK(in_memory || !only_use_system_oat_files_ ||
+        LocationIsTrusted(oat_file->GetLocation().c_str(),
+                          !Runtime::Current()->DenyArtApexDataFiles()) ||
         !oat_file->IsExecutable())
-      << "Registering a non /system oat file: " << oat_file->GetLocation() << " android-root="
-      << GetAndroidRoot();
+      << "Registering a non /system oat file: " << oat_file->GetLocation()
+      << " android-root=" << GetAndroidRoot();
   DCHECK(oat_file != nullptr);
   if (kIsDebugBuild) {
     CHECK(oat_files_.find(oat_file) == oat_files_.end());
@@ -105,8 +107,15 @@ const OatFile* OatFileManager::RegisterOatFile(std::unique_ptr<const OatFile> oa
 }
 
 void OatFileManager::UnRegisterAndDeleteOatFile(const OatFile* oat_file) {
+  if (com::android::art::flags::load_string_img_rel_ro()) {
+    // It is possible to load an oat file with an app image and never register any of its dex
+    // files. In that case, `ClassLinker` never unregisters the oat file and can retain the
+    // data for its .data.img.rel.ro roots. Remove that data now if it's still there.
+    Runtime::Current()->GetClassLinker()->RemoveOatFileRelRoRoots(oat_file);
+  }
   WriterMutexLock mu(Thread::Current(), *Locks::oat_file_manager_lock_);
   DCHECK(oat_file != nullptr);
+  // TODO: Use transparent Compare for `oat_files_` to avoid constructing a `std::unique_ptr<>`.
   std::unique_ptr<const OatFile> compare(oat_file);
   auto it = oat_files_.find(compare);
   CHECK(it != oat_files_.end());
@@ -120,7 +129,7 @@ const OatFile* OatFileManager::FindOpenedOatFileFromDexLocation(
   for (const std::unique_ptr<const OatFile>& oat_file : oat_files_) {
     const std::vector<const OatDexFile*>& oat_dex_files = oat_file->GetOatDexFiles();
     for (const OatDexFile* oat_dex_file : oat_dex_files) {
-      if (DexFileLoader::GetBaseLocation(oat_dex_file->GetDexFileLocation()) == dex_base_location) {
+      if (oat_dex_file->GetDexFileLocation().Base() == dex_base_location) {
         return oat_file.get();
       }
     }
@@ -176,9 +185,58 @@ std::vector<const OatFile*> OatFileManager::RegisterImageOatFiles(
   return oat_files;
 }
 
-bool OatFileManager::ShouldLoadAppImage() const {
+static bool MaybeDexLocationOwnedByCurrentApp(std::string_view dex_location) {
+  Runtime* runtime = Runtime::Current();
+  AppInfo* app_info = runtime->GetAppInfo();
+
+  // Default to owned if AppInfo is not yet registered. This can happen at runtime startup or
+  // bootstrap, and we conservatively indicate ownership to avoid false negatives.
+  if (app_info == nullptr || !app_info->HasRegisteredAppInfo()) {
+    return true;
+  }
+
+  // Check AppInfo for explicitly known, owned dex locations. While registration typically
+  // happens *after* dex loads, we may get hits for new ClassLoader instances (re)loading dex.
+  AppInfo::CodeType code_type = app_info->GetRegisteredCodeType(dex_location);
+  if (code_type == AppInfo::CodeType::kPrimaryApk || code_type == AppInfo::CodeType::kSplitApk ||
+      code_type == AppInfo::CodeType::kSecondaryDex) {
+    return true;
+  }
+
+  // Fall back to path ownership if it is in the process data directory.
+  // This is needed for secondary dex files, which may be loaded before they are
+  // registered in AppInfo (registration happens *after* class loader creation).
+  // TODO(b/493255920): Handle the case where the app uses both DE (Device Protected)
+  // and CE (Credential Protected) storage, as GetProcessDataDirectory() only
+  // returns one of them.
+  const std::string& data_dir = runtime->GetProcessDataDirectory();
+  if (art::PathStartsWith(dex_location, data_dir)) {
+    return true;
+  }
+
+  // Fall back to primary APK directory ownership.
+  // This handles split APKs (including isolated splits) loaded dynamically after
+  // AppInfo has been registered. These splits are installed in the same directory
+  // as the primary APK but may not be registered in AppInfo at the time of loading
+  // (registration happens after ClassLoader creation).
+  std::optional<std::string> primary_apk_path = app_info->GetPrimaryApkPath();
+  if (primary_apk_path.has_value() && IsAbsoluteLocation(*primary_apk_path)) {
+    std::string primary_apk_dir = android::base::Dirname(*primary_apk_path);
+    if (art::PathStartsWith(dex_location, primary_apk_dir)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool OatFileManager::ShouldLoadAppImage(const OatFile& oat_file,
+                                        std::string_view dex_location,
+                                        std::string* out_skip_reason) const {
+  DCHECK(out_skip_reason != nullptr);
   Runtime* const runtime = Runtime::Current();
   if (!kEnableAppImage || runtime->IsJavaDebuggableAtInit()) {
+    *out_skip_reason = "disabled_runtime";
     return false;
   }
 
@@ -187,15 +245,39 @@ bool OatFileManager::ShouldLoadAppImage() const {
   // Some processes would rather take the runtime impact in the interest of memory (b/292210260)
   if (process_name != nullptr && strstr(process_name, kDisableAppImageKeyword) != nullptr) {
     LOG(INFO) << "Skipping app image load for " << process_name;
+    *out_skip_reason = "disabled_procname";
     return false;
   }
 #endif
+
+  // If the image is required, we must load it. Early return to avoid bypass checks.
+  if (oat_file.RequiresImage()) {
+    return true;
+  }
+
+  // Background starts are not as sensitive to latency, so bypass optional image loads to minimize
+  // the associated (dirty) memory cost from inflation.
+  if (com::android::art::rw::flags::skip_background_optional_app_image() &&
+      !runtime->MaybeInJankPerceptibleProcessState()) {
+    VLOG(oat) << "Skipping optional app image load for background process";
+    *out_skip_reason = "optional_background";
+    return false;
+  }
+
+  // Non-owned images aren't generated from *client* profiles, and consequently they can often be
+  // suboptimal/bloated for client needs. Bypass optional images in such case to minimize the
+  // associated (dirty) memory cost from inflation.
+  if (com::android::art::rw::flags::skip_nonowned_optional_app_image() &&
+      !MaybeDexLocationOwnedByCurrentApp(dex_location)) {
+    VLOG(oat) << "Skipping optional app image load for non-owned dex: " << dex_location;
+    *out_skip_reason = "optional_nonowned";
+    return false;
+  }
 
   return true;
 }
 
 // Wrapper for optional heuristic on picking out startup-optimized dex files for madvise.
-//   * If `madvise_dex_using_profile` is disabled, falls back to sequential madvise.
 //.  * If profile metadata hints are missing, falls back to sequential madvise.
 //   * If the target dex has been optimized with accurate startup profiles, the heuristic should
 //     *generally* pick out only those startup dex files to madvise.
@@ -209,7 +291,7 @@ static std::vector<size_t> SelectDexFilesToMadvise(
     std::iota(indices.begin(), indices.end(), 0);
     return indices;
   };
-  if (!com::android::art::rw::flags::madvise_dex_using_profile() || dex_files.empty()) {
+  if (dex_files.empty()) {
     return default_greedy_selection();
   }
 
@@ -308,10 +390,10 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
     // Proceed with oat file loading.
     std::unique_ptr<const OatFile> oat_file(oat_file_assistant->GetBestOatFile().release());
     VLOG(oat) << "OatFileAssistant(" << dex_location << ").GetBestOatFile()="
-              << (oat_file != nullptr ? oat_file->GetLocation() : "")
+              << (oat_file != nullptr ? oat_file->GetLocation().c_str() : "")
               << " (executable=" << (oat_file != nullptr ? oat_file->IsExecutable() : false) << ")";
 
-    CHECK(oat_file == nullptr || odex_location == oat_file->GetLocation())
+    CHECK(oat_file == nullptr || odex_location == oat_file->GetLocation().c_str())
         << "OatFileAssistant non-determinism in choosing best oat files. "
         << "optimization-status-location=" << odex_location
         << " best_oat_file-location=" << oat_file->GetLocation();
@@ -323,13 +405,28 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
       bool added_image_space = false;
       const bool should_madvise = runtime->ShouldMadviseForAppStartup(dex_location);
       if (should_madvise) {
-        VLOG(oat) << "Madvising oat file: " << oat_file->GetLocation();
         size_t madvise_size_limit = runtime->GetMadviseWillNeedSizeOdex();
-        Runtime::MadviseFileForRange(madvise_size_limit,
-                                     oat_file->Size(),
-                                     oat_file->Begin(),
-                                     oat_file->End(),
-                                     oat_file->GetLocation());
+        bool use_profile_for_odex = com::android::art::rw::flags::madvise_odex_using_profile();
+        for (const auto& region : oat_file->GetMadviseRegions(use_profile_for_odex)) {
+          if (madvise_size_limit == 0) {
+            break;
+          }
+          if (VLOG_IS_ON(oat)) {
+            const size_t total_size = oat_file->Size();
+            const double pct = (total_size > 0) ? (100.0 * region.size / total_size) : 0.0;
+            VLOG(oat) << StringPrintf("Madvising %zu/%zu (%.2f%%) for oat file: %s",
+                                      region.size / 1024,
+                                      total_size / 1024,
+                                      pct,
+                                      oat_file->GetLocation().c_str());
+          }
+          size_t madvised = Runtime::MadviseFileForRange(madvise_size_limit,
+                                                         region.size,
+                                                         region.begin,
+                                                         region.begin + region.size,
+                                                         oat_file->GetLocation());
+          madvise_size_limit -= std::min(madvise_size_limit, madvised);
+        }
       }
 
       ScopedTrace app_image_timing("AppImage:Loading");
@@ -337,11 +434,14 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
       // We need to throw away the image space if we are debuggable but the oat-file source of the
       // image is not otherwise we might get classes with inlined methods or other such things.
       std::unique_ptr<gc::space::ImageSpace> image_space;
-      if (ShouldLoadAppImage()) {
-        if (oat_file->IsExecutable()) {
+      std::string skip_reason;
+      const bool should_load_app_image = ShouldLoadAppImage(*oat_file, dex_location, &skip_reason);
+      if (oat_file->IsExecutable()) {
+        if (should_load_app_image) {
           // App images generated by the compiler can only be used if the oat file
           // is executable.
-          std::string art_file = ReplaceFileExtension(oat_file->GetLocation(), kArtExtension);
+          std::string art_file =
+              ReplaceFileExtension(oat_file->GetLocation().c_str(), kArtExtension);
           DCHECK(!art_file.empty());
           std::string error_msg;
           image_space = gc::space::ImageSpace::CreateFromAppImage(
@@ -349,22 +449,34 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
           if (image_space == nullptr && (VLOG_IS_ON(image) || OS::FileExists(art_file.c_str()))) {
             LOG(INFO) << "Failed to open app image " << art_file.c_str() << " " << error_msg;
           }
+        } else if (UNLIKELY(ATraceEnabled())) {
+          std::string art_file = ReplaceFileExtension(oat_file->GetLocation(), kArtExtension);
+          if (OS::FileExists(art_file.c_str())) {
+            SCOPED_TRACE << "AppImage:SkippedAotImageLoad reason=" << skip_reason;
+          }
         }
-        // Load the runtime image if the oat file does not require its own app image.
-        // This logic must be aligned with the one that determines when to
-        // keep runtime images in `ArtManagerLocal.cleanup` in
-        // `art/libartservice/service/java/com/android/server/art/ArtManagerLocal.java`.
-        if (kEnableRuntimeAppImage &&
-            image_space == nullptr &&
-            !compilation_enabled &&
-            !oat_file->RequiresImage()) {
+      }
+      // Load the runtime image if the oat file does not require its own app image.
+      // This logic must be aligned with the one that determines when to
+      // keep runtime images in `ArtManagerLocal.cleanup` in
+      // `art/libartservice/service/java/com/android/server/art/ArtManagerLocal.java`.
+      if (kEnableRuntimeAppImage &&
+          image_space == nullptr &&
+          !compilation_enabled &&
+          !oat_file->RequiresImage()) {
+        if (should_load_app_image) {
           std::string art_file = RuntimeImage::GetRuntimeImagePath(dex_location);
           std::string error_msg;
           image_space = gc::space::ImageSpace::CreateFromAppImage(
-              art_file.c_str(), oat_file.get(), &error_msg);
+              art_file.c_str(), oat_file.get(), &error_msg, /*require_readonly=*/true);
           if (image_space == nullptr) {
             (OS::FileExists(art_file.c_str()) ? LOG_STREAM(INFO) : VLOG_STREAM(image))
                 << "Could not load runtime generated app image: " << error_msg;
+          }
+        } else if (UNLIKELY(ATraceEnabled())) {
+          std::string art_file = RuntimeImage::GetRuntimeImagePath(dex_location);
+          if (OS::FileExists(art_file.c_str())) {
+            SCOPED_TRACE << "AppImage:SkippedRuntimeImageLoad reason=" << skip_reason;
           }
         }
       }
@@ -378,7 +490,11 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
         }
       }
       if (image_space != nullptr) {
+        // Avoid doing this at low priority, since we may interfere with other threads, either by
+        // suspending them, or by remining runnable for extended periods.
         ScopedObjectAccess soa(self);
+        ScopedPriorityChange spc(self);
+        spc.SetToNormalOrBetter();
         StackHandleScope<1> hs(self);
         Handle<mirror::ClassLoader> h_loader(
             hs.NewHandle(soa.Decode<mirror::ClassLoader>(class_loader)));
@@ -387,12 +503,24 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
         // Add image space has a race condition since other threads could be reading from the
         // spaces array.
         {
+          gc::Heap* heap = runtime->GetHeap();
+          gc::accounting::ModUnionTable* mod_union_table = nullptr;
+          if (ReduceImmuneSpaceZramReads()) {
+            mod_union_table =
+                new gc::accounting::ModUnionTableToAllocspace("image space mod-union table",
+                                                              heap,
+                                                              image_space.get());
+            DCHECK(mod_union_table != nullptr);
+          }
           ScopedThreadSuspension sts(self, ThreadState::kSuspended);
           gc::ScopedGCCriticalSection gcs(self,
                                           gc::kGcCauseAddRemoveAppImageSpace,
                                           gc::kCollectorTypeAddRemoveAppImageSpace);
           ScopedSuspendAll ssa("Add image space");
-          runtime->GetHeap()->AddSpace(image_space.get());
+          heap->AddSpace(image_space.get());
+          if (mod_union_table != nullptr) {
+            heap->AddModUnionTable(mod_union_table);
+          }
         }
         {
           ScopedTrace image_space_timing("Adding image space");
@@ -422,6 +550,7 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
                                             gc::kCollectorTypeAddRemoveAppImageSpace);
             ScopedSuspendAll ssa("Remove image space");
             runtime->GetHeap()->RemoveSpace(image_space.get());
+            runtime->GetHeap()->RemoveModUnionTableForSpace(image_space.get());
           }
           // Non-fatal, don't update error_msg.
         }
@@ -473,7 +602,7 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
                                                              dex_file->Size(),
                                                              dex_file->Begin(),
                                                              dex_file->Begin() + dex_file->Size(),
-                                                             dex_file->GetLocation());
+                                                             dex_file->GetLocation().ToString());
           if (madvise_size_limit == 0) {
             break;
           }
@@ -512,9 +641,9 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
         if (!already_exists_in_classpath.empty()) {
           ScopedTrace duplicate_dex_files("DuplicateDexFilesInContext");
           auto duplicate_it = already_exists_in_classpath.begin();
-          std::string duplicates = (*duplicate_it)->GetLocation();
+          std::string duplicates = (*duplicate_it)->GetLocation().ToString();
           for (duplicate_it++ ; duplicate_it != already_exists_in_classpath.end(); duplicate_it++) {
-            duplicates += "," + (*duplicate_it)->GetLocation();
+            duplicates += "," + (*duplicate_it)->GetLocation().ToString();
           }
 
           std::ostringstream out;
@@ -553,7 +682,8 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
     std::string error_msg;
     static constexpr bool kVerifyChecksum = true;
     ArtDexFileLoader dex_file_loader(dex_location);
-    if (!dex_file_loader.Open(Runtime::Current()->IsVerificationEnabled(),
+    if (!dex_file_loader.Open(dex_location,
+                              Runtime::Current()->IsVerificationEnabled(),
                               kVerifyChecksum,
                               /*out*/ &error_msg,
                               &dex_files)) {
@@ -606,7 +736,8 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
     // OatFile assigns OatDexFile pointer in the DexFile objects.
     for (std::unique_ptr<const DexFile>& dex_file : dex_files) {
       if (!dex_file->DisableWrite()) {
-        error_msgs->push_back("Failed to make dex file " + dex_file->GetLocation() + " read-only");
+        error_msgs->push_back("Failed to make dex file " + dex_file->GetLocation().ToString() +
+                              " read-only");
       }
     }
   }
@@ -658,9 +789,10 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat_
   std::vector<std::unique_ptr<const DexFile>> dex_files;
   for (size_t i = 0; i < dex_mem_maps.size(); ++i) {
     static constexpr bool kVerifyChecksum = true;
-    ArtDexFileLoader dex_file_loader(std::move(dex_mem_maps[i]),
-                                     DexFileLoader::GetMultiDexLocation(dex_location.c_str(), i));
+    DexLocation multidex_location(dex_location, i);
+    ArtDexFileLoader dex_file_loader(std::move(dex_mem_maps[i]));
     std::unique_ptr<const DexFile> dex_file(dex_file_loader.Open(
+        multidex_location,
         dex_headers[i]->checksum_,
         /* verify= */ (vdex_file == nullptr) && Runtime::Current()->IsVerificationEnabled(),
         kVerifyChecksum,
@@ -764,7 +896,8 @@ static bool UnlinkLeastRecentlyUsedVdexIfNeeded(const std::string& vdex_path_to_
   std::sort(cache.begin(),
             cache.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
-  for (size_t i = OatFileManager::kAnonymousVdexCacheSize - 1; i < cache.size(); ++i) {
+
+  for (size_t i = 0; i <= cache.size() - OatFileManager::kAnonymousVdexCacheSize; ++i) {
     if (unlink(cache[i].second.c_str()) != 0) {
       *error_msg = "Could not unlink anonymous vdex file " + cache[i].second;
       return false;
@@ -910,7 +1043,7 @@ void OatFileManager::RunBackgroundVerification(const std::vector<const DexFile*>
     return;
   }
 
-  std::string dex_location = dex_files[0]->GetLocation();
+  std::string dex_location = dex_files[0]->GetLocation().ToString();
   const std::string& data_dir = Runtime::Current()->GetProcessDataDirectory();
   if (!dex_location.starts_with(data_dir)) {
     // For now, we only run background verification for secondary dex files.

@@ -140,8 +140,8 @@ inline ArraySlice<ArtMethod> Class::GetCopiedMethodsSliceUnchecked(PointerSize p
 }
 
 inline LengthPrefixedArray<ArtMethod>* Class::GetMethodsPtr() {
-  return reinterpret_cast<LengthPrefixedArray<ArtMethod>*>(
-      static_cast<uintptr_t>(GetField64(OFFSET_OF_OBJECT_MEMBER(Class, methods_))));
+  uint32_t methods = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, methods_)));
+  return reinterpret_cast<LengthPrefixedArray<ArtMethod>*>(methods);
 }
 
 template<VerifyObjectFlags kVerifyFlags>
@@ -195,8 +195,8 @@ inline void Class::SetMethodsPtrUnchecked(LengthPrefixedArray<ArtMethod>* new_me
                                           [[maybe_unused]] uint32_t num_direct,
                                           [[maybe_unused]] uint32_t num_virtual) {
   DCHECK_LE(num_direct + num_virtual, (new_methods == nullptr) ? 0 : new_methods->size());
-  SetField64<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, methods_),
-                           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(new_methods)));
+  SetField32<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, methods_),
+                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(new_methods)));
 }
 
 template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
@@ -245,6 +245,7 @@ inline int32_t Class::GetVTableLength() {
 
 template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
 inline ArtMethod* Class::GetVTableEntry(uint32_t i, PointerSize pointer_size) {
+  DCHECK_NE(i, static_cast<uint32_t>(ArtMethod::kVTableIndexNonOverridable));
   if (ShouldHaveEmbeddedVTable<kVerifyFlags>()) {
     return GetEmbeddedVTableEntry(i, pointer_size);
   }
@@ -327,6 +328,7 @@ inline void Class::SetObjectSize(uint32_t new_object_size) {
 template<typename T>
 inline bool Class::IsDiscoverable(bool public_only,
                                   const hiddenapi::AccessContext& access_context,
+                                  Handle<mirror::Class> declaring_class,
                                   T* member) {
   // For `ObjPtr<>` poisoning, check access context's class validity even
   // in cases when the class is not actually needed.
@@ -336,7 +338,7 @@ inline bool Class::IsDiscoverable(bool public_only,
   }
 
   return !hiddenapi::ShouldDenyAccessToMember(
-      member, access_context, hiddenapi::AccessMethod::kCheckWithPolicy);
+      declaring_class, member, access_context, hiddenapi::AccessMethod::kCheckWithPolicy);
 }
 
 // Determine whether "this" is assignable from "src", where both of these
@@ -408,7 +410,7 @@ inline bool Class::ResolvedFieldAccessTest(ObjPtr<Class> access_to,
     return true;
   }
   if (throw_on_failure) {
-    ThrowIllegalAccessErrorField(this, field);
+    ThrowIllegalAccessErrorField(this, access_to, field);
   }
   return false;
 }
@@ -515,6 +517,11 @@ inline ArtMethod* Class::FindVirtualMethodForVirtual(ArtMethod* method, PointerS
   DCHECK(method->GetDeclaringClass()->IsAssignableFrom(this))
       << "Method " << method->PrettyMethod()
       << " is not declared in " << PrettyDescriptor() << " or its super classes";
+  if (method->IsFinal()) {
+    // Final methods cannot be overridden, so we can return the method itself;
+    // it may not even be in the vtable.
+    return method;
+  }
   // The argument method may from a super class.
   // Use the index to a potentially overridden one for this instance's class.
   return GetVTableEntry(method->GetMethodIndex(), pointer_size);
@@ -525,6 +532,11 @@ inline ArtMethod* Class::FindVirtualMethodForSuper(ArtMethod* method, PointerSiz
   DCHECK(method->GetDeclaringClass()->IsAssignableFrom(this))
       << "Method " << method->PrettyMethod()
       << " is not declared in " << PrettyDescriptor() << " or its super classes";
+  if (method->IsFinal()) {
+    // Final methods cannot be overridden, so we can return the method itself;
+    // it may not even be in the vtable.
+    return method;
+  }
   return GetSuperClass()->GetVTableEntry(method->GetMethodIndex(), pointer_size);
 }
 
@@ -561,7 +573,8 @@ inline void Class::SetIfTable(ObjPtr<IfTable> new_iftable) {
 
 inline LengthPrefixedArray<ArtField>* Class::GetFieldsPtr() {
   DCHECK(IsLoaded() || IsErroneous()) << GetStatus();
-  return GetFieldPtr<LengthPrefixedArray<ArtField>*>(OFFSET_OF_OBJECT_MEMBER(Class, fields_));
+  uint32_t fields = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
+  return reinterpret_cast<LengthPrefixedArray<ArtField>*>(fields);
 }
 
 template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
@@ -598,15 +611,17 @@ inline MemberOffset Class::GetFirstReferenceStaticFieldOffsetDuringLinking(
 
 inline void Class::SetFieldsPtr(LengthPrefixedArray<ArtField>* new_fields) {
   DCHECK(GetFieldsPtrUnchecked() == nullptr);
-  return SetFieldPtr<false>(OFFSET_OF_OBJECT_MEMBER(Class, fields_), new_fields);
+  return SetFieldsPtrUnchecked(new_fields);
 }
 
 inline void Class::SetFieldsPtrUnchecked(LengthPrefixedArray<ArtField>* new_fields) {
-  SetFieldPtr<false, false, kVerifyNone>(OFFSET_OF_OBJECT_MEMBER(Class, fields_), new_fields);
+  SetField32<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, fields_),
+                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(new_fields)));
 }
 
 inline LengthPrefixedArray<ArtField>* Class::GetFieldsPtrUnchecked() {
-  return GetFieldPtr<LengthPrefixedArray<ArtField>*>(OFFSET_OF_OBJECT_MEMBER(Class, fields_));
+  uint32_t fields = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
+  return reinterpret_cast<LengthPrefixedArray<ArtField>*>(fields);
 }
 
 inline ArtField* Class::GetField(uint32_t i) {
@@ -974,7 +989,7 @@ inline ObjPtr<ObjectArray<Class>> Class::GetProxyInterfaces() {
   CHECK(IsProxyClass());
   // First field.
   ArtField* field = GetField(0);
-  DCHECK_STREQ(field->GetName(), "interfaces");
+  DCHECK_STREQ(field->GetName(this), "interfaces");
   MemberOffset field_offset = field->GetOffset();
   return GetFieldObject<ObjectArray<Class>>(field_offset);
 }
@@ -983,7 +998,7 @@ inline ObjPtr<ObjectArray<ObjectArray<Class>>> Class::GetProxyThrows() {
   CHECK(IsProxyClass());
   // Second field.
   ArtField* field = GetField(1);
-  DCHECK_STREQ(field->GetName(), "throws");
+  DCHECK_STREQ(field->GetName(this), "throws");
   MemberOffset field_offset = field->GetOffset();
   return GetFieldObject<ObjectArray<ObjectArray<Class>>>(field_offset);
 }
@@ -1220,7 +1235,7 @@ inline bool Class::HasStaticFields() {
 inline uint32_t Class::ComputeNumStaticFields() {
   uint32_t num = 0;
   for (ArtField& field : GetFields()) {
-    if (field.IsStatic()) {
+    if (field.IsStatic() && field.IsValid()) {
       ++num;
     }
   }
@@ -1230,7 +1245,7 @@ inline uint32_t Class::ComputeNumStaticFields() {
 inline uint32_t Class::ComputeNumInstanceFields() {
   uint32_t num = 0;
   for (ArtField& field : GetFields()) {
-    if (!field.IsStatic()) {
+    if (!field.IsStatic() && field.IsValid()) {
       ++num;
     }
   }
@@ -1240,10 +1255,8 @@ inline uint32_t Class::ComputeNumInstanceFields() {
 template <typename T, VerifyObjectFlags kVerifyFlags, typename Visitor>
 inline void Class::FixupNativePointer(
     Class* dest, PointerSize pointer_size, const Visitor& visitor, MemberOffset member_offset) {
-  void** address =
-      reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(dest) + member_offset.Uint32Value());
   T old_value = GetFieldPtrWithSize<T, kVerifyFlags>(member_offset, pointer_size);
-  T new_value = visitor(old_value, address);
+  T new_value = visitor(old_value);
   if (old_value != new_value) {
     dest->SetFieldPtrWithSize</* kTransactionActive= */ false,
                               /* kCheckTransaction= */ true,
@@ -1257,10 +1270,10 @@ inline void Class::FixupNativePointers(Class* dest,
                                        const Visitor& visitor) {
   // Update the field array.
   FixupNativePointer<LengthPrefixedArray<ArtField>*, kVerifyFlags>(
-      dest, pointer_size, visitor, OFFSET_OF_OBJECT_MEMBER(Class, fields_));
+      dest, PointerSize::k32, visitor, OFFSET_OF_OBJECT_MEMBER(Class, fields_));
   // Update method array.
   FixupNativePointer<LengthPrefixedArray<ArtMethod>*, kVerifyFlags>(
-      dest, pointer_size, visitor, OFFSET_OF_OBJECT_MEMBER(Class, methods_));
+      dest, PointerSize::k32, visitor, OFFSET_OF_OBJECT_MEMBER(Class, methods_));
   // Fix up embedded tables.
   if (!IsTemp<kVerifyNone>() && ShouldHaveEmbeddedVTable<kVerifyNone>()) {
     for (int32_t i = 0, count = GetEmbeddedVTableLength<kVerifyFlags>(); i < count; ++i) {
@@ -1346,6 +1359,11 @@ inline bool Class::HasTypeChecksFailure() {
   return (flags & kAccHasTypeChecksFailure) != 0u;
 }
 
+inline void Class::ClearHasTypeChecksFailure() {
+  uint32_t flags = GetField32(OFFSET_OF_OBJECT_MEMBER(Class, access_flags_));
+  SetAccessFlags(flags & ~kAccHasTypeChecksFailure);
+}
+
 inline void Class::SetHasDuplicateMethods() {
   uint32_t flags = GetField32(OFFSET_OF_OBJECT_MEMBER(Class, access_flags_));
   SetAccessFlags(flags | kAccHasDuplicateMethods);
@@ -1354,6 +1372,16 @@ inline void Class::SetHasDuplicateMethods() {
 inline bool Class::HasDuplicateMethods() {
   uint32_t flags = GetField32(OFFSET_OF_OBJECT_MEMBER(Class, access_flags_));
   return (flags & kAccHasDuplicateMethods) != 0u;
+}
+
+inline void Class::SetHasFieldIdOrMethodId() {
+  uint32_t flags = GetField32(OFFSET_OF_OBJECT_MEMBER(Class, access_flags_));
+  SetAccessFlags(flags | kAccHasFieldIdOrMethodId);
+}
+
+inline bool Class::HasFieldIdOrMethodId() {
+  uint32_t flags = GetField32(OFFSET_OF_OBJECT_MEMBER(Class, access_flags_));
+  return (flags & kAccHasFieldIdOrMethodId) != 0u;
 }
 
 inline void Class::ClearFinalizable() {
@@ -1376,39 +1404,18 @@ inline ImTable* Class::FindSuperImt(PointerSize pointer_size) {
   return nullptr;
 }
 
-template <bool kOnlyLookAtIndex>
 ALWAYS_INLINE FLATTEN inline ArtField* Class::FindDeclaredField(uint32_t dex_field_idx) {
   LengthPrefixedArray<ArtField>* array = GetFieldsPtrUnchecked();
   size_t size = array->size();
   if (size == 0) {
     return nullptr;
   }
-  // The field array is an ordered list of fields where there may be missing
-  // indices. For example, it could be [40, 42], but in 90% of cases cases we have
-  // [40, 41, 42]. The latter is the case we are optimizing for, where for
-  // example `dex_field_idx` is 41, and we can just substract it with the
-  // first field index (40) and directly access the array with that index (1).
-  uint32_t index = dex_field_idx - array->At(0).GetDexFieldIndex();
+  uint32_t index = dex_field_idx - array->At(0).GetDexFieldIndex(this);
   if (index < size) {
     ArtField& field = array->At(index);
-    if (field.GetDexFieldIndex() == dex_field_idx) {
+    if (field.IsValid()) {
+      DCHECK_EQ(field.GetDexFieldIndex(this), dex_field_idx) << field.PrettyField(this);
       return &field;
-    }
-  } else {
-    index = size;
-  }
-  if (kOnlyLookAtIndex) {
-    return nullptr;
-  }
-  // If there is a field, it's down the array. The array is ordered by field
-  // index, so we know we can stop the search if `dex_field_idx` is greater
-  // than the current field's index.
-  for (; index > 0; --index) {
-    ArtField& field = array->At(index - 1);
-    if (field.GetDexFieldIndex() == dex_field_idx) {
-      return &field;
-    } else if (field.GetDexFieldIndex() < dex_field_idx) {
-      break;
     }
   }
   return nullptr;

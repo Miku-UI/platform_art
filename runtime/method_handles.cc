@@ -27,6 +27,7 @@
 #include "mirror/class-inl.h"
 #include "mirror/emulated_stack_frame-inl.h"
 #include "mirror/emulated_stack_frame.h"
+#include "mirror/field-inl.h"
 #include "mirror/method_handle_impl-inl.h"
 #include "mirror/method_handle_impl.h"
 #include "mirror/method_type-inl.h"
@@ -100,12 +101,11 @@ bool GetUnboxedTypeAndValue(ObjPtr<mirror::Object> o, Primitive::Type* type, JVa
     REQUIRES_SHARED(Locks::mutator_lock_) {
   ScopedAssertNoThreadSuspension ants(__FUNCTION__);
   ObjPtr<mirror::Class> klass = o->GetClass();
-#define CASE_PRIMITIVE(primitive, abbrev, java_name, shorthand)                 \
-  if (klass == GetBoxedPrimitiveClass(primitive)) {                             \
-    *type = primitive;                                                          \
-    value->Set ## shorthand(                                                    \
-        WellKnownClasses::java_lang_ ## java_name ## _value->Get ## abbrev(o)); \
-    return true;                                                                \
+#define CASE_PRIMITIVE(primitive, abbrev, java_name, shorthand)                                    \
+  if (klass == GetBoxedPrimitiveClass(primitive)) {                                                \
+    *type = primitive;                                                                             \
+    value->Set##shorthand(WellKnownClasses::java_lang_##java_name##_value->Get##abbrev(klass, o)); \
+    return true;                                                                                   \
   }
   PRIMITIVES_LIST(CASE_PRIMITIVE)
 #undef CASE_PRIMITIVE
@@ -274,6 +274,10 @@ bool ConvertJValueCommon(
 
     // Then perform the actual boxing, and then set the reference.
     ObjPtr<mirror::Object> boxed = BoxPrimitive(type, src_value);
+    if (UNLIKELY(boxed == nullptr)) {
+      DCHECK(Thread::Current()->IsExceptionPending());
+      return false;
+    }
     value->SetL(boxed);
     return true;
   } else {
@@ -421,13 +425,12 @@ static inline bool MethodHandleInvokeTransform(Thread* self,
   return true;
 }
 
-inline static ObjPtr<mirror::Class> GetAndInitializeDeclaringClass(Thread* self, ArtField* field)
+inline static ObjPtr<mirror::Class> InitializeClass(Thread* self, ObjPtr<mirror::Class>& klass)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   // Method handle invocations on static fields should ensure class is
   // initialized. This usually happens when an instance is constructed
   // or class members referenced, but this is not guaranteed when
   // looking up method handles.
-  ObjPtr<mirror::Class> klass = field->GetDeclaringClass();
   if (UNLIKELY(!klass->IsInitialized())) {
     StackHandleScope<1> hs(self);
     HandleWrapperObjPtr<mirror::Class> h(hs.NewHandleWrapper(&klass));
@@ -486,6 +489,11 @@ ArtMethod* RefineTargetMethod(Thread* self,
     if (!declaring_class->IsInterface()) {
       ObjPtr<mirror::Class> super_class = referrer_class->GetSuperClass();
       uint16_t vtable_index = target_method->GetMethodIndex();
+      if (target_method->IsFinalMethodWithoutVTableEntry()) {
+        // The method is non-overridable and omitted from the vtable.
+        // We can safely target it directly.
+        return target_method;
+      }
       DCHECK(super_class != nullptr);
       DCHECK(super_class->HasVTable());
       // Note that super_class is a super of referrer_class and target_method
@@ -501,36 +509,46 @@ ArtMethod* RefineTargetMethod(Thread* self,
 inline static void MethodHandleFieldGet(Thread* self,
                                         const ShadowFrame& shadow_frame,
                                         ObjPtr<mirror::Object>& obj,
+                                        ObjPtr<mirror::Class> declaring_class,
                                         ArtField* field,
                                         Primitive::Type field_type,
                                         JValue* result) REQUIRES_SHARED(Locks::mutator_lock_) {
   switch (field_type) {
     case Primitive::kPrimBoolean:
-      DoFieldGetCommon<Primitive::kPrimBoolean>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimBoolean>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimByte:
-      DoFieldGetCommon<Primitive::kPrimByte>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimByte>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimChar:
-      DoFieldGetCommon<Primitive::kPrimChar>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimChar>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimShort:
-      DoFieldGetCommon<Primitive::kPrimShort>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimShort>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimInt:
-      DoFieldGetCommon<Primitive::kPrimInt>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimInt>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimLong:
-      DoFieldGetCommon<Primitive::kPrimLong>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimLong>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimFloat:
-      DoFieldGetCommon<Primitive::kPrimInt>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimInt>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimDouble:
-      DoFieldGetCommon<Primitive::kPrimLong>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimLong>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimNot:
-      DoFieldGetCommon<Primitive::kPrimNot>(self, shadow_frame, obj, field, result);
+      DoFieldGetCommon<Primitive::kPrimNot>(
+          self, shadow_frame, obj, declaring_class, field, result);
       break;
     case Primitive::kPrimVoid:
       LOG(FATAL) << "Unreachable: " << field_type;
@@ -542,6 +560,7 @@ inline static void MethodHandleFieldGet(Thread* self,
 inline bool MethodHandleFieldPut(Thread* self,
                                  ShadowFrame& shadow_frame,
                                  ObjPtr<mirror::Object>& obj,
+                                 ObjPtr<mirror::Class> declaring_class,
                                  ArtField* field,
                                  Primitive::Type field_type,
                                  JValue& value) REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -551,27 +570,27 @@ inline bool MethodHandleFieldPut(Thread* self,
     case Primitive::kPrimBoolean:
       return
           DoFieldPutCommon<Primitive::kPrimBoolean, kTransaction>(
-              self, shadow_frame, obj, field, value);
+              self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimByte:
       return DoFieldPutCommon<Primitive::kPrimByte, kTransaction>(
-          self, shadow_frame, obj, field, value);
+          self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimChar:
       return DoFieldPutCommon<Primitive::kPrimChar, kTransaction>(
-          self, shadow_frame, obj, field, value);
+          self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimShort:
       return DoFieldPutCommon<Primitive::kPrimShort, kTransaction>(
-          self, shadow_frame, obj, field, value);
+          self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimInt:
     case Primitive::kPrimFloat:
       return DoFieldPutCommon<Primitive::kPrimInt, kTransaction>(
-          self, shadow_frame, obj, field, value);
+          self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimLong:
     case Primitive::kPrimDouble:
       return DoFieldPutCommon<Primitive::kPrimLong, kTransaction>(
-          self, shadow_frame, obj, field, value);
+          self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimNot:
       return DoFieldPutCommon<Primitive::kPrimNot, kTransaction>(
-          self, shadow_frame, obj, field, value);
+          self, shadow_frame, obj, declaring_class, field, value);
     case Primitive::kPrimVoid:
       LOG(FATAL) << "Unreachable: " << field_type;
       UNREACHABLE();
@@ -619,10 +638,12 @@ bool MethodHandleFieldAccess(Thread* self,
                              Handle<mirror::MethodType> callsite_type,
                              const InstructionOperands* const operands,
                              JValue* result) REQUIRES_SHARED(Locks::mutator_lock_) {
-  StackHandleScope<1> hs(self);
   const mirror::MethodHandle::Kind handle_kind = method_handle->GetHandleKind();
   ArtField* field = method_handle->GetTargetField();
-  Primitive::Type field_type = field->GetTypeAsPrimitiveType();
+  ObjPtr<mirror::Class> declaring_class =
+      ObjPtr<mirror::MethodHandleImpl>::DownCast(method_handle.Get())
+          ->GetField()->GetDeclaringClass();
+  Primitive::Type field_type = field->GetTypeAsPrimitiveType(declaring_class);
   switch (handle_kind) {
     case mirror::MethodHandle::kInstanceGet: {
       size_t obj_reg = operands->GetOperand(0);
@@ -631,16 +652,16 @@ bool MethodHandleFieldAccess(Thread* self,
         ThrowNullPointerException("Receiver is null");
         return false;
       }
-      MethodHandleFieldGet(self, shadow_frame, obj, field, field_type, result);
+      MethodHandleFieldGet(self, shadow_frame, obj, declaring_class, field, field_type, result);
       return true;
     }
     case mirror::MethodHandle::kStaticGet: {
-      ObjPtr<mirror::Object> obj = GetAndInitializeDeclaringClass(self, field);
+      ObjPtr<mirror::Object> obj = InitializeClass(self, declaring_class);
       if (obj == nullptr) {
         DCHECK(self->IsExceptionPending());
         return false;
       }
-      MethodHandleFieldGet(self, shadow_frame, obj, field, field_type, result);
+      MethodHandleFieldGet(self, shadow_frame, obj, declaring_class, field, field_type, result);
       return true;
     }
     case mirror::MethodHandle::kInstancePut: {
@@ -658,10 +679,11 @@ bool MethodHandleFieldAccess(Thread* self,
         ThrowNullPointerException("Receiver is null");
         return false;
       }
-      return MethodHandleFieldPut(self, shadow_frame, obj, field, field_type, value);
+      return MethodHandleFieldPut(
+          self, shadow_frame, obj, declaring_class, field, field_type, value);
     }
     case mirror::MethodHandle::kStaticPut: {
-      ObjPtr<mirror::Object> obj = GetAndInitializeDeclaringClass(self, field);
+      ObjPtr<mirror::Object> obj = InitializeClass(self, declaring_class);
       if (obj == nullptr) {
         DCHECK(self->IsExceptionPending());
         return false;
@@ -674,7 +696,8 @@ bool MethodHandleFieldAccess(Thread* self,
           shadow_frame,
           callsite_type->GetPTypes()->Get(kPTypeIndex)->GetPrimitiveType(),
           value_reg);
-      return MethodHandleFieldPut(self, shadow_frame, obj, field, field_type, value);
+      return MethodHandleFieldPut(
+          self, shadow_frame, obj, declaring_class, field, field_type, value);
     }
     default:
       LOG(FATAL) << "Unreachable: " << handle_kind;

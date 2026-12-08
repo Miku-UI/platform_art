@@ -323,7 +323,8 @@ class TraceWriter {
   size_t ReadValuesFromRecord(uintptr_t* method_trace_entries,
                               size_t record_index,
                               MethodTraceRecord& record,
-                              bool has_dual_clock);
+                              bool has_wall_clock,
+                              bool has_thread_cpu_clock);
 
   size_t FlushEntriesFormatV2(uintptr_t* method_trace_entries, size_t tid, size_t num_records)
       REQUIRES(trace_writer_lock_);
@@ -557,11 +558,13 @@ class Trace final : public instrumentation::InstrumentationListener, public Clas
                  Handle<mirror::Object> this_object,
                  ArtMethod* method,
                  uint32_t dex_pc,
+                 Handle<mirror::Class> declaring_class,
                  ArtField* field) REQUIRES_SHARED(Locks::mutator_lock_) override;
   void FieldWritten(Thread* thread,
                     Handle<mirror::Object> this_object,
                     ArtMethod* method,
                     uint32_t dex_pc,
+                    Handle<mirror::Class> declaring_class,
                     ArtField* field,
                     const JValue& field_value) REQUIRES_SHARED(Locks::mutator_lock_) override;
   void ExceptionThrown(Thread* thread, Handle<mirror::Throwable> exception_object)

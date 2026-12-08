@@ -44,10 +44,12 @@
 #include "dex/dex_file-inl.h"
 #include "dex/dex_file_loader.h"
 #include "dex2oat_environment_test.h"
+#include "gc/space/image_space.h"
 #include "gc_root-inl.h"
 #include "intern_table-inl.h"
 #include "oat/elf_file.h"
 #include "oat/elf_file_impl.h"
+#include "oat/image.h"
 #include "oat/oat.h"
 #include "oat/oat_file.h"
 #include "profile/profile_compilation_info.h"
@@ -77,7 +79,7 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
   }
 
  protected:
-  Result<int> GenerateOdexForTestWithStatus(const std::vector<std::string>& dex_locations,
+  Result<int> GenerateOdexForTestWithStatus(std::vector<std::string_view> dex_locations,
                                             const std::string& odex_location,
                                             CompilerFilter::Filter filter,
                                             const std::vector<std::string>& extra_args = {},
@@ -86,8 +88,8 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
     std::vector<std::string> args;
     args.reserve(dex_locations.size() + extra_args.size() + 6);
     // Add dex file args.
-    for (const std::string& dex_location : dex_locations) {
-      args.push_back("--dex-file=" + dex_location);
+    for (std::string_view dex_location : dex_locations) {
+      args.push_back("--dex-file=" + std::string(dex_location));
     }
     if (use_fd) {
       oat_file.reset(OS::CreateEmptyFile(odex_location.c_str()));
@@ -120,7 +122,7 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
     return status;
   }
 
-  AssertionResult GenerateOdexForTest(const std::string& dex_location,
+  AssertionResult GenerateOdexForTest(std::string_view dex_location,
                                       const std::string& odex_location,
                                       CompilerFilter::Filter filter,
                                       const std::vector<std::string>& extra_args = {},
@@ -140,7 +142,7 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
   bool test_accepts_odex_file_on_failure = false;
 
   template <typename T>
-  AssertionResult GenerateOdexForTest(const std::string& dex_location,
+  AssertionResult GenerateOdexForTest(std::string_view dex_location,
                                       const std::string& odex_location,
                                       CompilerFilter::Filter filter,
                                       const std::vector<std::string>& extra_args,
@@ -148,9 +150,9 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
                                       bool use_fd,
                                       bool use_zip_fd,
                                       T check_oat) WARN_UNUSED {
-    std::vector<std::string> dex_locations;
+    std::vector<std::string_view> dex_locations;
     if (use_zip_fd) {
-      std::string loc_arg = "--zip-location=" + dex_location;
+      std::string loc_arg = "--zip-location=" + std::string(dex_location);
       CHECK(std::any_of(extra_args.begin(), extra_args.end(), [&](const std::string& s) {
         return s == loc_arg;
       }));
@@ -164,12 +166,12 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
     Result<int> status =
         GenerateOdexForTestWithStatus(dex_locations, odex_location, filter, extra_args, use_fd);
 
-    bool success = status.ok() && status.value() == 0;
+    bool success = status.has_value() && status.value() == 0;
     if (expect_status != Status::kFailCompile) {
       if (!success) {
         return AssertionFailure() << "Failed to compile odex ("
-                                  << (status.ok() ? StringPrintf("status=%d", status.value()) :
-                                                    status.error().message())
+                                  << (status.has_value() ? StringPrintf("status=%d", status.value())
+                                                         : status.error().message())
                                   << "): " << output_;
       }
 
@@ -180,7 +182,7 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
                                                        odex_location,
                                                        /*executable=*/false,
                                                        /*low_4gb=*/false,
-                                                       dex_location,
+                                                       std::string(dex_location),
                                                        &error_msg));
 
       if (expect_status == Status::kFailOpenOat) {
@@ -208,7 +210,7 @@ class Dex2oatTest : public Dex2oatEnvironmentTest {
                                                          odex_location,
                                                          /*executable=*/false,
                                                          /*low_4gb=*/false,
-                                                         dex_location,
+                                                         std::string(dex_location),
                                                          &error_msg));
         if (odex_file != nullptr) {
           return AssertionFailure() << "Could open odex file: " << error_msg;
@@ -632,7 +634,7 @@ class Dex2oatLayoutTest : public Dex2oatTest {
     std::vector<std::unique_ptr<const DexFile>> dex_files;
     ArtDexFileLoader dex_file_loader(location);
     ASSERT_TRUE(dex_file_loader.Open(
-        /*verify=*/true, /*verify_checksum=*/true, &error_msg, &dex_files));
+        location, /*verify=*/true, /*verify_checksum=*/true, &error_msg, &dex_files));
     EXPECT_EQ(dex_files.size(), 1U);
     std::unique_ptr<const DexFile>& dex_file = dex_files[0];
 
@@ -703,10 +705,14 @@ class Dex2oatLayoutTest : public Dex2oatTest {
     EXPECT_FALSE(image_file_name.empty());
     std::unique_ptr<File> file(OS::OpenFileForReading(image_file_name.c_str()));
     CHECK(file != nullptr);
+    GlobalImageHeader global_header;
+    ProcessMetadata process_metadata;
+    std::string error_msg;
+    CHECK(gc::space::ImageSpace::ReadGlobalImageHeaderAndProcessMetadata(
+        file.get(), &global_header, &process_metadata, &error_msg))
+        << error_msg;
     ImageHeader image_header;
-    const bool success = file->ReadFully(&image_header, sizeof(image_header));
-    CHECK(success);
-    CHECK(image_header.IsValid());
+    CHECK(file->PreadFully(&image_header, sizeof(image_header), process_metadata.GetImageOffset()));
     ReaderMutexLock mu(Thread::Current(), *Locks::mutator_lock_);
     return image_header.GetObjectsSection().Size();
   }
@@ -738,7 +744,7 @@ class Dex2oatLayoutTest : public Dex2oatTest {
                        /*use_fd=*/false,
                        /*num_profile_classes=*/1);
     CheckValidity();
-    CheckResult(dex_location, odex_location, app_image_file);
+    CheckResult(dex_location, odex_location, app_image_file, app_image);
     CheckCompilerFilter(dex_location, odex_location, CompilerFilter::Filter::kSpeedProfile);
 
     if (app_image) {
@@ -802,7 +808,8 @@ class Dex2oatLayoutTest : public Dex2oatTest {
 
   void CheckResult(const std::string& dex_location,
                    const std::string& odex_location,
-                   const std::string& app_image_file_name) {
+                   const std::string& app_image_file_name,
+                   std::optional<bool> expected_requires_image = std::nullopt) {
     // Host/target independent checks.
     std::string error_msg;
     std::unique_ptr<OatFile> odex_file(OatFile::Open(/*zip_fd=*/-1,
@@ -818,7 +825,7 @@ class Dex2oatLayoutTest : public Dex2oatTest {
     std::vector<std::unique_ptr<const DexFile>> dex_files;
     ArtDexFileLoader dex_file_loader(location);
     ASSERT_TRUE(dex_file_loader.Open(
-        /*verify=*/true, /*verify_checksum=*/true, &error_msg, &dex_files));
+        location, /*verify=*/true, /*verify_checksum=*/true, &error_msg, &dex_files));
     EXPECT_EQ(dex_files.size(), 1U);
     std::unique_ptr<const DexFile>& old_dex_file = dex_files[0];
 
@@ -839,14 +846,23 @@ class Dex2oatLayoutTest : public Dex2oatTest {
     }
 
     EXPECT_EQ(odex_file->GetCompilerFilter(), CompilerFilter::kSpeedProfile);
+    if (expected_requires_image.has_value()) {
+      EXPECT_EQ(odex_file->GetOatHeader().RequiresImage(), *expected_requires_image);
+    }
 
     if (!app_image_file_name.empty()) {
       // Go peek at the image header to make sure it was large enough to contain the class.
       std::unique_ptr<File> file(OS::OpenFileForReading(app_image_file_name.c_str()));
+      GlobalImageHeader global_header;
+      ProcessMetadata process_metadata;
+      ASSERT_TRUE(gc::space::ImageSpace::ReadGlobalImageHeaderAndProcessMetadata(
+          file.get(), &global_header, &process_metadata, &error_msg))
+          << error_msg;
       ImageHeader image_header;
-      bool success = file->ReadFully(&image_header, sizeof(image_header));
+      bool success =
+          file->PreadFully(&image_header, sizeof(image_header), process_metadata.GetImageOffset());
       ASSERT_TRUE(success);
-      ASSERT_TRUE(image_header.IsValid());
+      ASSERT_TRUE(global_header.IsValid());
       EXPECT_GT(image_header.GetObjectsSection().Size(), 0u);
     }
   }
@@ -873,6 +889,38 @@ class Dex2oatLayoutTest : public Dex2oatTest {
 TEST_F(Dex2oatLayoutTest, TestLayout) { RunTest(/*app_image=*/false); }
 
 TEST_F(Dex2oatLayoutTest, TestLayoutAppImage) { RunTest(/*app_image=*/true); }
+
+TEST_F(Dex2oatLayoutTest, TestGlobalContainerMetadata) {
+  std::string dex_location = GetScratchDir() + "/DexNoOat.jar";
+  std::string odex_location = GetOdexDir() + "/DexOdexNoOat.odex";
+  std::string app_image_file = GetOdexDir() + "/DexOdexNoOat.art";
+  Copy(GetDexSrc2(), dex_location);
+
+  CompileProfileOdex(dex_location,
+                     odex_location,
+                     app_image_file,
+                     /*use_fd=*/false,
+                     /*num_profile_classes=*/1);
+
+  std::unique_ptr<File> file(OS::OpenFileForReading(app_image_file.c_str()));
+  ASSERT_NE(file, nullptr);
+  GlobalImageHeader global_header;
+  ProcessMetadata process_metadata;
+  std::string error_msg;
+  ASSERT_TRUE(gc::space::ImageSpace::ReadGlobalImageHeaderAndProcessMetadata(
+      file.get(), &global_header, &process_metadata, &error_msg))
+      << error_msg;
+  EXPECT_TRUE(global_header.IsValid());
+  EXPECT_EQ(global_header.GetProcessCount(), 1u);
+  EXPECT_EQ(process_metadata.GetImageOffset(),
+            RoundUp(sizeof(GlobalImageHeader), kElfSegmentAlignment));
+  EXPECT_GT(process_metadata.GetBitmapOffset(), 0u);
+  EXPECT_GT(process_metadata.GetBitmapSize(), 0u);
+
+  ImageHeader image_header;
+  ASSERT_TRUE(
+      file->PreadFully(&image_header, sizeof(image_header), process_metadata.GetImageOffset()));
+}
 
 TEST_F(Dex2oatLayoutTest, TestLayoutAppImageMissingBootImage) {
   std::string dex_location = GetScratchDir() + "/DexNoOat.jar";
@@ -901,6 +949,25 @@ TEST_F(Dex2oatLayoutTest, TestLayoutAppImageMissingBootImage) {
 
   CheckFilter(CompilerFilter::kSpeedProfile, odex_file->GetCompilerFilter());
   ASSERT_FALSE(odex_file->GetOatHeader().RequiresImage());
+}
+
+TEST_F(Dex2oatLayoutTest, TestLayoutAppImageOptional) {
+  std::string dex_location = GetScratchDir() + "/DexNoOat.jar";
+  std::string odex_location = GetOdexDir() + "/DexOdexNoOat.odex";
+  std::string app_image_file = GetOdexDir() + "/DexOdexNoOat.art";
+  Copy(GetDexSrc2(), dex_location);
+
+  CompileProfileOdex(dex_location,
+                     odex_location,
+                     app_image_file,
+                     /*use_fd=*/false,
+                     /*num_profile_classes=*/1,
+                     /*extra_args=*/{"--app-image-optional"},
+                     /*expect_status=*/Status::kSuccess);
+
+  CheckValidity();
+  CheckResult(dex_location, odex_location, app_image_file, /*expected_requires_image=*/false);
+  CheckCompilerFilter(dex_location, odex_location, CompilerFilter::Filter::kSpeedProfile);
 }
 
 TEST_F(Dex2oatLayoutTest, TestLayoutMultipleProfiles) {
@@ -1099,9 +1166,9 @@ TEST_F(Dex2oatClassLoaderContextTest, ContextWithOtherDexFiles) {
 
   uint32_t expected_checksum = DexFileLoader::GetMultiDexChecksum(dex_files);
 
-  std::string context = "PCL[" + dex_files[0]->GetLocation() + "]";
-  std::string expected_classpath_key =
-      "PCL[" + dex_files[0]->GetLocation() + "*" + std::to_string(expected_checksum) + "]";
+  std::string context = "PCL[" + dex_files[0]->GetLocation().ToString() + "]";
+  std::string expected_classpath_key = "PCL[" + dex_files[0]->GetLocation().ToString() + "*" +
+                                       std::to_string(expected_checksum) + "]";
   RunTest(context.c_str(), expected_classpath_key.c_str(), /*expect_status=*/Status::kSuccess);
 }
 
@@ -1206,8 +1273,11 @@ TEST_F(Dex2oatDeterminism, UnloadCompile) {
   const std::vector<gc::space::ImageSpace*>& spaces = runtime->GetHeap()->GetBootImageSpaces();
   ASSERT_GT(spaces.size(), 0u);
   const std::string image_location = spaces[0]->GetImageLocation();
+  const std::vector<std::string> libcore_dex_files = GetLibCoreDexFileNames();
+  const std::vector<std::string_view> libcore_dex_views(libcore_dex_files.begin(),
+                                                        libcore_dex_files.end());
   // Without passing in an app image, it will unload in between compilations.
-  ASSERT_THAT(GenerateOdexForTestWithStatus(GetLibCoreDexFileNames(),
+  ASSERT_THAT(GenerateOdexForTestWithStatus(libcore_dex_views,
                                             base_oat_name,
                                             CompilerFilter::Filter::kVerify,
                                             {"--force-determinism", "--avoid-storing-invocation"}),
@@ -1223,7 +1293,7 @@ TEST_F(Dex2oatDeterminism, UnloadCompile) {
   // Regenerate with an app image to disable the dex2oat unloading and verify that the output is
   // the same.
   ASSERT_THAT(GenerateOdexForTestWithStatus(
-                  GetLibCoreDexFileNames(),
+                  libcore_dex_views,
                   base_oat_name,
                   CompilerFilter::Filter::kVerify,
                   {"--force-determinism", "--avoid-storing-invocation", "--compile-individually"}),
@@ -1253,13 +1323,13 @@ TEST_F(Dex2oatVerifierAbort, HardFail) {
   std::string out_dir = GetScratchDir();
   const std::string base_oat_name = out_dir + "/base.oat";
 
-  EXPECT_THAT(GenerateOdexForTestWithStatus({dex->GetLocation()},
+  EXPECT_THAT(GenerateOdexForTestWithStatus({dex->GetLocation().Base()},
                                             base_oat_name,
                                             CompilerFilter::Filter::kVerify,
                                             {"--abort-on-hard-verifier-error"}),
               HasValue(Ne(0)));
 
-  EXPECT_THAT(GenerateOdexForTestWithStatus({dex->GetLocation()},
+  EXPECT_THAT(GenerateOdexForTestWithStatus({dex->GetLocation().Base()},
                                             base_oat_name,
                                             CompilerFilter::Filter::kVerify,
                                             {"--no-abort-on-hard-verifier-error"}),
@@ -1275,7 +1345,7 @@ TEST_F(Dex2oatDedupeCode, DedupeTest) {
   const std::string base_oat_name = out_dir + "/base.oat";
   size_t no_dedupe_size = 0;
   ASSERT_TRUE(
-      GenerateOdexForTest(dex->GetLocation(),
+      GenerateOdexForTest(dex->GetLocation().Base(),
                           base_oat_name,
                           CompilerFilter::Filter::kSpeed,
                           {"--deduplicate-code=false"},
@@ -1285,7 +1355,7 @@ TEST_F(Dex2oatDedupeCode, DedupeTest) {
                           [&no_dedupe_size](const OatFile& o) { no_dedupe_size = o.Size(); }));
 
   size_t dedupe_size = 0;
-  ASSERT_TRUE(GenerateOdexForTest(dex->GetLocation(),
+  ASSERT_TRUE(GenerateOdexForTest(dex->GetLocation().Base(),
                                   base_oat_name,
                                   CompilerFilter::Filter::kSpeed,
                                   {"--deduplicate-code=true"},
@@ -1301,7 +1371,7 @@ TEST_F(Dex2oatTest, UncompressedTest) {
   std::unique_ptr<const DexFile> dex(OpenTestDexFile("MainUncompressedAligned"));
   std::string out_dir = GetScratchDir();
   const std::string base_oat_name = out_dir + "/base.oat";
-  ASSERT_TRUE(GenerateOdexForTest(dex->GetLocation(),
+  ASSERT_TRUE(GenerateOdexForTest(dex->GetLocation().Base(),
                                   base_oat_name,
                                   CompilerFilter::Filter::kVerify,
                                   {},
@@ -1416,7 +1486,7 @@ TEST_F(Dex2oatTest, DontExtract) {
   std::unique_ptr<const DexFile> dex(OpenTestDexFile("ManyMethods"));
   std::string error_msg;
   const std::string out_dir = GetScratchDir();
-  const std::string dex_location = dex->GetLocation();
+  const std::string dex_location(dex->GetLocation().Base());
   const std::string odex_location = out_dir + "/base.oat";
   const std::string vdex_location = out_dir + "/base.vdex";
   ASSERT_TRUE(GenerateOdexForTest(dex_location,
@@ -1569,7 +1639,7 @@ TEST_F(Dex2oatTest, CompactDexInZip) {
   // Create the dex file directly.
   ScratchFile invalid_dex;
   {
-    ASSERT_GE(invalid_dex.GetFile()->WriteFully(&header, sizeof(header)), 0);
+    ASSERT_TRUE(invalid_dex.GetFile()->WriteFully(&header, sizeof(header)));
     ASSERT_EQ(invalid_dex.GetFile()->Flush(), 0);
   }
 
@@ -1612,10 +1682,14 @@ TEST_F(Dex2oatWithExpectedFilterTest, AppImageNoProfile) {
                                                    /*low_4gb=*/false,
                                                    &error_msg));
   ASSERT_TRUE(odex_file != nullptr);
+  GlobalImageHeader global_header;
+  ProcessMetadata process_metadata;
+  ASSERT_TRUE(gc::space::ImageSpace::ReadGlobalImageHeaderAndProcessMetadata(
+      app_image_file.GetFile(), &global_header, &process_metadata, &error_msg))
+      << error_msg;
   ImageHeader header = {};
-  ASSERT_TRUE(app_image_file.GetFile()->PreadFully(reinterpret_cast<void*>(&header),
-                                                   sizeof(header),
-                                                   /*offset*/ 0u))
+  ASSERT_TRUE(app_image_file.GetFile()->PreadFully(
+      reinterpret_cast<void*>(&header), sizeof(header), process_metadata.GetImageOffset()))
       << app_image_file.GetFile()->GetLength();
   EXPECT_GT(header.GetImageSection(ImageHeader::kSectionObjects).Size(), 0u);
   EXPECT_EQ(header.GetImageSection(ImageHeader::kSectionArtMethods).Size(), 0u);
@@ -1761,7 +1835,7 @@ TEST_F(Dex2oatTest, DontCopyPlainDex) {
   std::unique_ptr<const DexFile> dex(OpenTestDexFile("VerifierDepsMulti"));
   std::string error_msg;
   const std::string out_dir = GetScratchDir();
-  const std::string dex_location = dex->GetLocation();
+  const std::string dex_location(dex->GetLocation().Base());
   const std::string odex_location = out_dir + "/base.oat";
   const std::string vdex_location = out_dir + "/base.vdex";
   ASSERT_TRUE(GenerateOdexForTest(dex_location,
@@ -1908,7 +1982,7 @@ TEST_F(Dex2oatClassLoaderContextTest, StoredClassLoaderContext) {
   std::vector<std::unique_ptr<const DexFile>> dex_files = OpenTestDexFiles("MultiDex");
   const std::string out_dir = GetScratchDir();
   const std::string odex_location = out_dir + "/base.odex";
-  const std::string valid_context = "PCL[" + dex_files[0]->GetLocation() + "]";
+  const std::string valid_context = "PCL[" + dex_files[0]->GetLocation().ToString() + "]";
   const std::string stored_context = "PCL[/system/not_real_lib.jar]";
   uint32_t checksum = DexFileLoader::GetMultiDexChecksum(dex_files);
   std::string expected_stored_context =
@@ -1946,8 +2020,8 @@ TEST_F(Dex2oatClassLoaderContextTest, StoredClassLoaderContextDuplicateEntries) 
   std::vector<std::unique_ptr<const DexFile>> dex_files = OpenTestDexFiles("MultiDex");
   const std::string out_dir = GetScratchDir();
   const std::string odex_location = out_dir + "/base.odex";
-  const std::string valid_context =
-      "PCL[" + dex_files[0]->GetLocation() + ":" + dex_files[0]->GetLocation() + "]";
+  const std::string valid_context = "PCL[" + dex_files[0]->GetLocation().ToString() + ":" +
+                                    dex_files[0]->GetLocation().ToString() + "]";
   const std::string stored_context = "PCL[/system/not_real_lib.jar:/system/not_real_lib.jar]";
   uint32_t checksum = DexFileLoader::GetMultiDexChecksum(dex_files);
   std::string expected_stored_context =
@@ -2006,13 +2080,13 @@ TEST_F(LinkageTest, LinkageEnabled) {
   std::string out_dir = GetScratchDir();
   const std::string base_oat_name = out_dir + "/base.oat";
   EXPECT_THAT(
-      GenerateOdexForTestWithStatus({dex->GetLocation()},
+      GenerateOdexForTestWithStatus({dex->GetLocation().Base()},
                                     base_oat_name,
                                     CompilerFilter::Filter::kSpeed,
                                     {"--check-linkage-conditions", "--crash-on-linkage-violation"}),
       Not(Ok()));
 
-  EXPECT_THAT(GenerateOdexForTestWithStatus({dex->GetLocation()},
+  EXPECT_THAT(GenerateOdexForTestWithStatus({dex->GetLocation().Base()},
                                             base_oat_name,
                                             CompilerFilter::Filter::kSpeed,
                                             {"--check-linkage-conditions"}),
@@ -2024,7 +2098,7 @@ TEST_F(Dex2oatTest, LoadOutOfDateOatFile) {
   std::unique_ptr<const DexFile> dex(OpenTestDexFile("ManyMethods"));
   std::string out_dir = GetScratchDir();
   const std::string base_oat_name = out_dir + "/base.oat";
-  ASSERT_TRUE(GenerateOdexForTest(dex->GetLocation(),
+  ASSERT_TRUE(GenerateOdexForTest(dex->GetLocation().Base(),
                                   base_oat_name,
                                   CompilerFilter::Filter::kSpeed,
                                   {"--deduplicate-code=false"},
@@ -2040,7 +2114,7 @@ TEST_F(Dex2oatTest, LoadOutOfDateOatFile) {
                                                      base_oat_name,
                                                      /*executable=*/true,
                                                      /*low_4gb=*/false,
-                                                     dex->GetLocation(),
+                                                     std::string(dex->GetLocation().Base()),
                                                      &error_msg));
     ASSERT_TRUE(odex_file != nullptr) << error_msg;
   }
@@ -2113,7 +2187,7 @@ TEST_F(Dex2oatTest, LoadOutOfDateOatFile) {
                                                      base_oat_name,
                                                      /*executable=*/true,
                                                      /*low_4gb=*/false,
-                                                     dex->GetLocation(),
+                                                     std::string(dex->GetLocation().Base()),
                                                      &error_msg));
     ASSERT_FALSE(odex_file != nullptr);
   }

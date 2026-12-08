@@ -18,6 +18,7 @@
 #include "callee_save_frame.h"
 #include "instrumentation.h"
 #include "jit/jit.h"
+#include "jit/profiling_info.h"
 #include "runtime.h"
 #include "thread-inl.h"
 
@@ -57,7 +58,7 @@ extern "C" Context* artTestSuspendFromCode(Thread* self) REQUIRES_SHARED(Locks::
 extern "C" Context* artImplicitSuspendFromCode(Thread* self) REQUIRES_SHARED(Locks::mutator_lock_) {
   // Called when there is a pending checkpoint or suspend request.
   ScopedQuickEntrypointChecks sqec(self);
-  self->CheckSuspend(/*implicit=*/ true);
+  self->CheckSuspendImplicit();
 
   // We could have other dex instructions at the same dex pc as suspend and we need to execute
   // those instructions. So we should start executing from the current dex pc.
@@ -94,5 +95,21 @@ extern "C" void artCompileBaseline(ArtMethod* method, Thread* self)
   ScopedAssertNoThreadSuspension sants("Enqueuing baseline compilation");
   Runtime::Current()->GetJit()->EnqueueBaselineCompilation(method, self);
 }
+
+#ifdef ART_USE_RESTRICTED_MODE
+// Update the inline cache in the runtime. This is used by the simulator to avoid simulating
+// load/store exclusive instructions.
+extern "C" void artUpdateInlineCacheFromCode(mirror::Class* cls, InlineCache* inline_cache)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ScopedAssertNoThreadSuspension sants("UpdateInlineCacheFromCode");
+
+  if (UNLIKELY(inline_cache == nullptr)) {
+    return;
+  }
+
+  inline_cache->AddClass(cls);
+}
+
+#endif  // ART_USE_RESTRICTED_MODE
 
 }  // namespace art

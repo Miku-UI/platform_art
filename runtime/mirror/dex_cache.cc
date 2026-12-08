@@ -37,16 +37,11 @@
 namespace art HIDDEN {
 namespace mirror {
 
-// Whether to allocate full dex cache arrays during startup. Currently disabled
-// while debugging b/283632504.
-static constexpr bool kEnableFullArraysAtStartup = false;
-
 void DexCache::Initialize(const DexFile* dex_file, ObjPtr<ClassLoader> class_loader) {
   DCHECK(GetDexFile() == nullptr || GetDexFile() == dex_file);
   DCHECK(GetStrings() == nullptr);
   DCHECK(GetResolvedTypes() == nullptr);
   DCHECK(GetResolvedMethods() == nullptr);
-  DCHECK(GetResolvedFields() == nullptr);
   DCHECK(GetResolvedMethodTypes() == nullptr);
   DCHECK(GetResolvedCallSites() == nullptr);
 
@@ -58,28 +53,7 @@ void DexCache::Initialize(const DexFile* dex_file, ObjPtr<ClassLoader> class_loa
 
 void DexCache::VisitReflectiveTargets(ReflectiveValueVisitor* visitor) {
   bool wrote = false;
-  auto* fields = GetResolvedFields();
-  size_t num_fields = NumResolvedFields();
-  // Check both the data pointer and count since the array might be initialized
-  // concurrently on other thread, and we might observe just one of the values.
-  for (size_t i = 0; fields != nullptr && i < num_fields; i++) {
-    auto pair(fields->GetNativePair(i));
-    if (pair.index == NativeDexCachePair<ArtField>::InvalidIndexForSlot(i)) {
-      continue;
-    }
-    ArtField* new_val = visitor->VisitField(
-        pair.object, DexCacheSourceInfo(kSourceDexCacheResolvedField, pair.index, this));
-    if (UNLIKELY(new_val != pair.object)) {
-      if (new_val == nullptr) {
-        pair = NativeDexCachePair<ArtField>(
-            nullptr, NativeDexCachePair<ArtField>::InvalidIndexForSlot(i));
-      } else {
-        pair.object = new_val;
-      }
-      fields->SetNativePair(i, pair);
-      wrote = true;
-    }
-  }
+
   auto* methods = GetResolvedMethods();
   size_t num_methods = NumResolvedMethods();
   // Check both the data pointer and count since the array might be initialized
@@ -98,22 +72,7 @@ void DexCache::VisitReflectiveTargets(ReflectiveValueVisitor* visitor) {
       } else {
         pair.object = new_val;
       }
-      methods->SetNativePair(i, pair);
-      wrote = true;
-    }
-  }
-
-  auto* fields_array = GetResolvedFieldsArray();
-  num_fields = NumResolvedFieldsArray();
-  for (size_t i = 0; fields_array != nullptr && i < num_fields; i++) {
-    ArtField* old_val = fields_array->Get(i);
-    if (old_val == nullptr) {
-      continue;
-    }
-    ArtField* new_val = visitor->VisitField(
-        old_val, DexCacheSourceInfo(kSourceDexCacheResolvedField, i, this));
-    if (new_val != old_val) {
-      fields_array->Set(i, new_val);
+      methods->ForceSetNativePair(i, pair);
       wrote = true;
     }
   }
@@ -142,14 +101,14 @@ void DexCache::ResetNativeArrays() {
   SetStrings(nullptr);
   SetResolvedTypes(nullptr);
   SetResolvedMethods(nullptr);
-  SetResolvedFields(nullptr);
+
   SetResolvedMethodTypes(nullptr);
   SetResolvedCallSites(nullptr);
 
   SetStringsArray(nullptr);
   SetResolvedTypesArray(nullptr);
   SetResolvedMethodsArray(nullptr);
-  SetResolvedFieldsArray(nullptr);
+
   SetResolvedMethodTypesArray(nullptr);
 }
 
@@ -159,60 +118,6 @@ void DexCache::SetLocation(ObjPtr<mirror::String> location) {
 
 void DexCache::SetClassLoader(ObjPtr<ClassLoader> class_loader) {
   SetFieldObject<false>(OFFSET_OF_OBJECT_MEMBER(DexCache, class_loader_), class_loader);
-}
-
-ObjPtr<ClassLoader> DexCache::GetClassLoader() {
-  return GetFieldObject<ClassLoader>(OFFSET_OF_OBJECT_MEMBER(DexCache, class_loader_));
-}
-
-bool DexCache::ShouldAllocateFullArrayAtStartup() {
-  if (!kEnableFullArraysAtStartup) {
-    return false;
-  }
-  Runtime* runtime = Runtime::Current();
-  if (runtime->IsAotCompiler()) {
-    // To save on memory in dex2oat, we don't allocate full arrays by default.
-    return false;
-  }
-
-  if (runtime->IsZygote()) {
-    // Zygote doesn't have a notion of startup.
-    return false;
-  }
-
-  if (runtime->GetStartupCompleted()) {
-    // We only allocate full arrays during app startup.
-    return false;
-  }
-
-  if (GetClassLoader() == nullptr) {
-    // Only allocate full array for app dex files (also note that for
-    // multi-image, the `GetCompilerFilter` call below does not work for
-    // non-primary oat files).
-    return false;
-  }
-
-  const OatDexFile* oat_dex_file = GetDexFile()->GetOatDexFile();
-  if (oat_dex_file != nullptr &&
-      CompilerFilter::IsAotCompilationEnabled(oat_dex_file->GetOatFile()->GetCompilerFilter())) {
-    // We only allocate full arrays for dex files where we do not have
-    // compilation.
-    return false;
-  }
-
-  return true;
-}
-
-void DexCache::UnlinkStartupCaches() {
-  if (GetDexFile() == nullptr) {
-    // Unused dex cache.
-    return;
-  }
-  UnlinkStringsArrayIfStartup();
-  UnlinkResolvedFieldsArrayIfStartup();
-  UnlinkResolvedMethodsArrayIfStartup();
-  UnlinkResolvedTypesArrayIfStartup();
-  UnlinkResolvedMethodTypesArrayIfStartup();
 }
 
 void DexCache::SetResolvedType(dex::TypeIndex type_idx, ObjPtr<Class> resolved) {
@@ -242,12 +147,6 @@ void DexCache::SetResolvedType(dex::TypeIndex type_idx, ObjPtr<Class> resolved) 
           resolved_methods->Set(new_index, &current_method);
           previous_method_index = new_index;
         }
-      }
-    }
-    auto* resolved_fields = GetResolvedFieldsArray();
-    if (resolved_fields != nullptr) {
-      for (ArtField& current_field : resolved->GetFields()) {
-        resolved_fields->Set(current_field.GetDexFieldIndex(), &current_field);
       }
     }
   }

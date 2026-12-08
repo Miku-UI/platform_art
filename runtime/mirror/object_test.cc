@@ -397,6 +397,31 @@ TEST_F(ObjectTest, CreateMultiArray) {
       }
     }
   }
+
+  // Verify correct behavior for 3 dimensions to ensure recursive creation
+  // works properly with the local dimensions array.
+  dims.Assign(IntArray::Alloc(soa.Self(), 3));
+  dims->Set<false>(0, 3);
+  dims->Set<false>(1, 2);
+  dims->Set<false>(2, 1);
+  multi.Assign(Array::CreateMultiArray(soa.Self(), int_class, dims));
+  StackHandleScope<2> hs2(soa.Self());
+  Handle<mirror::Class> expected_class_3d =
+      hs2.NewHandle(class_linker_->FindSystemClass(soa.Self(), "[[[I"));
+  Handle<mirror::Class> expected_class_2d =
+      hs2.NewHandle(class_linker_->FindSystemClass(soa.Self(), "[[I"));
+  EXPECT_OBJ_PTR_EQ(multi->GetClass(), expected_class_3d.Get());
+  EXPECT_EQ(3, multi->GetLength());
+  for (int i = 0; i < 3; ++i) {
+    ObjPtr<Array> outer = multi->AsObjectArray<Array>()->Get(i);
+    EXPECT_OBJ_PTR_EQ(expected_class_2d.Get(), outer->GetClass());
+    EXPECT_EQ(2, outer->GetLength());
+    for (int j = 0; j < 2; ++j) {
+      ObjPtr<Array> inner = outer->AsObjectArray<Array>()->Get(j);
+      EXPECT_OBJ_PTR_EQ(int_array_class.Get(), inner->GetClass());
+      EXPECT_EQ(1, inner->GetLength());
+    }
+  }
 }
 
 TEST_F(ObjectTest, StaticFieldFromCode) {
@@ -405,7 +430,7 @@ TEST_F(ObjectTest, StaticFieldFromCode) {
   jobject class_loader = LoadDex("StaticsFromCode");
   const DexFile* dex_file = GetFirstDexFile(class_loader);
 
-  StackHandleScope<3> hs(soa.Self());
+  StackHandleScope<4> hs(soa.Self());
   Handle<mirror::ClassLoader> loader(hs.NewHandle(soa.Decode<ClassLoader>(class_loader)));
   Handle<Class> klass = hs.NewHandle(FindClass("LStaticsFromCode;", loader));
   ArtMethod* clinit = klass->FindClassInitializer(kRuntimePointerSize);
@@ -423,19 +448,20 @@ TEST_F(ObjectTest, StaticFieldFromCode) {
   ASSERT_TRUE(field_id != nullptr);
   uint32_t field_idx = dex_file->GetIndexForFieldId(*field_id);
 
-  ArtField* field = FindFieldFromCode<StaticObjectRead>(field_idx,
-                                                        clinit,
-                                                        Thread::Current(),
-                                                        sizeof(HeapReference<Object>));
-  ObjPtr<Object> s0 = field->GetObj(klass.Get());
-  EXPECT_TRUE(s0 != nullptr) << field->PrettyField();
+  auto [cls, field] = FindFieldFromCode<StaticObjectRead>(field_idx,
+                                                          clinit,
+                                                          Thread::Current(),
+                                                          sizeof(HeapReference<Object>));
+  ObjPtr<Object> s0 = field->GetObj(klass.Get(), klass.Get());
+  EXPECT_TRUE(s0 != nullptr) << field->PrettyField(klass.Get());
 
+  Handle<Class> declaring_class = hs.NewHandle(cls);
   Handle<CharArray> char_array(hs.NewHandle(CharArray::Alloc(soa.Self(), 0)));
-  field->SetObj<false>(field->GetDeclaringClass(), char_array.Get());
-  EXPECT_OBJ_PTR_EQ(char_array.Get(), field->GetObj(klass.Get()));
+  field->SetObj<false>(declaring_class.Get(), declaring_class.Get(), char_array.Get());
+  EXPECT_OBJ_PTR_EQ(char_array.Get(), field->GetObj(klass.Get(), klass.Get()));
 
-  field->SetObj<false>(field->GetDeclaringClass(), nullptr);
-  EXPECT_EQ(nullptr, field->GetObj(klass.Get()));
+  field->SetObj<false>(declaring_class.Get(), declaring_class.Get(), nullptr);
+  EXPECT_EQ(nullptr, field->GetObj(klass.Get(), klass.Get()));
 
   // TODO: more exhaustive tests of all 6 cases of ArtField::*FromCode
 }
@@ -726,15 +752,15 @@ TEST_F(ObjectTest, FindInstanceField) {
 
   // Wrong type.
   EXPECT_TRUE(c->FindDeclaredInstanceField("count", "J") == nullptr);
-  EXPECT_TRUE(c->FindInstanceField("count", "J") == nullptr);
+  EXPECT_TRUE(c->FindInstanceField("count", "J").first == nullptr);
 
   // Wrong name.
   EXPECT_TRUE(c->FindDeclaredInstanceField("Count", "I") == nullptr);
-  EXPECT_TRUE(c->FindInstanceField("Count", "I") == nullptr);
+  EXPECT_TRUE(c->FindInstanceField("Count", "I").first == nullptr);
 
   // Right name and type.
   ArtField* f1 = c->FindDeclaredInstanceField("count", "I");
-  ArtField* f2 = c->FindInstanceField("count", "I");
+  ArtField* f2 = c->FindInstanceField("count", "I").second;
   EXPECT_TRUE(f1 != nullptr);
   EXPECT_TRUE(f2 != nullptr);
   EXPECT_EQ(f1, f2);
@@ -747,7 +773,7 @@ TEST_F(ObjectTest, FindInstanceField) {
   // No StringBuilder.count...
   EXPECT_TRUE(c->FindDeclaredInstanceField("count", "I") == nullptr);
   // ...but there is an AbstractStringBuilder.count.
-  EXPECT_TRUE(c->FindInstanceField("count", "I") != nullptr);
+  EXPECT_TRUE(c->FindInstanceField("count", "I").first != nullptr);
 }
 
 TEST_F(ObjectTest, FindStaticField) {
@@ -760,16 +786,17 @@ TEST_F(ObjectTest, FindStaticField) {
 
   // Wrong type.
   EXPECT_TRUE(c->FindDeclaredStaticField("CASE_INSENSITIVE_ORDER", "I") == nullptr);
-  EXPECT_TRUE(c->FindStaticField("CASE_INSENSITIVE_ORDER", "I") == nullptr);
+  EXPECT_TRUE(c->FindStaticField("CASE_INSENSITIVE_ORDER", "I").first == nullptr);
 
   // Wrong name.
   EXPECT_TRUE(c->FindDeclaredStaticField(
       "cASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;") == nullptr);
-  EXPECT_TRUE(c->FindStaticField("cASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;") == nullptr);
+  EXPECT_TRUE(c->FindStaticField("cASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;").first
+                  == nullptr);
 
   // Right name and type.
   ArtField* f1 = c->FindDeclaredStaticField("CASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;");
-  ArtField* f2 = c->FindStaticField("CASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;");
+  ArtField* f2 = c->FindStaticField("CASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;").second;
   EXPECT_TRUE(f1 != nullptr);
   EXPECT_TRUE(f2 != nullptr);
   EXPECT_EQ(f1, f2);
@@ -777,6 +804,47 @@ TEST_F(ObjectTest, FindStaticField) {
   // TODO: test static fields via superclasses.
   // TODO: test static fields via interfaces.
   // TODO: test that interfaces trump superclasses.
+}
+
+TEST_F(ObjectTest, FindFieldByOffset) {
+  ScopedObjectAccess soa(Thread::Current());
+  StackHandleScope<3> hs(soa.Self());
+
+  // 1. Test instance field lookup by offset.
+  // We use StringBuilder which inherits the 'count' field from AbstractStringBuilder
+  // to verify that the correct declaring class is returned.
+  Handle<Class> sb_class = hs.NewHandle(
+      class_linker_->FindSystemClass(soa.Self(), "Ljava/lang/StringBuilder;"));
+  ASSERT_TRUE(sb_class != nullptr);
+  Handle<Object> sb_obj = hs.NewHandle(sb_class->AllocObject(soa.Self()));
+  ASSERT_TRUE(sb_obj != nullptr);
+
+  auto [expected_declaring_class, expected_field] = sb_class->FindInstanceField("count", "I");
+  ASSERT_TRUE(expected_field != nullptr);
+  ASSERT_TRUE(expected_declaring_class != nullptr);
+  EXPECT_TRUE(expected_declaring_class != sb_class.Get());  // Declared in superclass
+
+  MemberOffset offset = expected_field->GetOffset();
+  auto [declaring_class, field] = sb_obj->FindFieldByOffset(offset);
+  EXPECT_OBJ_PTR_EQ(expected_declaring_class, declaring_class);
+  EXPECT_EQ(expected_field, field);
+
+  // 2. Test static field lookup by offset.
+  // We use String's CASE_INSENSITIVE_ORDER static field.
+  Handle<Class> string_class = hs.NewHandle(
+      class_linker_->FindSystemClass(soa.Self(), "Ljava/lang/String;"));
+  ASSERT_TRUE(string_class != nullptr);
+
+  auto [expected_static_declaring_class, expected_static_field] =
+      string_class->FindStaticField("CASE_INSENSITIVE_ORDER", "Ljava/util/Comparator;");
+  ASSERT_TRUE(expected_static_field != nullptr);
+  ASSERT_TRUE(expected_static_declaring_class != nullptr);
+
+  MemberOffset static_offset = expected_static_field->GetOffset();
+  // Call FindFieldByOffset on the class object itself to look up a static field.
+  auto [static_declaring_class, static_field] = string_class->FindFieldByOffset(static_offset);
+  EXPECT_OBJ_PTR_EQ(expected_static_declaring_class, static_declaring_class);
+  EXPECT_EQ(expected_static_field, static_field);
 }
 
 TEST_F(ObjectTest, IdentityHashCode) {

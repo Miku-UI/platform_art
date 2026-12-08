@@ -78,7 +78,7 @@ static art::ObjPtr<art::mirror::Object> GetSystemProperties(art::Thread* self,
       system_class->FindDeclaredStaticField("props", "Ljava/util/Properties;");
   DCHECK(props_field != nullptr);
 
-  art::ObjPtr<art::mirror::Object> props_obj = props_field->GetObject(system_class);
+  art::ObjPtr<art::mirror::Object> props_obj = props_field->GetObject(system_class, system_class);
   DCHECK(props_obj != nullptr);
 
   return props_obj;
@@ -108,7 +108,8 @@ static void Update() REQUIRES_SHARED(art::Locks::mutator_lock_) {
         properties_class->FindDeclaredInstanceField("defaults", "Ljava/util/Properties;");
     DCHECK(defaults_field != nullptr);
 
-    art::ObjPtr<art::mirror::Object> defaults_obj = defaults_field->GetObject(props_obj);
+    art::ObjPtr<art::mirror::Object> defaults_obj =
+        defaults_field->GetObject(properties_class, props_obj);
     DCHECK(defaults_obj != nullptr);
     defaults_jobj.reset(self->GetJniEnv()->AddLocalReference<jobject>(defaults_obj));
   }
@@ -236,7 +237,8 @@ jvmtiError SearchUtil::AddToBootstrapClassLoaderSearch(jvmtiEnv* env,
   std::string error_msg;
   std::vector<std::unique_ptr<const art::DexFile>> dex_files;
   art::ArtDexFileLoader dex_file_loader(segment);
-  if (!dex_file_loader.Open(/* verify= */ true,
+  if (!dex_file_loader.Open(segment,
+                            /* verify= */ true,
                             /* verify_checksum= */ true,
                             &error_msg,
                             &dex_files)) {
@@ -245,7 +247,7 @@ jvmtiError SearchUtil::AddToBootstrapClassLoaderSearch(jvmtiEnv* env,
     return ERR(ILLEGAL_ARGUMENT);
   }
 
-  current->AddExtraBootDexFiles(segment, segment, std::move(dex_files));
+  current->AddExtraBootDexFiles(segment, art::DexLocation(segment), std::move(dex_files));
   return OK;
 }
 

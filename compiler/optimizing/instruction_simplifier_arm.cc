@@ -75,25 +75,25 @@ class InstructionSimplifierArmVisitor final
   using CRTPGraphVisitor::ForwardVisit;
 
   // Forward `Shl`, `Shr` and `UShr` to `HandleShiftForShifterOperand()`.
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShl*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShl*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitShl);
     return &InstructionSimplifierArmVisitor::HandleShiftForShifterOperand;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShr*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HShr*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitShr);
     return &InstructionSimplifierArmVisitor::HandleShiftForShifterOperand;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HUShr*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HUShr*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitUShr);
     return &InstructionSimplifierArmVisitor::HandleShiftForShifterOperand;
   }
 
   // Forward `And` and `Or` to `HandleAndOr()`.
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HAnd*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HAnd*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitAnd);
     return &InstructionSimplifierArmVisitor::HandleAndOr;
   }
-  static constexpr auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HOr*)) {
+  static consteval auto ForwardVisit(void (CRTPGraphVisitor::*visit)(HOr*)) {
     DCHECK(visit == &CRTPGraphVisitor::VisitOr);
     return &InstructionSimplifierArmVisitor::HandleAndOr;
   }
@@ -259,11 +259,11 @@ void InstructionSimplifierArmVisitor::VisitArrayGet(HArrayGet* instruction) {
   size_t data_offset = CodeGenerator::GetArrayDataOffset(instruction);
   DataType::Type type = instruction->GetType();
 
-  // TODO: Implement reading (length + compression) for String compression feature from
+  // TODO: Implement reading (length + compression) from
   // negative offset (count_offset - data_offset). Thumb2Assembler (now removed) did
   // not support T4 encoding of "LDR (immediate)", but ArmVIXLMacroAssembler might.
   // Don't move array pointer if it is charAt because we need to take the count first.
-  if (mirror::kUseStringCompression && instruction->IsStringCharAt()) {
+  if (instruction->IsStringCharAt()) {
     return;
   }
 

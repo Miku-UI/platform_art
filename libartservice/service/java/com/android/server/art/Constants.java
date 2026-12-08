@@ -16,6 +16,7 @@
 
 package com.android.server.art;
 
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.content.res.Resources;
@@ -40,9 +41,8 @@ import java.util.Set;
 
 /**
  * A mockable wrapper class for device-specific constants.
- *
- * @hide
  */
+@Hide
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public class Constants {
     private Constants() {}
@@ -50,6 +50,7 @@ public class Constants {
     @GuardedBy("Constants.class") private static volatile Set<String> sWebviewPackageNamesCache;
     @GuardedBy("Constants.class")
     private static volatile Set<String> sPreRebootDexoptSyncForcedPackagesCache;
+    @GuardedBy("Constants.class") private static volatile Boolean sIsVmSupportedCache;
 
     /** Returns the ABI that the device prefers. */
     @NonNull
@@ -143,5 +144,33 @@ public class Constants {
             }
         }
         return sPreRebootDexoptSyncForcedPackagesCache;
+    }
+
+    public static boolean isVmSupported() {
+        if (sIsVmSupportedCache == null) {
+            synchronized (Constants.class) {
+                if (sIsVmSupportedCache == null) {
+                    sIsVmSupportedCache = getIsVmSupported();
+                }
+            }
+        }
+        return sIsVmSupportedCache;
+    }
+
+    private static boolean getIsVmSupported() {
+        String primaryAbi = Constants.getPreferredAbi();
+        if (!primaryAbi.startsWith("arm64") && !primaryAbi.startsWith("x86_64")) {
+            return false;
+        }
+
+        if (!SystemProperties.getBoolean("ro.boot.hypervisor.protected_vm.supported", false)) {
+            return false;
+        }
+
+        if (!new java.io.File("/apex/com.android.virt").exists()) {
+            return false;
+        }
+
+        return true;
     }
 }

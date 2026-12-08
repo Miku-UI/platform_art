@@ -18,10 +18,12 @@ package com.android.ahat.heapdump;
 
 import com.android.ahat.dominators.Dominators;
 import com.android.ahat.progress.Progress;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * A parsed heap dump.
@@ -42,7 +44,7 @@ public class AhatSnapshot implements Diffable<AhatSnapshot> {
 
   private AhatBitmapInstance.BitmapDumpData mBitmapDumpData = null;
   private AhatMessageInstance.MessageDumpData mMessageDumpData = null;
-  private List<List<AhatInstance>> mDuplicateStrings = null;
+  private List<DuplicateStringInfo> mDuplicateStringInfos = null;
   private List<AhatInstance> mActivityLeaks = null;
   private Reachability mRetained;
   private long mUptimeMillis = 0;
@@ -65,7 +67,7 @@ public class AhatSnapshot implements Diffable<AhatSnapshot> {
 
     mBitmapDumpData = AhatBitmapInstance.findBitmapDumpData(mSuperRoot, mInstances);
     mMessageDumpData = AhatMessageInstance.findMessageDumpData(mInstances, progress, mInstances.size());
-    mDuplicateStrings = findDuplicateStrings(mInstances, progress, retained);
+    mDuplicateStringInfos = DuplicateStringInfo.findDuplicateStrings(mInstances, retained);
     mActivityLeaks = findActivityLeaks(mInstances, progress);
 
     for (AhatInstance inst : mInstances) {
@@ -266,12 +268,31 @@ public class AhatSnapshot implements Diffable<AhatSnapshot> {
   }
 
   /**
+   * Returns summary information for duplicate strings in this snapshot.
+   *
+   * @return list of duplicate string infos
+   */
+  public List<DuplicateStringInfo> getDuplicateStringInfos() {
+    return mDuplicateStringInfos;
+  }
+
+  /**
    * Returns the duplicate strings in this snapshot.
    *
    * @return list of duplicate strings
+   * @deprecated Use {@link #getDuplicateStringInfos()} instead.
    */
+  @Deprecated
   public List<List<AhatInstance>> getDuplicateStrings() {
-    return mDuplicateStrings;
+    List<List<AhatInstance>> result = new ArrayList<>();
+    if (mDuplicateStringInfos != null) {
+      for (DuplicateStringInfo info : mDuplicateStringInfos) {
+        if (!info.isPlaceHolder() && info.instances != null) {
+          result.add(info.instances);
+        }
+      }
+    }
+    return result;
   }
 
   /**
@@ -294,35 +315,6 @@ public class AhatSnapshot implements Diffable<AhatSnapshot> {
    */
   public Reachability getRetainedReachability() {
     return mRetained;
-  }
-
-  private static List<List<AhatInstance>> findDuplicateStrings(
-      Instances<AhatInstance> instances, Progress progress, Reachability retained) {
-    progress.start("Analyzing strings", instances.size());
-    Map<String, List<AhatInstance>> strings = new HashMap<>();
-    for (AhatInstance inst : instances) {
-      if (inst.isInstanceOfClass("java.lang.String") && inst.getReachability().notWeakerThan(retained)) {
-        String value = inst.asString();
-        if (value != null) {
-          List<AhatInstance> list = strings.get(value);
-          if (list == null) {
-            list = new ArrayList<>();
-            strings.put(value, list);
-          }
-          list.add(inst);
-        }
-      }
-      progress.advance();
-    }
-    progress.done();
-
-    List<List<AhatInstance>> duplicates = new ArrayList<>();
-    for (List<AhatInstance> list : strings.values()) {
-      if (list.size() > 1) {
-        duplicates.add(list);
-      }
-    }
-    return duplicates;
   }
 
   /**

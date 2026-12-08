@@ -129,17 +129,21 @@ template <typename T, size_t size> class NativeDexCachePairArray {
     return pair.GetObjectForIndex(index);
   }
 
-  void Set(uint32_t index, T* value) {
+  bool TrySet(uint32_t index, T* value) {
     NativeDexCachePair<T> pair(value, index);
-    SetNativePair(entries_, SlotIndex(index), pair);
+    return TrySetNativePair(entries_, SlotIndex(index), pair);
   }
 
   NativeDexCachePair<T> GetNativePair(uint32_t index) REQUIRES_SHARED(Locks::mutator_lock_) {
     return GetNativePair(entries_, SlotIndex(index));
   }
 
-  void SetNativePair(uint32_t index, NativeDexCachePair<T> value) {
-    SetNativePair(entries_, SlotIndex(index), value);
+  bool TrySetNativePair(uint32_t index, NativeDexCachePair<T> value) {
+    return TrySetNativePair(entries_, SlotIndex(index), value);
+  }
+
+  void ForceSetNativePair(uint32_t index, NativeDexCachePair<T> value) {
+    ForceSetNativePair(entries_, SlotIndex(index), value);
   }
 
  private:
@@ -149,12 +153,20 @@ template <typename T, size_t size> class NativeDexCachePairArray {
     return NativeDexCachePair<T>(reinterpret_cast<T*>(value.val), value.key);
   }
 
-  void SetNativePair(std::atomic<NativeDexCachePair<T>>* pair_array,
-                     size_t idx,
-                     NativeDexCachePair<T> pair) {
+  bool TrySetNativePair(std::atomic<NativeDexCachePair<T>>* pair_array,
+                        size_t idx,
+                        NativeDexCachePair<T> pair) {
     auto* array = reinterpret_cast<AtomicPair<uintptr_t>*>(pair_array);
     AtomicPair<uintptr_t> v(pair.index, reinterpret_cast<size_t>(pair.object));
-    AtomicPairStoreRelease(&array[idx], v);
+    return AtomicPairTryStoreRelease(&array[idx], v);
+  }
+
+  void ForceSetNativePair(std::atomic<NativeDexCachePair<T>>* pair_array,
+                          size_t idx,
+                          NativeDexCachePair<T> pair) {
+    auto* array = reinterpret_cast<AtomicPair<uintptr_t>*>(pair_array);
+    AtomicPair<uintptr_t> v(pair.index, reinterpret_cast<size_t>(pair.object));
+    AtomicPairForceStoreRelease(&array[idx], v);
   }
 
   uint32_t SlotIndex(uint32_t index) {
@@ -177,6 +189,11 @@ template <typename T, size_t size> class DexCachePairArray {
 
   void Set(uint32_t index, T* value) REQUIRES_SHARED(Locks::mutator_lock_) {
     SetPair(index, DexCachePair<T>(value, index));
+  }
+
+  bool TrySet(uint32_t index, T* value) REQUIRES_SHARED(Locks::mutator_lock_) {
+    Set(index, value);
+    return true;
   }
 
   DexCachePair<T> GetPair(uint32_t index) {
@@ -279,7 +296,7 @@ class MANAGED DexCache final : public Object {
                 "String dex cache size is not a power of 2.");
 
   // Size of field dex cache. Needs to be a power of 2 for entrypoint assumptions to hold.
-  static constexpr size_t kDexCacheFieldCacheSize = 1024;
+  static constexpr size_t kDexCacheFieldCacheSize = 2;
   static_assert(IsPowerOfTwo(kDexCacheFieldCacheSize),
                 "Field dex cache size is not a power of 2.");
 
@@ -343,12 +360,6 @@ class MANAGED DexCache final : public Object {
   ALWAYS_INLINE void SetResolvedMethod(uint32_t method_idx, ArtMethod* resolved)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
-  ALWAYS_INLINE ArtField* GetResolvedField(uint32_t idx)
-      REQUIRES_SHARED(Locks::mutator_lock_);
-
-  ALWAYS_INLINE void SetResolvedField(uint32_t idx, ArtField* field)
-      REQUIRES_SHARED(Locks::mutator_lock_);
-
   MethodType* GetResolvedMethodType(dex::ProtoIndex proto_idx) REQUIRES_SHARED(Locks::mutator_lock_);
 
   void SetResolvedMethodType(dex::ProtoIndex proto_idx, MethodType* resolved)
@@ -386,7 +397,11 @@ class MANAGED DexCache final : public Object {
 
   void SetClassLoader(ObjPtr<ClassLoader> class_loader) REQUIRES_SHARED(Locks::mutator_lock_);
 
-  EXPORT ObjPtr<ClassLoader> GetClassLoader() REQUIRES_SHARED(Locks::mutator_lock_);
+  template<VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags,
+           ReadBarrierOption kReadBarrierOption = kWithReadBarrier>
+  ObjPtr<ClassLoader> GetClassLoader() REQUIRES_SHARED(Locks::mutator_lock_);
+
+  bool IsBootClassPathCache() REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Visit native gc-roots in the arrays for which 'should_visit' returns true
   template <VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags,
@@ -394,11 +409,7 @@ class MANAGED DexCache final : public Object {
             typename Visitor,
             typename ShouldVisitVisitor>
   void VisitNativeRoots(const Visitor& visitor, const ShouldVisitVisitor& should_visit)
-      REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::heap_bitmap_lock_);
-
-  // Sets null to dex cache array fields which were allocated with the startup
-  // allocator.
-  void UnlinkStartupCaches() REQUIRES_SHARED(Locks::mutator_lock_);
+      REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_);
 
   // Returns whether we should allocate a full array given the number of elements.
   // Note: update the image version in image.cc if changing this method.
@@ -422,10 +433,10 @@ class MANAGED DexCache final : public Object {
   static constexpr MemberOffset getter_setter ##Offset() { \
     return OFFSET_OF_OBJECT_MEMBER(DexCache, name); \
   } \
-  array_kind* Allocate ##getter_setter(bool startup = false) \
+  array_kind* Allocate ##getter_setter() \
       REQUIRES_SHARED(Locks::mutator_lock_) { \
     return reinterpret_cast<array_kind*>(AllocArray<type>( \
-        getter_setter ##Offset(), GetDexFile()->ids(), alloc_kind, startup)); \
+        getter_setter ##Offset(), GetDexFile()->ids(), alloc_kind)); \
   } \
   template<VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags> \
   size_t Num ##getter_setter() REQUIRES_SHARED(Locks::mutator_lock_) { \
@@ -486,22 +497,16 @@ class MANAGED DexCache final : public Object {
       auto* pairs = Get ##getter_setter(); \
       if (pairs == nullptr) { \
         bool should_allocate_full_array = ShouldAllocateFullArray(GetDexFile()->ids(), pair_size); \
-        if (ShouldAllocateFullArrayAtStartup() || should_allocate_full_array) { \
-          array = Allocate ##getter_setter ##Array(!should_allocate_full_array); \
+        if (should_allocate_full_array) { \
+          array = Allocate ##getter_setter ##Array(); \
           array->Set(index, resolved); \
         } else { \
           pairs = Allocate ##getter_setter(); \
-          pairs->Set(index, resolved); \
+          pairs->TrySet(index, resolved); \
         } \
       } else { \
-        pairs->Set(index, resolved); \
+        pairs->TrySet(index, resolved); \
       } \
-    } \
-  } \
-  void Unlink ##getter_setter ##ArrayIfStartup() \
-      REQUIRES_SHARED(Locks::mutator_lock_) { \
-    if (!ShouldAllocateFullArray(GetDexFile()->ids(), pair_size)) { \
-      Set ##getter_setter ##Array(nullptr) ; \
     } \
   }
 
@@ -511,17 +516,6 @@ class MANAGED DexCache final : public Object {
                GcRoot<CallSite>,
                NumCallSiteIds,
                LinearAllocKind::kGCRootArray)
-
-  DEFINE_DUAL_CACHE(resolved_fields_,
-                    NativeDexCachePair,
-                    ResolvedFields,
-                    ArtField,
-                    kDexCacheFieldCacheSize,
-                    LinearAllocKind::kNoGCRoots,
-                    NativeArray<ArtField>,
-                    ArtField*,
-                    NumFieldIds,
-                    LinearAllocKind::kNoGCRoots)
 
   DEFINE_DUAL_CACHE(resolved_method_types_,
                     DexCachePair,
@@ -572,7 +566,7 @@ class MANAGED DexCache final : public Object {
  private:
   // Allocate new array in linear alloc and save it in the given fields.
   template<typename T>
-  T* AllocArray(MemberOffset obj_offset, size_t num, LinearAllocKind kind, bool startup = false)
+  T* AllocArray(MemberOffset obj_offset, size_t num, LinearAllocKind kind)
      REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Visit instance fields of the dex cache as well as its associated arrays.
@@ -583,18 +577,13 @@ class MANAGED DexCache final : public Object {
   void VisitReferences(ObjPtr<Class> klass, const Visitor& visitor)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::heap_bitmap_lock_);
 
-  // Returns whether we should allocate a full array given the current state of
-  // the runtime and oat files.
-  bool ShouldAllocateFullArrayAtStartup() REQUIRES_SHARED(Locks::mutator_lock_);
+
 
   HeapReference<ClassLoader> class_loader_;
   HeapReference<String> location_;
 
   uint64_t dex_file_;                     // const DexFile*
-                                          //
   uint64_t resolved_call_sites_;          // Array of call sites
-  uint64_t resolved_fields_;              // NativeDexCacheArray holding ArtField's
-  uint64_t resolved_fields_array_;        // Array of ArtField's.
   uint64_t resolved_method_types_;        // DexCacheArray holding mirror::MethodType's
   uint64_t resolved_method_types_array_;  // Array of mirror::MethodType's
   uint64_t resolved_methods_;             // NativeDexCacheArray holding ArtMethod's

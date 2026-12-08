@@ -33,6 +33,7 @@
 #include "mirror/proxy.h"
 #include "nativehelper/scoped_local_ref.h"
 #include "oat/oat_file.h"
+#include "reflection.h"
 #include "scoped_thread_state_change.h"
 #include "stack.h"
 #include "thread-inl.h"
@@ -223,14 +224,15 @@ static std::optional<Domain> DetermineDomainForApexLocation(const std::string& d
   return std::nullopt;
 }
 
-static Domain DetermineDomainFromDexLocation(const std::string& dex_location,
+static Domain DetermineDomainFromDexLocation(const DexLocation& dex_location,
                                              ObjPtr<mirror::ClassLoader> class_loader) {
-  if (std::optional<Domain> dex_domain = DetermineDomainForApexLocation(dex_location);
+  if (std::optional<Domain> dex_domain = DetermineDomainForApexLocation(dex_location.ToString());
       dex_domain.has_value()) {
     return dex_domain.value();
   }
 
-  if (LocationIsOnSystemFramework(dex_location) || LocationIsOnSystemExtFramework(dex_location)) {
+  if (LocationIsOnSystemFramework(dex_location.ToString()) ||
+      LocationIsOnSystemExtFramework(dex_location.ToString())) {
     return Domain::kPlatform;
   }
 
@@ -316,14 +318,21 @@ bool EnableHiddenapiPlatformEnforcement() {
     return false;
   }
 #ifdef ART_TARGET_ANDROID
+  // If the feature is enabled then it will only take effect if the platform API
+  // level is 38 or higher.
   static bool res = []() {
     int device_api_level = android_get_device_api_level();
     char codename[PROP_VALUE_MAX];
     __system_property_get("ro.build.version.codename", codename);
-    return device_api_level >= 37 || (device_api_level == 36 && strcmp(codename, "REL") != 0);
+    return device_api_level >= 38 || (device_api_level == 37 && strcmp(codename, "REL") != 0);
   }();
   return res;
 #else
+  // On host this applies to both the current release and prebuilt SDKs for
+  // platforms going back to S. Enable it regardless of the targeted API level,
+  // which is safe for dexpreopt because the effect of a hiddenapi access denial
+  // is only that the API signature is left unlinked until runtime, where it
+  // would be allowed on older platforms.
   return true;
 #endif
 }
@@ -337,7 +346,8 @@ static bool EnableNativeCallerCheckForApp() {
 }
 
 template <typename T>
-bool ShouldDenyJniAccessToMember(T* member,
+bool ShouldDenyJniAccessToMember(Handle<mirror::Class> declaring_class,
+                                 T* member,
                                  Thread* self,
                                  AccessMethod access_kind,
                                  void* native_caller_addr) {
@@ -382,6 +392,7 @@ bool ShouldDenyJniAccessToMember(T* member,
     AccessMethod check_only_method =
         IsCheckOnlyMethod(access_kind) ? access_kind : AccessMethod::kCheckWithPolicy;
     if (ShouldDenyAccessToMember(
+            declaring_class,
             member,
             [&ctx]() REQUIRES_SHARED(Locks::mutator_lock_) {
               AccessContext& context = ctx.GetJavaCallerContext();
@@ -412,6 +423,7 @@ bool ShouldDenyJniAccessToMember(T* member,
 
   // Standard code path for the hiddenapi check.
   return ShouldDenyAccessToMember(
+      declaring_class,
       member,
       [&ctx]() REQUIRES_SHARED(Locks::mutator_lock_) {
         if (com::android::art::flags::hiddenapi_jni_api_callers()) {
@@ -469,11 +481,13 @@ bool ShouldDenyJniAccessToMember(T* member,
       access_kind);
 }
 
-template bool ShouldDenyJniAccessToMember<ArtField>(ArtField* member,
+template bool ShouldDenyJniAccessToMember<ArtField>(Handle<mirror::Class> declaring_class,
+                                                    ArtField* member,
                                                     Thread* self,
                                                     AccessMethod access_kind,
                                                     void* native_caller_addr);
-template bool ShouldDenyJniAccessToMember<ArtMethod>(ArtMethod* member,
+template bool ShouldDenyJniAccessToMember<ArtMethod>(Handle<mirror::Class> declaring_class,
+                                                     ArtMethod* member,
                                                      Thread* self,
                                                      AccessMethod access_kind,
                                                      void* native_caller_addr);
@@ -575,63 +589,88 @@ enum AccessContextFlags {
   kAccessDenied = 1 << 1,
 };
 
-MemberSignature::MemberSignature(ArtField* field) {
+MemberSignature::MemberSignature(Handle<mirror::Class> declaring_class, ArtField* field)
+    : type_signature_sig_(Signature::NoSignature()) {
   // Note: `ArtField::GetDeclaringClassDescriptor()` does not support proxy classes.
-  class_name_ = field->GetDeclaringClass()->GetDescriptor(&tmp_);
-  member_name_ = field->GetNameView();
-  type_signature_ = field->GetTypeDescriptorView();
+  class_name_ = declaring_class->GetDescriptor(&tmp_);
+  member_name_ = field->GetNameView(declaring_class.Get());
+  type_signature_str_ = field->GetTypeDescriptorView(declaring_class.Get());
   type_ = kField;
 }
 
-MemberSignature::MemberSignature(ArtMethod* method) {
+MemberSignature::MemberSignature([[maybe_unused]] Handle<mirror::Class> declaring_class,
+                                 ArtMethod* method)
+    : type_signature_sig_(method->GetSignature()) {
   DCHECK(method == method->GetInterfaceMethodIfProxy(kRuntimePointerSize))
       << "Caller should have replaced proxy method with interface method";
   class_name_ = method->GetDeclaringClassDescriptorView();
   member_name_ = method->GetNameView();
-  type_signature_ = method->GetSignature().ToString();
   type_ = kMethod;
 }
 
-MemberSignature::MemberSignature(const ClassAccessor::Field& field) {
+MemberSignature::MemberSignature(const ClassAccessor::Field& field)
+    : type_signature_sig_(Signature::NoSignature()) {
   const DexFile& dex_file = field.GetDexFile();
   const dex::FieldId& field_id = dex_file.GetFieldId(field.GetIndex());
-  class_name_ = dex_file.GetFieldDeclaringClassDescriptor(field_id);
-  member_name_ = dex_file.GetFieldName(field_id);
-  type_signature_ = dex_file.GetFieldTypeDescriptor(field_id);
+  class_name_ = dex_file.GetFieldDeclaringClassDescriptorView(field_id);
+  member_name_ = dex_file.GetFieldNameView(field_id);
+  type_signature_str_ = dex_file.GetFieldTypeDescriptorView(field_id);
   type_ = kField;
 }
 
-MemberSignature::MemberSignature(const ClassAccessor::Method& method) {
+MemberSignature::MemberSignature(const ClassAccessor::Method& method)
+    : type_signature_sig_(method.GetDexFile().GetMethodSignature(
+          method.GetDexFile().GetMethodId(method.GetIndex()))) {
   const DexFile& dex_file = method.GetDexFile();
   const dex::MethodId& method_id = dex_file.GetMethodId(method.GetIndex());
-  class_name_ = dex_file.GetMethodDeclaringClassDescriptor(method_id);
-  member_name_ = dex_file.GetMethodName(method_id);
-  type_signature_ = dex_file.GetMethodSignature(method_id).ToString();
+  class_name_ = dex_file.GetMethodDeclaringClassDescriptorView(method_id);
+  member_name_ = dex_file.GetMethodNameView(method_id);
   type_ = kMethod;
 }
 
-inline std::vector<const char*> MemberSignature::GetSignatureParts() const {
-  if (type_ == kField) {
-    return {class_name_.c_str(), "->", member_name_.c_str(), ":", type_signature_.c_str()};
-  } else {
-    DCHECK_EQ(type_, kMethod);
-    return {class_name_.c_str(), "->", member_name_.c_str(), type_signature_.c_str()};
-  }
-}
-
 bool MemberSignature::DoesPrefixMatch(const std::string& prefix) const {
-  size_t pos = 0;
-  for (const char* part : GetSignatureParts()) {
-    size_t count = std::min(prefix.length() - pos, strlen(part));
-    if (prefix.compare(pos, count, part, 0, count) == 0) {
-      pos += count;
-    } else {
+  std::string_view sv(prefix);
+
+  // 1. Match class name.
+  if (class_name_.starts_with(sv)) {
+    return true;
+  }
+  if (!sv.starts_with(class_name_)) {
+    return false;
+  }
+  sv.remove_prefix(class_name_.length());
+
+  // 2. Match the member separator "->".
+  std::string_view separator = "->";
+  if (separator.starts_with(sv)) {
+    return true;
+  }
+  if (!sv.starts_with(separator)) {
+    return false;
+  }
+  sv.remove_prefix(separator.length());
+
+  // 3. Match member name.
+  if (member_name_.starts_with(sv)) {
+    return true;
+  }
+  if (!sv.starts_with(member_name_)) {
+    return false;
+  }
+  sv.remove_prefix(member_name_.length());
+
+  // 4. Match the type signature part.
+  if (type_ == kField) {
+    // Fields are formatted as "class_name->field_name:field_type".
+    if (!sv.starts_with(":")) {
       return false;
     }
+    sv.remove_prefix(1);
+    return type_signature_str_.starts_with(sv);
+  } else {
+    // Methods are formatted as "class_name->method_name(parameter_types)return_type".
+    return type_signature_sig_.StartsWith(sv);
   }
-  // We have a complete match if all parts match (we exit the loop without
-  // returning) AND we've matched the whole prefix.
-  return pos == prefix.length();
 }
 
 bool MemberSignature::DoesPrefixMatchAny(const std::vector<std::string>& exemptions) {
@@ -644,8 +683,11 @@ bool MemberSignature::DoesPrefixMatchAny(const std::vector<std::string>& exempti
 }
 
 void MemberSignature::Dump(std::ostream& os) const {
-  for (const char* part : GetSignatureParts()) {
-    os << part;
+  os << class_name_ << "->" << member_name_;
+  if (type_ == kField) {
+    os << ":" << type_signature_str_;
+  } else {
+    os << type_signature_sig_;
   }
 }
 
@@ -683,12 +725,27 @@ void MemberSignature::LogAccessToLogcat(AccessMethod access_method,
 }
 
 bool MemberSignature::Equals(const MemberSignature& other) {
-  return type_ == other.type_ && class_name_ == other.class_name_ &&
-         member_name_ == other.member_name_ && type_signature_ == other.type_signature_;
+  if (type_ != other.type_ ||
+      class_name_ != other.class_name_ ||
+      member_name_ != other.member_name_) {
+    return false;
+  }
+  if (type_ == kField) {
+    return type_signature_str_ == other.type_signature_str_;
+  } else {
+    return type_signature_sig_ == other.type_signature_sig_;
+  }
 }
 
 bool MemberSignature::MemberNameAndTypeMatch(const MemberSignature& other) {
-  return member_name_ == other.member_name_ && type_signature_ == other.type_signature_;
+  if (type_ != other.type_ || member_name_ != other.member_name_) {
+    return false;
+  }
+  if (type_ == kField) {
+    return type_signature_str_ == other.type_signature_str_;
+  } else {
+    return type_signature_sig_ == other.type_signature_sig_;
+  }
 }
 
 void MemberSignature::LogAccessToEventLog(uint32_t sampled_value,
@@ -754,10 +811,11 @@ void MemberSignature::NotifyHiddenApiListener(AccessMethod access_method) {
     ScopedObjectAccess soa(Thread::Current());
     StackHandleScope<2u> hs(soa.Self());
 
+    ObjPtr<mirror::Class> vm_runtime = WellKnownClasses::dalvik_system_VMRuntime.Get();
     ArtField* consumer_field = WellKnownClasses::dalvik_system_VMRuntime_nonSdkApiUsageConsumer;
     DCHECK(WellKnownClasses::dalvik_system_VMRuntime->IsInitialized());
     Handle<mirror::Object> consumer_object =
-        hs.NewHandle(consumer_field->GetObject(consumer_field->GetDeclaringClass()));
+        hs.NewHandle(consumer_field->GetObject(vm_runtime, vm_runtime));
 
     // If the consumer is non-null, we call back to it to let it know that we
     // have encountered an API that's in one of our lists.
@@ -796,11 +854,15 @@ static ALWAYS_INLINE void MaybeUpdateAccessFlags(Runtime* runtime, T* member, ui
   }
 }
 
-static ALWAYS_INLINE uint32_t GetMemberDexIndex(ArtField* field) {
-  return field->GetDexFieldIndex();
+static ALWAYS_INLINE uint32_t GetMemberDexIndex(ObjPtr<mirror::Class> declaring_class,
+                                                ArtField* field)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  return field->GetDexFieldIndex(declaring_class);
 }
 
-static ALWAYS_INLINE uint32_t GetMemberDexIndex(ArtMethod* method)
+static ALWAYS_INLINE uint32_t
+GetMemberDexIndex(ObjPtr<mirror::Class> declaring_class ATTRIBUTE_UNUSED,
+                  ArtMethod* method)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   // Use the non-obsolete method to avoid DexFile mismatch between
   // the method index and the declaring class.
@@ -822,15 +884,13 @@ static void VisitMembers(const DexFile& dex_file,
 }
 
 template <typename T>
-uint32_t GetDexFlags(T* member) REQUIRES_SHARED(Locks::mutator_lock_) {
+uint32_t GetDexFlags(Handle<mirror::Class> declaring_class, T* member)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
   static_assert(std::is_same<T, ArtField>::value || std::is_same<T, ArtMethod>::value);
   constexpr bool kMemberIsField = std::is_same<T, ArtField>::value;
   using AccessorType = typename std::conditional<std::is_same<T, ArtField>::value,
                                                  ClassAccessor::Field,
                                                  ClassAccessor::Method>::type;
-
-  ObjPtr<mirror::Class> declaring_class = member->GetDeclaringClass();
-  DCHECK(!declaring_class.IsNull()) << "Attempting to access a runtime method";
 
   ApiList flags = ApiList::Invalid();
 
@@ -851,7 +911,7 @@ uint32_t GetDexFlags(T* member) REQUIRES_SHARED(Locks::mutator_lock_) {
           << "Interface methods should be inspected instead of proxy class methods";
       flags = ApiList::Unsupported();
     } else {
-      uint32_t member_index = GetMemberDexIndex(member);
+      uint32_t member_index = GetMemberDexIndex(declaring_class.Get(), member);
       auto fn_visit = [&](const AccessorType& dex_member) {
         if (dex_member.GetIndex() == member_index) {
           flags = ApiList::FromDexFlags(dex_member.GetHiddenapiFlags());
@@ -869,7 +929,7 @@ uint32_t GetDexFlags(T* member) REQUIRES_SHARED(Locks::mutator_lock_) {
     uint16_t class_def_idx = ext->GetPreRedefineClassDefIndex();
     DCHECK_NE(class_def_idx, DexFile::kDexNoIndex16);
     const dex::ClassDef& original_class_def = original_dex->GetClassDef(class_def_idx);
-    MemberSignature member_signature(member);
+    MemberSignature member_signature(declaring_class, member);
     auto fn_visit = [&](const AccessorType& dex_member) {
       MemberSignature cur_signature(dex_member);
       if (member_signature.MemberNameAndTypeMatch(cur_signature)) {
@@ -881,12 +941,13 @@ uint32_t GetDexFlags(T* member) REQUIRES_SHARED(Locks::mutator_lock_) {
   }
 
   CHECK(flags.IsValid()) << "Could not find hiddenapi flags for "
-                         << Dumpable<MemberSignature>(MemberSignature(member));
+                         << Dumpable<MemberSignature>(MemberSignature(declaring_class, member));
   return flags.GetDexFlags();
 }
 
 template <typename T>
-bool HandleCorePlatformApiViolation(T* member,
+bool HandleCorePlatformApiViolation(Handle<mirror::Class> declaring_class,
+                                    T* member,
                                     ApiList api_list,
                                     uint32_t runtime_flags,
                                     const AccessContext& caller_context,
@@ -905,7 +966,7 @@ bool HandleCorePlatformApiViolation(T* member,
   if (access_method != AccessMethod::kCheckWithPolicy) {
     LOG(policy == EnforcementPolicy::kEnabled ? ERROR : WARNING)
         << "hiddenapi: Core platform API violation: "
-        << Dumpable<MemberSignature>(MemberSignature(member))
+        << Dumpable<MemberSignature>(MemberSignature(declaring_class, member))
         << " (runtime_flags=" << FormatHiddenApiRuntimeFlags(runtime_flags)
         << ", domain=" << callee_context.GetDomain() << ", api=" << api_list << ") from "
         << caller_context << " (domain=" << caller_context.GetDomain() << ")"
@@ -923,7 +984,8 @@ bool HandleCorePlatformApiViolation(T* member,
 }
 
 template <typename T>
-bool ShouldDenyAccessToMemberImpl(T* member,
+bool ShouldDenyAccessToMemberImpl(Handle<mirror::Class> declaring_class,
+                                  T* member,
                                   ApiList api_list,
                                   uint32_t runtime_flags,
                                   const AccessContext& caller_context,
@@ -938,7 +1000,7 @@ bool ShouldDenyAccessToMemberImpl(T* member,
   DCHECK(hiddenApiPolicy != EnforcementPolicy::kDisabled)
       << "Should never enter this function when access checks are completely disabled";
 
-  MemberSignature member_signature(member);
+  MemberSignature member_signature(declaring_class, member);
 
   // Check for an exemption first. Exempted APIs are treated as SDK.
   if (member_signature.DoesPrefixMatchAny(runtime->GetHiddenApiExemptions())) {
@@ -1015,29 +1077,33 @@ bool ShouldDenyAccessToMemberImpl(T* member,
 }
 
 // Need to instantiate these.
-template uint32_t GetDexFlags<ArtField>(ArtField* member);
-template uint32_t GetDexFlags<ArtMethod>(ArtMethod* member);
-template bool HandleCorePlatformApiViolation(ArtField* member,
+template uint32_t GetDexFlags<ArtField>(Handle<mirror::Class> declaring_class, ArtField* member);
+template uint32_t GetDexFlags<ArtMethod>(Handle<mirror::Class> declaring_class, ArtMethod* member);
+template bool HandleCorePlatformApiViolation(Handle<mirror::Class> declaring_class,
+                                             ArtField* member,
                                              ApiList api_list,
                                              uint32_t runtime_flags,
                                              const AccessContext& caller_context,
                                              const AccessContext& callee_context,
                                              AccessMethod access_method,
                                              EnforcementPolicy policy);
-template bool HandleCorePlatformApiViolation(ArtMethod* member,
+template bool HandleCorePlatformApiViolation(Handle<mirror::Class> declaring_class,
+                                             ArtMethod* member,
                                              ApiList api_list,
                                              uint32_t runtime_flags,
                                              const AccessContext& caller_context,
                                              const AccessContext& callee_context,
                                              AccessMethod access_method,
                                              EnforcementPolicy policy);
-template bool ShouldDenyAccessToMemberImpl<ArtField>(ArtField* member,
+template bool ShouldDenyAccessToMemberImpl<ArtField>(Handle<mirror::Class> declaring_class,
+                                                     ArtField* member,
                                                      ApiList api_list,
                                                      uint32_t runtime_flags,
                                                      const AccessContext& caller_context,
                                                      const AccessContext& callee_context,
                                                      AccessMethod access_method);
-template bool ShouldDenyAccessToMemberImpl<ArtMethod>(ArtMethod* member,
+template bool ShouldDenyAccessToMemberImpl<ArtMethod>(Handle<mirror::Class> declaring_class,
+                                                      ArtMethod* member,
                                                       ApiList api_list,
                                                       uint32_t runtime_flags,
                                                       const AccessContext& caller_context,
@@ -1047,7 +1113,8 @@ template bool ShouldDenyAccessToMemberImpl<ArtMethod>(ArtMethod* member,
 }  // namespace detail
 
 template <typename T>
-bool ShouldDenyAccessToMember(T* member,
+bool ShouldDenyAccessToMember(Handle<mirror::Class> declaring_class,
+                              T* member,
                               const std::function<AccessContext()>& fn_get_access_context,
                               AccessMethod access_method) {
   DCHECK(member != nullptr);
@@ -1063,8 +1130,8 @@ bool ShouldDenyAccessToMember(T* member,
   // The check only applies to boot classpaths dex files.
   Runtime* runtime = Runtime::Current();
   if (UNLIKELY(runtime->IsAotCompiler())) {
-    if (member->GetDeclaringClass()->IsBootStrapClassLoaded() &&
-        runtime->GetClassLinker()->DenyAccessBasedOnPublicSdk(member)) {
+    if (declaring_class->IsBootStrapClassLoaded() &&
+        runtime->GetClassLinker()->DenyAccessBasedOnPublicSdk(declaring_class.Get(), member)) {
       return true;
     }
   }
@@ -1085,7 +1152,7 @@ bool ShouldDenyAccessToMember(T* member,
   // should not be called on every individual access.
   const AccessContext caller_context = fn_get_access_context();
   caller_context.GetClass().AssertValid();
-  const AccessContext callee_context(member->GetDeclaringClass());
+  const AccessContext callee_context(declaring_class.Get());
 
   // Non-boot classpath callers should have exited early.
   DCHECK(!callee_context.IsApplicationDomain());
@@ -1097,6 +1164,7 @@ bool ShouldDenyAccessToMember(T* member,
 
   // Check if this is platform accessing core platform. We may warn if `member` is
   // not part of core platform API.
+  StackHandleScope<1u> hs(Thread::Current());
   switch (caller_context.GetDomain()) {
     case Domain::kApplication: {
       DCHECK(!callee_context.IsApplicationDomain());
@@ -1108,17 +1176,24 @@ bool ShouldDenyAccessToMember(T* member,
       }
 
       // If this is a proxy method, look at the interface method instead.
-      member = detail::GetInterfaceMemberIfProxy(member);
+      auto pair = detail::GetInterfaceMemberIfProxy(declaring_class.Get(), member);
+      member = pair.second;
+      declaring_class = hs.NewHandle(pair.first);
 
       // Decode hidden API access flags from the dex file.
       // This is an O(N) operation scaling with the number of fields/methods
       // in the class. Only do this on slow path and only do it once.
-      ApiList api_list = ApiList::FromDexFlags(detail::GetDexFlags(member));
+      ApiList api_list = ApiList::FromDexFlags(detail::GetDexFlags(declaring_class, member));
       DCHECK(api_list.IsValid());
 
       // Member is hidden and caller is not exempted. Enter slow path.
-      return detail::ShouldDenyAccessToMemberImpl(
-          member, api_list, runtime_flags, caller_context, callee_context, access_method);
+      return detail::ShouldDenyAccessToMemberImpl(declaring_class,
+                                                  member,
+                                                  api_list,
+                                                  runtime_flags,
+                                                  caller_context,
+                                                  callee_context,
+                                                  access_method);
     }
 
     case Domain::kPlatform: {
@@ -1136,11 +1211,13 @@ bool ShouldDenyAccessToMember(T* member,
       }
 
       // If this is a proxy method, look at the interface method instead.
-      member = detail::GetInterfaceMemberIfProxy(member);
+      auto pair = detail::GetInterfaceMemberIfProxy(declaring_class.Get(), member);
+      member = pair.second;
+      declaring_class = hs.NewHandle(pair.first);
 
       // Decode hidden API access flags from the dex file. This is a slow path,
       // like in the kApplication case above.
-      ApiList api_list = ApiList::FromDexFlags(detail::GetDexFlags(member));
+      ApiList api_list = ApiList::FromDexFlags(detail::GetDexFlags(declaring_class, member));
       DCHECK(api_list.IsValid());
 
       // Max target SDK versions don't matter for platform callers, but they may
@@ -1156,7 +1233,7 @@ bool ShouldDenyAccessToMember(T* member,
 
       // Check for exemptions.
       // TODO(b/377676642): Fix API annotations and delete this.
-      detail::MemberSignature member_signature(member);
+      detail::MemberSignature member_signature(declaring_class, member);
       if (member_signature.DoesPrefixMatchAny(kCorePlatformApiExemptions)) {
         // Avoid re-examining the exemption list next time.
         detail::MaybeUpdateAccessFlags(runtime, member, kAccCorePlatformApi);
@@ -1166,8 +1243,14 @@ bool ShouldDenyAccessToMember(T* member,
       // Access checks are not disabled, report the violation.
       // This may also add kAccCorePlatformApi to the access flags of `member`
       // so as to not warn again on next access.
-      return detail::HandleCorePlatformApiViolation(
-          member, api_list, runtime_flags, caller_context, callee_context, access_method, policy);
+      return detail::HandleCorePlatformApiViolation(declaring_class,
+                                                    member,
+                                                    api_list,
+                                                    runtime_flags,
+                                                    caller_context,
+                                                    callee_context,
+                                                    access_method,
+                                                    policy);
     }
 
     case Domain::kCorePlatform: {
@@ -1179,10 +1262,12 @@ bool ShouldDenyAccessToMember(T* member,
 
 // Need to instantiate these.
 template bool ShouldDenyAccessToMember<ArtField>(
+    Handle<mirror::Class> declaring_class,
     ArtField* member,
     const std::function<AccessContext()>& fn_get_access_context,
     AccessMethod access_method);
 template bool ShouldDenyAccessToMember<ArtMethod>(
+    Handle<mirror::Class> declaring_class,
     ArtMethod* member,
     const std::function<AccessContext()>& fn_get_access_context,
     AccessMethod access_method);

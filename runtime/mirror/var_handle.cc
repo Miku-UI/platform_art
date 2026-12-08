@@ -22,17 +22,22 @@
 #include "array-inl.h"
 #include "art_field-inl.h"
 #include "base/casts.h"
+#include "base/offsets.h"
 #include "class-inl.h"
 #include "class_linker.h"
 #include "class_root-inl.h"
+#include "com_android_art_flags.h"
 #include "common_throws.h"
+#include "gc/verify_object.h"
 #include "intrinsics_enum.h"
 #include "jni/jni_internal.h"
 #include "jvalue-inl.h"
 #include "method_handles-inl.h"
 #include "method_type-inl.h"
+#include "mirror/object.h"
 #include "obj_ptr-inl.h"
 #include "object_array-alloc-inl.h"
+#include "read_barrier_option.h"
 #include "well_known_classes.h"
 
 namespace art HIDDEN {
@@ -892,6 +897,46 @@ bool FieldAccessor<T>::Dispatch(VarHandle::AccessMode access_mode,
   return true;
 }
 
+namespace {
+  bool AreValueObjectsAndEqual(ObjPtr<Object> lhs, ObjPtr<Object> rhs)
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    DCHECK(lhs != nullptr || rhs != nullptr);
+    if (lhs == nullptr || rhs == nullptr) {
+      return false;
+    }
+    return lhs->IsValueObject() &&
+        lhs->GetClass() == rhs->GetClass() &&
+        Object::CompareStatewise(lhs, rhs);
+  }
+
+  // On success returns original `expected_value` and not the one observed at `obj.field_offset`.
+  // On Java level they are undistinguishable, but that will simplify checks here in runtime code.
+  template<bool kTransactionActive>
+  ObjPtr<Object> CompareAndExchangeValueObjects(ObjPtr<Object> obj,
+                                                MemberOffset field_offset,
+                                                ObjPtr<Object> expected_value,
+                                                ObjPtr<Object> desired_value)
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    DCHECK(com::android::art::flags::value_classes());
+    DCHECK(expected_value != nullptr);
+    DCHECK(expected_value->IsValueObject()) << expected_value->GetClass()->PrettyDescriptor();
+    ObjPtr<Object> original_expected_value = expected_value;
+    ObjPtr<Object> witness_value;
+    while (true) {
+      witness_value = obj->CompareAndExchangeFieldObject<kTransactionActive>(field_offset,
+                                                                             expected_value,
+                                                                             desired_value);
+      if (witness_value == expected_value) {
+        return original_expected_value;
+      }
+      if (!AreValueObjectsAndEqual(witness_value, expected_value)) {
+        return witness_value;
+      }
+      expected_value = witness_value;
+    }
+  }
+}  // namespace
+
 // Dispatch implementation for reference fields.
 template <>
 bool FieldAccessor<ObjPtr<Object>>::Dispatch(VarHandle::AccessMode access_mode,
@@ -940,17 +985,37 @@ bool FieldAccessor<ObjPtr<Object>>::Dispatch(VarHandle::AccessMode access_mode,
       ObjPtr<Object> desired_value = ValueGetter<ObjPtr<Object>>::Get(getter);
       bool cas_result;
       if (Runtime::Current()->IsActiveTransaction()) {
-        cas_result = obj->CasFieldObject<kTransactionActive>(field_offset,
-                                                             expected_value,
-                                                             desired_value,
-                                                             CASMode::kStrong,
-                                                             std::memory_order_seq_cst);
-      } else {
-        cas_result = obj->CasFieldObject<kTransactionInactive>(field_offset,
+        if (expected_value == nullptr ||
+            !(com::android::art::flags::value_classes() && expected_value->IsValueObject())) {
+          cas_result = obj->CasFieldObject<kTransactionActive>(field_offset,
                                                                expected_value,
                                                                desired_value,
                                                                CASMode::kStrong,
                                                                std::memory_order_seq_cst);
+        } else {
+          ObjPtr<Object> witness =
+              CompareAndExchangeValueObjects<kTransactionActive>(obj,
+                                                                 field_offset,
+                                                                 expected_value,
+                                                                 desired_value);
+          cas_result = witness == expected_value;
+        }
+      } else {
+        if (expected_value == nullptr ||
+            !(com::android::art::flags::value_classes() && expected_value->IsValueObject())) {
+          cas_result = obj->CasFieldObject<kTransactionInactive>(field_offset,
+                                                                 expected_value,
+                                                                 desired_value,
+                                                                 CASMode::kStrong,
+                                                                 std::memory_order_seq_cst);
+        } else {
+          ObjPtr<Object> witness =
+              CompareAndExchangeValueObjects<kTransactionInactive>(obj,
+                                                                   field_offset,
+                                                                   expected_value,
+                                                                   desired_value);
+          cas_result = witness == expected_value;
+        }
       }
       StoreResult(static_cast<uint8_t>(cas_result), result);
       break;
@@ -963,6 +1028,21 @@ bool FieldAccessor<ObjPtr<Object>>::Dispatch(VarHandle::AccessMode access_mode,
       ObjPtr<Object> expected_value = ValueGetter<ObjPtr<Object>>::Get(getter);
       ObjPtr<Object> desired_value = ValueGetter<ObjPtr<Object>>::Get(getter);
       bool cas_result;
+      if (com::android::art::flags::value_classes() &&
+          expected_value != nullptr &&
+          expected_value->IsValueObject()) {
+        Object* actual_value =
+            obj->GetFieldObject<Object,
+                                kDefaultVerifyFlags,
+                                kWithReadBarrier,
+                                /*kIsVolatile=*/ true>(field_offset);
+        if (actual_value != expected_value &&
+            actual_value != nullptr &&
+            actual_value->GetClass() == expected_value->GetClass() &&
+            Object::CompareStatewise(actual_value, expected_value)) {
+          expected_value = actual_value;
+        }
+      }
       if (Runtime::Current()->IsActiveTransaction()) {
         cas_result = obj->CasFieldObject<kTransactionActive>(field_offset,
                                                              expected_value,
@@ -988,13 +1068,29 @@ bool FieldAccessor<ObjPtr<Object>>::Dispatch(VarHandle::AccessMode access_mode,
       ObjPtr<Object> desired_value = ValueGetter<ObjPtr<Object>>::Get(getter);
       ObjPtr<Object> witness_value;
       if (Runtime::Current()->IsActiveTransaction()) {
-        witness_value = obj->CompareAndExchangeFieldObject<kTransactionActive>(field_offset,
-                                                                               expected_value,
-                                                                               desired_value);
-      } else {
-        witness_value = obj->CompareAndExchangeFieldObject<kTransactionInactive>(field_offset,
+        if (expected_value == nullptr ||
+            !(com::android::art::flags::value_classes() && expected_value->IsValueObject())) {
+          witness_value = obj->CompareAndExchangeFieldObject<kTransactionActive>(field_offset,
                                                                                  expected_value,
                                                                                  desired_value);
+        } else {
+          witness_value = CompareAndExchangeValueObjects<kTransactionActive>(obj,
+                                                                             field_offset,
+                                                                             expected_value,
+                                                                             desired_value);
+        }
+      } else {
+        if (expected_value == nullptr ||
+            !(com::android::art::flags::value_classes() && expected_value->IsValueObject())) {
+          witness_value = obj->CompareAndExchangeFieldObject<kTransactionInactive>(field_offset,
+                                                                                   expected_value,
+                                                                                   desired_value);
+        } else {
+          witness_value = CompareAndExchangeValueObjects<kTransactionInactive>(obj,
+                                                                               field_offset,
+                                                                               expected_value,
+                                                                               desired_value);
+        }
       }
       StoreResult(witness_value, result);
       break;
@@ -1674,7 +1770,7 @@ bool FieldVarHandle::Access(AccessMode access_mode,
   if (field->IsStatic()) {
     DCHECK_LE(operands->GetNumberOfOperands(),
               2u * (Primitive::Is64BitType(GetVarType()->GetPrimitiveType()) ? 2u : 1u));
-    obj = field->GetDeclaringClass();
+    obj = ObjPtr<StaticFieldVarHandle>::DownCast(this)->GetDeclaringClass();
   } else {
     DCHECK_GE(operands->GetNumberOfOperands(), 1u);
     DCHECK_LE(operands->GetNumberOfOperands(),
@@ -2136,20 +2232,20 @@ bool MemorySegmentVarHandle::Access(AccessMode access_mode,
 
 void FieldVarHandle::VisitTarget(ReflectiveValueVisitor* v) {
   ArtField* orig = GetArtField();
-  ArtField* new_value =
+  std::optional<RedefinedFieldInfo> field_info =
       v->VisitField(orig, HeapReflectiveSourceInfo(kSourceJavaLangInvokeFieldVarHandle, this));
-  if (orig != new_value) {
-    SetArtField(new_value);
+  if (field_info.has_value()) {
+    SetArtField(field_info->new_field);
   }
 }
 
 void StaticFieldVarHandle::VisitTarget(ReflectiveValueVisitor* v) {
   ArtField* orig = GetArtField();
-  ArtField* new_value =
+  std::optional<RedefinedFieldInfo> field_info =
       v->VisitField(orig, HeapReflectiveSourceInfo(kSourceJavaLangInvokeFieldVarHandle, this));
-  if (orig != new_value) {
-    SetArtField(new_value);
-    SetFieldObject<false>(DeclaringClassOffset(), new_value->GetDeclaringClass());
+  if (field_info.has_value()) {
+    SetArtField(field_info->new_field);
+    SetFieldObject<false>(DeclaringClassOffset(), field_info->new_class);
   }
 }
 

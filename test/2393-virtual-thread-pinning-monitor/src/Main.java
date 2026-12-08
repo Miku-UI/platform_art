@@ -154,13 +154,13 @@ public class Main {
 
         int tid2 = Os.gettid();
         long threadId2 = getCarrierThreadId();
-        // Verify that the 2 carrier threads are identical.
+        // Verify that the 2 carrier threads are not the same.
         if (tid1 == tid2) {
             throw new AssertionError("tid shouldn't be the same: "
                     + tid1 + " != " + tid2);
         }
         if (threadId1 == threadId2) {
-            throw new AssertionError("tid shouldn't be the same: "
+            throw new AssertionError("threadId shouldn't be the same: "
                     + threadId1 + " != " + threadId2);
         }
     }

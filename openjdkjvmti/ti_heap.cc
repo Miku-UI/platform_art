@@ -353,8 +353,11 @@ class FieldVisitor {
     // Now visit fields for the current klass.
 
     for (auto& field : klass->GetFields()) {
+      if (!field.IsValid()) {
+        continue;
+      }
       if (field.IsStatic()) {
-        if (field.IsPrimitiveType()) {
+        if (field.IsPrimitiveType(klass)) {
           if (static_prim_visitor(obj,
                                   klass,
                                   field,
@@ -372,7 +375,7 @@ class FieldVisitor {
           }
         }
       } else {
-        if (field.IsPrimitiveType()) {
+        if (field.IsPrimitiveType(klass)) {
           if (instance_prim_visitor(obj,
                                     klass,
                                     field,
@@ -480,11 +483,8 @@ struct DumpVisitor {
                        size_t field_index,
                        [[maybe_unused]] void* user_data)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
-    LOG(ERROR) << (kStatic ? "static " : "instance ")
-               << (kRef ? "ref " : "primitive ")
-               << field.PrettyField()
-               << " @ "
-               << field_index;
+    LOG(ERROR) << (kStatic ? "static " : "instance ") << (kRef ? "ref " : "primitive ")
+               << field.PrettyField(klass) << " @ " << field_index;
     return false;
   }
 };
@@ -553,7 +553,7 @@ class ReportPrimitiveField {
                                            size_t field_index,
                                            ReportPrimitiveField* user_data)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
-    art::Primitive::Type art_prim_type = field.GetTypeAsPrimitiveType();
+    art::Primitive::Type art_prim_type = field.GetTypeAsPrimitiveType(klass);
     jvmtiPrimitiveType prim_type =
         static_cast<jvmtiPrimitiveType>(art::Primitive::Descriptor(art_prim_type)[0]);
     DCHECK(prim_type == JVMTI_PRIMITIVE_TYPE_BOOLEAN ||
@@ -572,28 +572,28 @@ class ReportPrimitiveField {
     art::ObjPtr<art::mirror::Object> src = kReportStatic ? klass : obj;
     switch (art_prim_type) {
       case art::Primitive::Type::kPrimBoolean:
-        value.z = field.GetBoolean(src) == 0 ? JNI_FALSE : JNI_TRUE;
+        value.z = field.GetBoolean(klass, src) == 0 ? JNI_FALSE : JNI_TRUE;
         break;
       case art::Primitive::Type::kPrimByte:
-        value.b = field.GetByte(src);
+        value.b = field.GetByte(klass, src);
         break;
       case art::Primitive::Type::kPrimChar:
-        value.c = field.GetChar(src);
+        value.c = field.GetChar(klass, src);
         break;
       case art::Primitive::Type::kPrimShort:
-        value.s = field.GetShort(src);
+        value.s = field.GetShort(klass, src);
         break;
       case art::Primitive::Type::kPrimInt:
-        value.i = field.GetInt(src);
+        value.i = field.GetInt(klass, src);
         break;
       case art::Primitive::Type::kPrimLong:
-        value.j = field.GetLong(src);
+        value.j = field.GetLong(klass, src);
         break;
       case art::Primitive::Type::kPrimFloat:
-        value.f = field.GetFloat(src);
+        value.f = field.GetFloat(klass, src);
         break;
       case art::Primitive::Type::kPrimDouble:
-        value.d = field.GetDouble(src);
+        value.d = field.GetDouble(klass, src);
         break;
       case art::Primitive::Type::kPrimVoid:
       case art::Primitive::Type::kPrimNot: {
@@ -873,7 +873,12 @@ class FollowReferencesHelper final {
       // We need precise info (e.g., vregs).
       constexpr art::VisitRootFlags kRootFlags = static_cast<art::VisitRootFlags>(
           art::VisitRootFlags::kVisitRootFlagAllRoots | art::VisitRootFlags::kVisitRootFlagPrecise);
-      art::Runtime::Current()->VisitRoots(&carrv, kRootFlags);
+      {
+        // Pretend to hold heap-bitmap lock as Runtime::VisitRoots expects GCs to
+        // hold it when called. But here heap bitmaps are not accessed by the visitor.
+        art::FakeMutexLock mu(*art::Locks::heap_bitmap_lock_);
+        art::Runtime::Current()->VisitRoots(&carrv, kRootFlags);
+      }
 
       art::Runtime::Current()->VisitImageRoots(&carrv);
       stop_reports_ = carrv.IsStopReports();
@@ -1118,7 +1123,7 @@ class FollowReferencesHelper final {
             size_t field_index,
             [[maybe_unused]] void* user_data) REQUIRES_SHARED(art::Locks::mutator_lock_)
             REQUIRES(!*tag_table_->GetAllowDisallowLock()) {
-              art::ObjPtr<art::mirror::Object> field_value = field.GetObject(src);
+              art::ObjPtr<art::mirror::Object> field_value = field.GetObject(obj_klass, src);
               if (field_value != nullptr) {
                 jvmtiHeapReferenceInfo reference_info;
                 memset(&reference_info, 0, sizeof(reference_info));
@@ -1160,10 +1165,13 @@ class FollowReferencesHelper final {
   void VisitArray(art::mirror::Object* array)
       REQUIRES_SHARED(art::Locks::mutator_lock_)
       REQUIRES(!*tag_table_->GetAllowDisallowLock()) {
+    // No need for read barrier while moving GC is disabled.
+    art::mirror::Class* array_class =
+        array->GetClass<art::kDefaultVerifyFlags, art::kWithoutReadBarrier>();
     stop_reports_ = !ReportReferenceMaybeEnqueue(JVMTI_HEAP_REFERENCE_CLASS,
                                                  nullptr,
                                                  array,
-                                                 array->GetClass());
+                                                 array_class);
     if (stop_reports_) {
       return;
     }
@@ -1232,13 +1240,16 @@ class FollowReferencesHelper final {
     }
 
     // Classloader.
+    // No need for read barrier while moving GC is disabled.
+    art::ObjPtr<art::mirror::ClassLoader> class_loader =
+        klass->GetClassLoader<art::kDefaultVerifyFlags, art::kWithoutReadBarrier>();
     // TODO: What about the boot classpath loader? We'll skip for now, but do we have to find the
     //       fake BootClassLoader?
-    if (klass->GetClassLoader() != nullptr) {
+    if (class_loader != nullptr) {
       stop_reports_ = !ReportReferenceMaybeEnqueue(JVMTI_HEAP_REFERENCE_CLASS_LOADER,
                                                    nullptr,
                                                    klass,
-                                                   klass->GetClassLoader().Ptr());
+                                                   class_loader.Ptr());
       if (stop_reports_) {
         return;
       }
@@ -1253,7 +1264,7 @@ class FollowReferencesHelper final {
             size_t field_index,
             [[maybe_unused]] void* user_data) REQUIRES_SHARED(art::Locks::mutator_lock_)
             REQUIRES(!*tag_table_->GetAllowDisallowLock()) {
-              art::ObjPtr<art::mirror::Object> field_value = field.GetObject(obj_klass);
+              art::ObjPtr<art::mirror::Object> field_value = field.GetObject(obj_klass, obj_klass);
               if (field_value != nullptr) {
                 jvmtiHeapReferenceInfo reference_info;
                 memset(&reference_info, 0, sizeof(reference_info));
@@ -1314,19 +1325,25 @@ class FollowReferencesHelper final {
       return 0;
     }
 
-    if (UNLIKELY(class_filter_ != nullptr) && class_filter_ != referree->GetClass()) {
+    // No need for read barrier while moving GC is disabled.
+    art::mirror::Class* referree_class =
+        referree->GetClass<art::kDefaultVerifyFlags, art::kWithoutReadBarrier>();
+    if (UNLIKELY(class_filter_ != nullptr) && class_filter_ != referree_class) {
       return JVMTI_VISIT_OBJECTS;
     }
 
-    const jlong class_tag = tag_table_->GetTagOrZero(referree->GetClass());
+    const jlong class_tag = tag_table_->GetTagOrZero(referree_class);
     jlong tag = tag_table_->GetTagOrZero(referree);
 
     if (!heap_filter_.ShouldReportByHeapFilter(tag, class_tag)) {
       return JVMTI_VISIT_OBJECTS;
     }
 
-    const jlong referrer_class_tag =
-        referrer == nullptr ? 0 : tag_table_->GetTagOrZero(referrer->GetClass());
+    const jlong referrer_class_tag = (referrer == nullptr)
+        ? 0
+        // No need for read barrier while moving GC is disabled.
+        : tag_table_->GetTagOrZero(referrer->GetClass<art::kDefaultVerifyFlags,
+                                                      art::kWithoutReadBarrier>());
     const jlong size = static_cast<jlong>(referree->SizeOf());
     jlong saved_tag = tag;
     jlong referrer_tag = 0;
@@ -1769,7 +1786,12 @@ static void ReplaceStrongRoots(art::Thread* self, const ObjectMap& map)
     std::unordered_set<uint32_t> threads_with_roots_;
   };
   ResizeRootVisitor rrv(map);
-  art::Runtime::Current()->VisitRoots(&rrv, art::VisitRootFlags::kVisitRootFlagAllRoots);
+  {
+    // Pretend to hold heap-bitmap lock as Runtime::VisitRoots expects GCs to
+    // hold it when called.
+    art::FakeMutexLock mu(*art::Locks::heap_bitmap_lock_);
+    art::Runtime::Current()->VisitRoots(&rrv, art::VisitRootFlags::kVisitRootFlagAllRoots);
+  }
   // Handle java Frames. Annoyingly the JIT can embed information about the length of the array into
   // the compiled code. By changing the length of the array we potentially invalidate these
   // assumptions and so could cause (eg) OOB array access or other issues.
@@ -1915,13 +1937,17 @@ jvmtiError HeapExtensions::ChangeArraySize(jvmtiEnv* env, jobject arr, jsize new
   art::StackHandleScope<2> hs(self);
   art::Handle<art::mirror::Array> old_arr(hs.NewHandle(soa.Decode<art::mirror::Array>(arr)));
   art::MutableHandle<art::mirror::Array> new_arr(hs.NewHandle<art::mirror::Array>(nullptr));
+  if (!art::Runtime::Current()->GetHeap()->PossiblyAllocatedMovable(old_arr.Get())) {
+    JVMTI_LOG(INFO, env) << "Cannot resize a nonmovable array";
+    return ERR(ILLEGAL_ARGUMENT);
+  }
   if (klass->IsObjectArrayClass()) {
     new_arr.Assign(
         art::mirror::ObjectArray<art::mirror::Object>::Alloc(self, old_arr->GetClass(), new_size));
   } else {
     // NB This also copies the old array but since we aren't suspended we need to do this again to
     // catch any concurrent modifications.
-    new_arr.Assign(art::mirror::Array::CopyOf(old_arr, self, new_size));
+    new_arr.Assign(art::mirror::Array::CopyOfMovable(old_arr, self, new_size));
   }
   if (new_arr.IsNull()) {
     self->AssertPendingOOMException();

@@ -69,17 +69,6 @@ inline ObjPtr<mirror::Class> ClassLinker::FindArrayClass(Thread* self,
   return array_class;
 }
 
-inline ObjPtr<mirror::String> ClassLinker::ResolveString(dex::StringIndex string_idx,
-                                                         ArtField* referrer) {
-  Thread::PoisonObjectPointersOnCurrentThread();
-  DCHECK(!Thread::Current()->IsExceptionPending());
-  ObjPtr<mirror::DexCache> dex_cache = referrer->GetDexCache();
-  ObjPtr<mirror::String> resolved = dex_cache->GetResolvedString(string_idx);
-  if (resolved == nullptr) {
-    resolved = DoResolveString(string_idx, dex_cache);
-  }
-  return resolved;
-}
 
 inline ObjPtr<mirror::String> ClassLinker::ResolveString(dex::StringIndex string_idx,
                                                          ArtMethod* referrer) {
@@ -105,10 +94,11 @@ inline ObjPtr<mirror::String> ClassLinker::ResolveString(dex::StringIndex string
 }
 
 inline ObjPtr<mirror::String> ClassLinker::LookupString(dex::StringIndex string_idx,
-                                                        ObjPtr<mirror::DexCache> dex_cache) {
+                                                        ObjPtr<mirror::DexCache> dex_cache,
+                                                        bool search_weak_interns_if_accessible) {
   ObjPtr<mirror::String> resolved = dex_cache->GetResolvedString(string_idx);
   if (resolved == nullptr) {
-    resolved = DoLookupString(string_idx, dex_cache);
+    resolved = DoLookupString(string_idx, dex_cache, search_weak_interns_if_accessible);
   }
   return resolved;
 }
@@ -129,23 +119,17 @@ inline ObjPtr<mirror::Class> ClassLinker::ResolveType(dex::TypeIndex type_idx,
 }
 
 inline ObjPtr<mirror::Class> ClassLinker::ResolveType(dex::TypeIndex type_idx,
-                                                      ArtField* referrer) {
-  Thread::PoisonObjectPointersOnCurrentThread();
-  DCHECK(!Thread::Current()->IsExceptionPending());
-  ObjPtr<mirror::Class> resolved_type = referrer->GetDexCache()->GetResolvedType(type_idx);
-  if (UNLIKELY(resolved_type == nullptr)) {
-    resolved_type = DoResolveType(type_idx, referrer);
-  }
-  return resolved_type;
-}
-
-inline ObjPtr<mirror::Class> ClassLinker::ResolveType(dex::TypeIndex type_idx,
                                                       ArtMethod* referrer) {
   Thread::PoisonObjectPointersOnCurrentThread();
   DCHECK(!Thread::Current()->IsExceptionPending());
   ObjPtr<mirror::Class> resolved_type = referrer->GetDexCache()->GetResolvedType(type_idx);
   if (UNLIKELY(resolved_type == nullptr)) {
-    resolved_type = DoResolveType(type_idx, referrer);
+    // Don't use referrer->GetDeclaringClass() for getting the dex cache:
+    // in case `referrer` is obsolete, we need the redefined dex cache.
+    StackHandleScope<2> hs(Thread::Current());
+    Handle<mirror::DexCache> dex_cache(hs.NewHandle(referrer->GetDexCache()));
+    Handle<mirror::ClassLoader> class_loader(hs.NewHandle(referrer->GetClassLoader()));
+    resolved_type = DoResolveType(type_idx, dex_cache, class_loader);
   }
   return resolved_type;
 }
@@ -168,17 +152,6 @@ inline ObjPtr<mirror::Class> ClassLinker::LookupResolvedType(dex::TypeIndex type
   ObjPtr<mirror::Class> type = referrer->GetDexCache()->GetResolvedType(type_idx);
   if (type == nullptr) {
     type = DoLookupResolvedType(type_idx, referrer);
-  }
-  return type;
-}
-
-inline ObjPtr<mirror::Class> ClassLinker::LookupResolvedType(dex::TypeIndex type_idx,
-                                                             ArtField* referrer) {
-  // We do not need the read barrier for getting the DexCache for the initial resolved type
-  // lookup as both from-space and to-space copies point to the same native resolved types array.
-  ObjPtr<mirror::Class> type = referrer->GetDexCache()->GetResolvedType(type_idx);
-  if (type == nullptr) {
-    type = DoLookupResolvedType(type_idx, referrer->GetDeclaringClass());
   }
   return type;
 }
@@ -344,77 +317,59 @@ inline ArtMethod* ClassLinker::ResolveMethodWithChecks(uint32_t method_idx,
   return nullptr;
 }
 
-inline ArtField* ClassLinker::LookupResolvedField(uint32_t field_idx,
-                                                  ArtMethod* referrer,
-                                                  bool is_static) {
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::LookupResolvedField(
+    uint32_t field_idx,
+    ArtMethod* referrer,
+    bool is_static) {
   ObjPtr<mirror::DexCache> dex_cache = referrer->GetDexCache();
-  ArtField* field = dex_cache->GetResolvedField(field_idx);
-  if (field == nullptr) {
-    referrer = referrer->GetInterfaceMethodIfProxy(image_pointer_size_);
-    ObjPtr<mirror::ClassLoader> class_loader = referrer->GetDeclaringClass()->GetClassLoader();
-    field = LookupResolvedField(field_idx, dex_cache, class_loader, is_static);
-  }
-  return field;
+
+  referrer = referrer->GetInterfaceMethodIfProxy(image_pointer_size_);
+  ObjPtr<mirror::ClassLoader> class_loader = referrer->GetDeclaringClass()->GetClassLoader();
+  return LookupResolvedField(field_idx, dex_cache, class_loader, is_static);
 }
 
-inline ArtField* ClassLinker::ResolveField(uint32_t field_idx,
-                                           ArtMethod* referrer,
-                                           bool is_static) {
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::ResolveField(
+    uint32_t field_idx,
+    ArtMethod* referrer,
+    bool is_static) {
   Thread::PoisonObjectPointersOnCurrentThread();
   ObjPtr<mirror::DexCache> dex_cache = referrer->GetDexCache();
-  ArtField* resolved_field = dex_cache->GetResolvedField(field_idx);
-  // If `resolved_field->IsStatic()` is different than `is_static` we know that we will return
-  // nullptr. In this case we still fall into the if case below and make the call in order to throw
-  // the right exception.
-  if (UNLIKELY(resolved_field == nullptr || resolved_field->IsStatic() != is_static)) {
-    StackHandleScope<2> hs(Thread::Current());
-    referrer = referrer->GetInterfaceMethodIfProxy(image_pointer_size_);
-    ObjPtr<mirror::Class> referring_class = referrer->GetDeclaringClass();
-    Handle<mirror::DexCache> h_dex_cache(hs.NewHandle(dex_cache));
-    Handle<mirror::ClassLoader> class_loader(hs.NewHandle(referring_class->GetClassLoader()));
-    resolved_field = ResolveField(field_idx, h_dex_cache, class_loader, is_static);
-    // Note: We cannot check here to see whether we added the field to the cache. The type
-    //       might be an erroneous class, which results in it being hidden from us.
-  }
-  return resolved_field;
+
+  StackHandleScope<2> hs(Thread::Current());
+  referrer = referrer->GetInterfaceMethodIfProxy(image_pointer_size_);
+  ObjPtr<mirror::Class> referring_class = referrer->GetDeclaringClass();
+  Handle<mirror::DexCache> h_dex_cache(hs.NewHandle(dex_cache));
+  Handle<mirror::ClassLoader> class_loader(hs.NewHandle(referring_class->GetClassLoader()));
+  return ResolveField(field_idx, h_dex_cache, class_loader, is_static);
+  // Note: We cannot check here to see whether we added the field to the cache. The type
+  //       might be an erroneous class, which results in it being hidden from us.
 }
 
-inline ArtField* ClassLinker::ResolveField(uint32_t field_idx,
-                                           Handle<mirror::DexCache> dex_cache,
-                                           Handle<mirror::ClassLoader> class_loader,
-                                           bool is_static) {
+inline std::pair<ObjPtr<mirror::Class>, ArtField*> ClassLinker::ResolveField(
+    uint32_t field_idx,
+    Handle<mirror::DexCache> dex_cache,
+    Handle<mirror::ClassLoader> class_loader,
+    bool is_static) {
   DCHECK(dex_cache != nullptr);
-  DCHECK(dex_cache->GetClassLoader().Ptr() == class_loader.Get());
+  DCHECK(dex_cache->GetClassLoader() == class_loader.Get());
   DCHECK(!Thread::Current()->IsExceptionPending()) << Thread::Current()->GetException()->Dump();
   Thread::PoisonObjectPointersOnCurrentThread();
-  ArtField* resolved = dex_cache->GetResolvedField(field_idx);
 
-  // If `resolved->IsStatic()` is different than `is_static` we know that we will return
-  // nullptr. In this case we still continue forward in order to throw the right exception.
-  if (resolved != nullptr && resolved->IsStatic() == is_static) {
-    return resolved;
-  }
   const DexFile& dex_file = *dex_cache->GetDexFile();
   const dex::FieldId& field_id = dex_file.GetFieldId(field_idx);
   ObjPtr<mirror::Class> klass = ResolveType(field_id.class_idx_, dex_cache, class_loader);
   if (klass == nullptr) {
     DCHECK(Thread::Current()->IsExceptionPending());
-    return nullptr;
+    return std::make_pair(nullptr, nullptr);
   }
 
-  // Look for the field again in case the type resolution updated the cache.
-  resolved = dex_cache->GetResolvedField(field_idx);
-  if (resolved != nullptr && resolved->IsStatic() == is_static) {
-    return resolved;
-  }
-
-  resolved = FindResolvedField(klass, dex_cache.Get(), class_loader.Get(), field_idx, is_static);
-  if (resolved == nullptr) {
+  auto pair = FindResolvedField(klass, dex_cache.Get(), class_loader.Get(), field_idx, is_static);
+  if (pair.first == nullptr) {
     const char* name = dex_file.GetFieldName(field_id);
     const char* type = dex_file.GetFieldTypeDescriptor(field_id);
     ThrowNoSuchFieldError(is_static ? "static " : "instance ", klass, type, name);
   }
-  return resolved;
+  return pair;
 }
 
 template <typename Visitor>
@@ -441,15 +396,6 @@ inline ObjPtr<mirror::ObjectArray<mirror::Class>> ClassLinker::GetClassRoots() {
   return class_roots;
 }
 
-template <typename Visitor>
-void ClassLinker::VisitKnownDexFiles(Thread* self, Visitor visitor) {
-  ReaderMutexLock rmu(self, *Locks::dex_lock_);
-  std::for_each(dex_caches_.begin(),
-                dex_caches_.end(),
-                [&](const auto& entry) REQUIRES(Locks::mutator_lock_) {
-                  visitor(/*dex_file=*/entry.first);
-                });
-}
 
 }  // namespace art
 

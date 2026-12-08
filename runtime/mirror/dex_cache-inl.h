@@ -54,7 +54,7 @@ static void InitializeArray(T*) {
 }
 
 template<typename T>
-T* DexCache::AllocArray(MemberOffset obj_offset, size_t num, LinearAllocKind kind, bool startup) {
+T* DexCache::AllocArray(MemberOffset obj_offset, size_t num, LinearAllocKind kind) {
   Thread* self = Thread::Current();
   mirror::DexCache* dex_cache = this;
   if (gUseReadBarrier && self->GetIsGcMarking()) {
@@ -64,13 +64,8 @@ T* DexCache::AllocArray(MemberOffset obj_offset, size_t num, LinearAllocKind kin
   }
   // DON'T USE 'this' from now on.
   Runtime* runtime = Runtime::Current();
-  // Note: in the 1002-notify-startup test, the startup linear alloc can become null
-  // concurrently, even if the runtime is marked at startup. Therefore we should only
-  // fetch it once here.
-  LinearAlloc* startup_linear_alloc = runtime->GetStartupLinearAlloc();
-  LinearAlloc* alloc = (startup && startup_linear_alloc != nullptr)
-      ? startup_linear_alloc
-      : runtime->GetClassLinker()->GetOrCreateAllocatorForClassLoader(GetClassLoader());
+  LinearAlloc* alloc =
+      runtime->GetClassLinker()->GetOrCreateAllocatorForClassLoader(GetClassLoader());
   MutexLock mu(self, *Locks::dex_cache_lock_);  // Avoid allocation by multiple threads.
   T* array = dex_cache->GetFieldPtr64<T*>(obj_offset);
   if (array != nullptr) {
@@ -112,7 +107,7 @@ inline void NativeDexCachePair<T>::Initialize(std::atomic<NativeDexCachePair<T>>
 
   auto* array = reinterpret_cast<AtomicPair<uintptr_t>*>(dex_cache);
   AtomicPair<uintptr_t> v(first_elem.index, reinterpret_cast<size_t>(first_elem.object));
-  AtomicPairStoreRelease(&array[0], v);
+  AtomicPairForceStoreRelease(&array[0], v);
 }
 
 template <typename T>
@@ -241,14 +236,6 @@ inline ObjPtr<CallSite> DexCache::SetResolvedCallSite(uint32_t call_site_idx,
   }
 }
 
-inline ArtField* DexCache::GetResolvedField(uint32_t field_idx) {
-  return GetResolvedFieldsEntry(field_idx);
-}
-
-inline void DexCache::SetResolvedField(uint32_t field_idx, ArtField* field) {
-  SetResolvedFieldsEntry(field_idx, field);
-}
-
 inline ArtMethod* DexCache::GetResolvedMethod(uint32_t method_idx) {
   return GetResolvedMethodsEntry(method_idx);
 }
@@ -257,13 +244,20 @@ inline void DexCache::SetResolvedMethod(uint32_t method_idx, ArtMethod* method) 
   SetResolvedMethodsEntry(method_idx, method);
 }
 
-template <ReadBarrierOption kReadBarrierOption,
-          typename Visitor,
-          typename T>
-inline void VisitDexCachePairs(T* array,
-                               size_t num_pairs,
-                               const Visitor& visitor)
-    REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Locks::heap_bitmap_lock_) {
+template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
+inline ObjPtr<ClassLoader> DexCache::GetClassLoader() {
+  return GetFieldObject<ClassLoader, kVerifyFlags, kReadBarrierOption>(
+      OFFSET_OF_OBJECT_MEMBER(DexCache, class_loader_));
+}
+
+inline bool DexCache::IsBootClassPathCache() {
+  // No read barrier is needed for comparing with null. See ReadBarrierOption.
+  return GetClassLoader<kDefaultVerifyFlags, kWithoutReadBarrier>() == nullptr;
+}
+
+template <ReadBarrierOption kReadBarrierOption, typename Visitor, typename T>
+inline void VisitDexCachePairs(T* array, size_t num_pairs, const Visitor& visitor)
+    REQUIRES_SHARED(Locks::mutator_lock_, Locks::heap_bitmap_lock_) {
   DCHECK_NE(array, nullptr);
   for (size_t i = 0; i < num_pairs; ++i) {
     auto source = array->GetPair(i);
@@ -373,7 +367,7 @@ inline ObjPtr<String> DexCache::GetLocation(bool allow_location_mismatch) {
   // TODO(jiakaiz): Remove the AOT compiler and boot classpath checks?
   if (kIsDebugBuild && !allow_location_mismatch && !Runtime::Current()->IsAotCompiler() &&
       GetDexFile() != nullptr && !ClassLinker::IsBootClassLoader(GetClassLoader())) {
-    DCHECK_EQ(location->ToModifiedUtf8(), GetDexFile()->GetLocation());
+    DCHECK_EQ(location->ToModifiedUtf8(), GetDexFile()->GetLocation().ToString());
   }
   return location;
 }

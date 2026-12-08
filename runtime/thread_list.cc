@@ -489,7 +489,7 @@ size_t ThreadList::RunCheckpoint(Closure* checkpoint_function,
   }));
   Thread::DCheckUnregisteredEverywhere(&tefs[0], &tefs[nthreads - 1]);
 
-  if (kIsDebugBuild && allow_lock_checking & !acquire_mutator_lock) {
+  if (kIsDebugBuild && allow_lock_checking && !acquire_mutator_lock) {
     self->AllowPreMonitorMutexes();
   }
   return count;
@@ -607,16 +607,17 @@ void ThreadList::RunEmptyCheckpoint() {
 void ThreadList::FlipThreadRoots(Closure* thread_flip_visitor,
                                  Closure* flip_callback,
                                  gc::collector::GarbageCollector* collector,
-                                 gc::GcPauseListener* pause_listener) {
+                                 gc::GcPauseListener* pause_listener,
+                                 bool addresses_change) {
   TimingLogger::ScopedTiming split("ThreadListFlip", collector->GetTimings());
   Thread* self = Thread::Current();
   Locks::mutator_lock_->AssertNotHeld(self);
   Locks::thread_list_lock_->AssertNotHeld(self);
   Locks::thread_suspend_count_lock_->AssertNotHeld(self);
   CHECK_NE(self->GetState(), ThreadState::kRunnable);
-
-  collector->GetHeap()->ThreadFlipBegin(self);  // Sync with JNI critical calls.
-
+  if (addresses_change) {
+    collector->GetHeap()->ThreadFlipBegin(self);  // Sync with JNI critical calls.
+  }
   // ThreadFlipBegin happens before we suspend all the threads, so it does not
   // count towards the pause.
   const uint64_t suspend_start_time = NanoTime();
@@ -705,9 +706,9 @@ void ThreadList::FlipThreadRoots(Closure* thread_flip_visitor,
   }();
 
   // Concurrent SuspendAll may now see zero suspend_all_count_, but block on mutator_lock_.
-
-  collector->GetHeap()->ThreadFlipEnd(self);
-
+  if (addresses_change) {
+    collector->GetHeap()->ThreadFlipEnd(self);
+  }
   for (int i = 0; i < thread_count; ++i) {
     bool finished;
     Thread::EnsureFlipFunctionStarted(
@@ -768,7 +769,7 @@ static bool WaitOnceForSuspendBarrier(AtomicInteger* barrier,
                                       [[maybe_unused]] int32_t cur_val,
                                       uint64_t timeout_ns) {
   // In the normal case, aim for a couple of hundred milliseconds.
-  static const unsigned innerIters =
+  const unsigned innerIters =
       kShortSuspendTimeouts ? 1'000 : (timeout_ns / 1000) / kSuspendBarrierIters;
   DCHECK_GE(innerIters, 1'000u);
   for (unsigned i = 0; i < innerIters; ++i) {
@@ -787,6 +788,7 @@ std::optional<std::string> ThreadList::WaitForSuspendBarrier(Thread* self,
                                                              pid_t t,
                                                              int attempt_of_4) {
   const uint64_t start_time = NanoTime();
+  // Total timeout for this call to WaitForSuspendBarrier, in nanoseconds.
   uint64_t timeout_ns =
       attempt_of_4 == 0 ? thread_suspend_timeout_ns_ : thread_suspend_timeout_ns_ / 4;
   static bool is_user_build = (android::base::GetProperty("ro.build.type", "") == "user");
@@ -825,6 +827,8 @@ std::optional<std::string> ThreadList::WaitForSuspendBarrier(Thread* self,
     return std::nullopt;
   }
   unsigned i = 0;
+
+  // Try waiting once before we start gathering statistics.
   if (WaitOnceForSuspendBarrier(barrier, cur_val, timeout_ns)) {
     i = 1;
   }
@@ -844,8 +848,17 @@ std::optional<std::string> ThreadList::WaitForSuspendBarrier(Thread* self,
   static constexpr uint64_t kTracingWaitNSecs = 7'200'000'000'000ull;  // wait a bit < 2 hours;
 
   // Long wait; gather information in case of timeout.
-  static constexpr const char* kMainDiskName = "sda";
-  ConciseDiskStats firstDiskStats(collect_state ? kMainDiskName : nullptr);
+
+  // Disk to monitor for activity in cases of paging-related timeout. Ideally we want the device
+  // name for the one-and-only flash disk, since we don't currently sum across devices.
+  constexpr const char* defaultDiskName = "sda";  // Commonly used on Android.
+  const char* mainDiskName = nullptr;
+  std::string mainDiskNameString;
+  if (collect_state) {
+    mainDiskNameString = GuessMainDiskName();
+    mainDiskName = mainDiskNameString.empty() ? defaultDiskName : mainDiskNameString.c_str();
+  }
+  ConciseDiskStats firstDiskStats(mainDiskName);  // Does nothing for null argument.
   std::string sampled_state = collect_state ? GetOsThreadStatQuick(t) : "";
   if (collect_state && GetStateFromStatString(sampled_state) == 't') {
     LOG(WARNING) << "Thread suspension nearly timed out due to Tracing stop (debugger attached?)";
@@ -870,41 +883,76 @@ std::optional<std::string> ThreadList::WaitForSuspendBarrier(Thread* self,
     if (last_sigquit_nanotime.has_value() && i < kSuspendBarrierIters) {
       // Adjust dump_adjustment_ns to reflect the number of iterations we have left and how long
       // ago we started dumping threads.
-      uint64_t new_unscaled_adj = kDumpWaitNSecs + last_sigquit_nanotime.value() - NanoTime();
-      // Scale by the fraction of iterations still remaining.
-      dump_adjustment_ns = new_unscaled_adj * kSuspendBarrierIters / kSuspendBarrierIters - i;
+      uint64_t new_unscaled_adj =
+          UnsignedDifference(last_sigquit_nanotime.value() + kDumpWaitNSecs, NanoTime());
+      // Scale by the fraction of iterations still remaining. E.g. for the last iteration, we
+      // should wait for the entire remaining time. We thus multiply by kSuspendBarriers here,
+      // since WaitOnceForSuspendBarrier expects a timeout for all iterations combined.
+      dump_adjustment_ns = new_unscaled_adj * kSuspendBarrierIters / (kSuspendBarrierIters - i);
     }
     // Keep the old dump_adjustment_ns if SigQuitNanoTime() was cleared.
   }
+  if (!collect_state) {
+    return "";  // Failure without diagnostic.
+  }
   uint64_t final_wait_time = NanoTime() - start_time;
-  uint64_t total_wait_time = attempt_of_4 == 0 ?
-                                 final_wait_time :
-                                 4 * final_wait_time * avg_wait_multiplier / wait_multiplier;
-  std::string io_state = "";
+  uint64_t total_wait_time = attempt_of_4 == 0
+                                 ? final_wait_time
+                                 : 4 * final_wait_time * avg_wait_multiplier / wait_multiplier;
+  std::ostringstream io_state;
   std::string current_state = GetOsThreadStatQuick(t);
   bool include_io =
       GetStateFromStatString(current_state) == 'D' && GetStateFromStatString(sampled_state) == 'D';
+  bool have_io_info = false;
   if (include_io) {
     std::string pressure = GetOSPressureIOSummary();
     if (!pressure.empty()) {
-      io_state += "pressure/io: " + pressure + "; ";
+      io_state << "pressure/io: " << pressure << "; ";
+      have_io_info = true;
     }
     if (!firstDiskStats.IsEmpty()) {
-      ConciseDiskStats secondDiskStats(kMainDiskName);
-      io_state += std::string("diskstats(") + kMainDiskName +
-                  "): " + secondDiskStats.SummarizeDiff(firstDiskStats) + "; ";
+      ConciseDiskStats secondDiskStats(mainDiskName);
+      io_state << "diskstats(" << mainDiskName
+               << "): " << secondDiskStats.SummarizeDiff(firstDiskStats) << "; ";
+      have_io_info = true;
+    } else if (!pressure.empty()) {
+      // TODO: Consider removal once we understand missing diskstats output.
+      // It should only be missing when we don't have permission to read the file, which may be
+      // common.
+      int stats_fd = open("/proc/diskstats", O_RDONLY | O_CLOEXEC);
+      if (stats_fd < 0) {
+        io_state << "diskstats open: " << errno;
+      } else {
+        char little_buf[2];
+        int count = read(stats_fd, little_buf, 1);
+        io_state << "diskstats read: " << count << "," << errno;
+        close(stats_fd);
+      }
+      DCHECK(have_io_info);
     }
-    if (io_state.empty()) {
+    if (!have_io_info) {
       include_io = false;
     }
   }
   // In the uninterruptible sleep case, we include one thread state + io information.
   // In all other cases, we include both thread states.
-  return collect_state ? "/proc/.../stat: " + (include_io ? "" : sampled_state + "->") +
-                             current_state + "; " + (cur_val == 0 ? "(barrier now passed) " : "") +
-                             io_state + "Final wait time: " + PrettyDuration(final_wait_time) +
-                             "; appr. total wait time: " + PrettyDuration(total_wait_time)
-                       : "";
+  std::ostringstream oss;
+  oss << "/proc/.../stat: ";
+  if (!include_io) {
+    oss << sampled_state << "->";
+  }
+  oss << current_state << "; ";
+  if (cur_val == 0) {
+    oss << "(barrier now passed) ";
+  }
+  if (include_io) {
+    oss << io_state.str();
+  }
+  oss << "Final wait time: " << PrettyDuration(final_wait_time)
+      << "; appr. total wait time: " << PrettyDuration(total_wait_time);
+  // The interval between statistics gathering is slighlty less than final_wait_time since we try
+  // one iteration of waiting before gathering statistics.
+  return oss.str();
 }
 
 void ThreadList::SuspendAll(const char* cause, bool long_suspend) {
@@ -1426,7 +1474,8 @@ Thread* ThreadList::SuspendThreadByPeer(jobject peer, SuspendReason reason) {
   Thread* thread = Thread::FromManagedThread(self, thread_ptr);
   if (thread == nullptr || !Contains(thread)) {
     if (thread == nullptr) {
-      ObjPtr<mirror::Object> name = WellKnownClasses::java_lang_Thread_name->GetObject(thread_ptr);
+      ObjPtr<mirror::Object> name = WellKnownClasses::java_lang_Thread_name->GetObject(
+          WellKnownClasses::java_lang_Thread.Get(), thread_ptr);
       std::string thr_name = (name == nullptr ? "<unknown>" : name->AsString()->ToModifiedUtf8());
       LOG(WARNING) << "No such thread for suspend"
                    << ": " << peer << ":" << thr_name;
@@ -1711,7 +1760,7 @@ void ThreadList::Unregister(Thread* self, bool should_run_callbacks) {
     }
     // In the case where we are not suspended yet, sleep to leave other threads time to execute.
     // This is important if there are realtime threads. b/111277984
-    usleep(1);
+    usleep(100);
     // We failed to remove the thread due to a suspend request or the like, loop and try again.
   }
 

@@ -16,6 +16,7 @@
 
 #include "oat_file_assistant_context.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -72,7 +73,7 @@ OatFileAssistantContext::OatFileAssistantContext(Runtime* runtime)
       BootImageInfo& boot_image_info = boot_image_info_list.emplace_back();
       boot_image_info.component_count = image_space->GetComponentCount();
       ImageSpace::AppendImageChecksum(image_space->GetComponentCount(),
-                                      image_space->GetImageHeader().GetImageChecksum(),
+                                      image_space->GetGlobalImageHeader().GetImageChecksum(),
                                       &boot_image_info.checksum);
     }
   }
@@ -121,6 +122,13 @@ OatFileAssistantContext::GetBootImageInfoList(InstructionSet isa) {
     return it->second;
   }
 
+  std::string error_msg;
+  if (!std::ranges::contains(GetSupportedInstructionSets(&error_msg), isa)) {
+    LOG(ERROR) << "Instruction set " << GetInstructionSetString(isa) << " is not supported.";
+    static std::vector<BootImageInfo> empty;
+    return empty;
+  }
+
   ImageSpace::BootImageLayout layout(
       ArrayRef<const std::string>(runtime_options_->image_locations),
       ArrayRef<const std::string>(runtime_options_->boot_class_path),
@@ -131,7 +139,6 @@ OatFileAssistantContext::GetBootImageInfoList(InstructionSet isa) {
       /*boot_class_path_oat_files=*/{},
       &GetApexVersions());
 
-  std::string error_msg;
   if (!layout.LoadFromSystem(isa, /*allow_in_memory_compilation=*/false, &error_msg)) {
     // At this point, `layout` contains nothing.
     VLOG(oat) << "Some error occurred when loading boot images for oat file validation: "
@@ -161,9 +168,10 @@ const std::vector<std::string>* OatFileAssistantContext::GetBcpChecksums(size_t 
   std::optional<ArrayRef<File>> bcp_files = runtime_options_->boot_class_path_files;
   File noFile;
   File* file = bcp_files.has_value() ? &(*bcp_files)[bcp_index] : &noFile;
-  ArtDexFileLoader dex_loader(file, runtime_options_->boot_class_path[bcp_index]);
+  const std::string& location = runtime_options_->boot_class_path[bcp_index];
+  ArtDexFileLoader dex_loader(file, location);
   std::optional<uint32_t> checksum;
-  bool ok = dex_loader.GetMultiDexChecksum(&checksum, error_msg);
+  bool ok = dex_loader.GetMultiDexChecksum(location, &checksum, error_msg);
   if (!ok) {
     return nullptr;
   }

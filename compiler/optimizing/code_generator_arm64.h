@@ -17,6 +17,7 @@
 #ifndef ART_COMPILER_OPTIMIZING_CODE_GENERATOR_ARM64_H_
 #define ART_COMPILER_OPTIMIZING_CODE_GENERATOR_ARM64_H_
 
+#include "base/arena_containers.h"
 #include "base/bit_field.h"
 #include "base/macros.h"
 #include "class_root.h"
@@ -257,6 +258,21 @@ class InvokeRuntimeCallingConvention : public CallingConvention<vixl::aarch64::R
   DISALLOW_COPY_AND_ASSIGN(InvokeRuntimeCallingConvention);
 };
 
+class CheckCastStubCallingConvention {
+ public:
+  CheckCastStubCallingConvention() {}
+
+  static vixl::aarch64::Register GetObjectRegister() {
+    return vixl::aarch64::x0;
+  }
+  static vixl::aarch64::Register GetTempRegister() {
+    return vixl::aarch64::x1;
+  }
+
+ private:
+  DISALLOW_COPY_AND_ASSIGN(CheckCastStubCallingConvention);
+};
+
 class InvokeDexCallingConvention : public CallingConvention<vixl::aarch64::Register,
                                                             vixl::aarch64::VRegister> {
  public:
@@ -350,36 +366,117 @@ class InstructionCodeGeneratorARM64 : public InstructionCodeGenerator {
   InstructionCodeGeneratorARM64(HGraph* graph, CodeGeneratorARM64* codegen);
 
 #define DECLARE_VISIT_INSTRUCTION(name, super) \
-  void Visit##name(H##name* instr) override;
-
+  void Visit##name(H##name* instr);
   FOR_EACH_CONCRETE_INSTRUCTION_SCALAR_COMMON(DECLARE_VISIT_INSTRUCTION)
   FOR_EACH_CONCRETE_INSTRUCTION_ARM64(DECLARE_VISIT_INSTRUCTION)
   FOR_EACH_CONCRETE_INSTRUCTION_SHARED(DECLARE_VISIT_INSTRUCTION)
-
 #undef DECLARE_VISIT_INSTRUCTION
 
-  void VisitInstruction(HInstruction* instruction) override {
-    LOG(FATAL) << "Unreachable instruction " << instruction->DebugName()
-               << " (id " << instruction->GetId() << ")";
+  // Keep `ForwardVisit()` functions from base class visible except for those we replace below.
+  using InstructionCodeGenerator::ForwardVisit;
+
+  // Forward binary operations to `HandleBinaryOp()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HAdd*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitAdd);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HAnd*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitAnd);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HMin*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitMin);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HMax*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitMax);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HOr*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitOr);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HRol*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitRol);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HRor*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitRor);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HSub*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitSub);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HXor*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitXor);
+    return &InstructionCodeGeneratorARM64::HandleBinaryOp;
+  }
+
+  // Forward conditions to `HandleCondition()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitEqual);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HNotEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitNotEqual);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HLessThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitLessThan);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64::*visit)(HLessThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitLessThanOrEqual);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HGreaterThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitGreaterThan);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64::*visit)(HGreaterThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitGreaterThanOrEqual);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HBelow*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitBelow);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HBelowOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitBelowOrEqual);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HAbove*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitAbove);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HAboveOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitAboveOrEqual);
+    return &InstructionCodeGeneratorARM64::HandleCondition;
+  }
+
+  // Forward shifts to `HandleShift()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HShl*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitShl);
+    return &InstructionCodeGeneratorARM64::HandleShift;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HShr*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitShr);
+    return &InstructionCodeGeneratorARM64::HandleShift;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorARM64::*visit)(HUShr*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64::VisitUShr);
+    return &InstructionCodeGeneratorARM64::HandleShift;
   }
 
   Arm64Assembler* GetAssembler() const { return assembler_; }
   vixl::aarch64::MacroAssembler* GetVIXLAssembler() { return GetAssembler()->GetVIXLAssembler(); }
 
-  // SIMD helpers.
-  virtual Location AllocateSIMDScratchLocation(vixl::aarch64::UseScratchRegisterScope* scope) = 0;
-  virtual void FreeSIMDScratchLocation(Location loc,
-                                       vixl::aarch64::UseScratchRegisterScope* scope)  = 0;
-  virtual void LoadSIMDRegFromStack(Location destination, Location source) = 0;
-  virtual void MoveSIMDRegToSIMDReg(Location destination, Location source) = 0;
-  virtual void MoveToSIMDStackSlot(Location destination, Location source) = 0;
-  virtual void SaveLiveRegistersHelper(LocationSummary* locations,
-                                       int64_t spill_offset) = 0;
-  virtual void RestoreLiveRegistersHelper(LocationSummary* locations,
-                                          int64_t spill_offset) = 0;
-
  protected:
   void GenerateClassInitializationCheck(SlowPathCodeARM64* slow_path,
+                                        HInstruction* instruction,
                                         vixl::aarch64::Register class_reg);
   void GenerateBitstringTypeCheckCompare(HTypeCheckInstruction* check,
                                          vixl::aarch64::Register temp);
@@ -517,24 +614,83 @@ class LocationsBuilderARM64 : public HGraphVisitor {
 
 class InstructionCodeGeneratorARM64Neon : public InstructionCodeGeneratorARM64 {
  public:
-  InstructionCodeGeneratorARM64Neon(HGraph* graph, CodeGeneratorARM64* codegen) :
-      InstructionCodeGeneratorARM64(graph, codegen) {}
+  InstructionCodeGeneratorARM64Neon(HGraph* graph, CodeGeneratorARM64* codegen)
+      : InstructionCodeGeneratorARM64(graph, codegen) {}
 
 #define DECLARE_VISIT_INSTRUCTION(name, super) \
-  void Visit##name(H##name* instr) override;
-
+  void Visit##name(H##name* instr);
   FOR_EACH_CONCRETE_INSTRUCTION_VECTOR_COMMON(DECLARE_VISIT_INSTRUCTION)
-
 #undef DECLARE_VISIT_INSTRUCTION
 
-  Location AllocateSIMDScratchLocation(vixl::aarch64::UseScratchRegisterScope* scope) override;
-  void FreeSIMDScratchLocation(Location loc,
-                               vixl::aarch64::UseScratchRegisterScope* scope) override;
-  void LoadSIMDRegFromStack(Location destination, Location source) override;
-  void MoveSIMDRegToSIMDReg(Location destination, Location source) override;
-  void MoveToSIMDStackSlot(Location destination, Location source) override;
-  void SaveLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
-  void RestoreLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
+  // Keep `ForwardVisit()` functions from base class visible except for those we replace below.
+  using InstructionCodeGeneratorARM64::ForwardVisit;
+
+  // Forward unsupported SIMD instructions to `NoSIMDForInstruction()`.
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecPredWhile*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecPredWhile);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecPredToBoolean*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecPredToBoolean);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecNotEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecNotEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecLessThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecLessThan);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecLessThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecLessThanOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecGreaterThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecGreaterThan);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecGreaterThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecGreaterThanOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecBelow*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecBelow);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecBelowOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecBelowOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecAbove*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecAbove);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecAboveOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecAboveOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Neon::*visit)(HVecPredNot*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Neon::VisitVecPredNot);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
 };
 
 class LocationsBuilderARM64Neon : public LocationsBuilderARM64 {
@@ -552,24 +708,48 @@ class LocationsBuilderARM64Neon : public LocationsBuilderARM64 {
 
 class InstructionCodeGeneratorARM64Sve : public InstructionCodeGeneratorARM64 {
  public:
-  InstructionCodeGeneratorARM64Sve(HGraph* graph, CodeGeneratorARM64* codegen) :
-      InstructionCodeGeneratorARM64(graph, codegen) {}
+  InstructionCodeGeneratorARM64Sve(HGraph* graph, CodeGeneratorARM64* codegen)
+      : InstructionCodeGeneratorARM64(graph, codegen) {}
 
 #define DECLARE_VISIT_INSTRUCTION(name, super) \
-  void Visit##name(H##name* instr) override;
-
+  void Visit##name(H##name* instr);
   FOR_EACH_CONCRETE_INSTRUCTION_VECTOR_COMMON(DECLARE_VISIT_INSTRUCTION)
-
 #undef DECLARE_VISIT_INSTRUCTION
 
-  Location AllocateSIMDScratchLocation(vixl::aarch64::UseScratchRegisterScope* scope) override;
-  void FreeSIMDScratchLocation(Location loc,
-                               vixl::aarch64::UseScratchRegisterScope* scope) override;
-  void LoadSIMDRegFromStack(Location destination, Location source) override;
-  void MoveSIMDRegToSIMDReg(Location destination, Location source) override;
-  void MoveToSIMDStackSlot(Location destination, Location source) override;
-  void SaveLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
-  void RestoreLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
+  // Keep `ForwardVisit()` functions from base class visible except for those we replace below.
+  using InstructionCodeGeneratorARM64::ForwardVisit;
+
+  // Forward unsupported SIMD instructions to `NoSIMDForInstruction()`.
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Sve::*visit)(HVecSaturationAdd*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Sve::VisitVecSaturationAdd);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Sve::*visit)(HVecHalvingAdd*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Sve::VisitVecHalvingAdd);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Sve::*visit)(HVecSaturationSub*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Sve::VisitVecSaturationSub);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Sve::*visit)(HVecMin*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Sve::VisitVecMin);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Sve::*visit)(HVecMax*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Sve::VisitVecMax);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorARM64Sve::*visit)(HVecSADAccumulate*)) {
+    DCHECK(visit == &InstructionCodeGeneratorARM64Sve::VisitVecSADAccumulate);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
 
  private:
   // Validate that instruction vector length and packed type are compliant with the SIMD
@@ -653,9 +833,9 @@ class ParallelMoveResolverARM64 : public ParallelMoveResolverNoSwap {
 
 class CodeGeneratorARM64 : public CodeGenerator {
  public:
-  CodeGeneratorARM64(HGraph* graph,
-                     const CompilerOptions& compiler_options,
-                     OptimizingCompilerStats* stats = nullptr);
+  static std::unique_ptr<CodeGenerator> Create(HGraph* graph,
+                                               const CompilerOptions& compiler_options,
+                                               OptimizingCompilerStats* stats = nullptr);
   virtual ~CodeGeneratorARM64() {}
 
   static void GenerateFrame(Arm64Assembler* assembler,
@@ -686,8 +866,6 @@ class CodeGeneratorARM64 : public CodeGenerator {
     return kArm64WordSize;
   }
 
-  bool SupportsPredicatedSIMD() const override { return ShouldUseSVE(); }
-
   bool ShouldUseLSE() const;
 
   size_t GetSlowPathFPWidth() const override {
@@ -712,7 +890,6 @@ class CodeGeneratorARM64 : public CodeGenerator {
   InstructionCodeGeneratorARM64* GetInstructionCodeGeneratorArm64() {
     return instruction_visitor_;
   }
-  HGraphVisitor* GetInstructionVisitor() override { return GetInstructionCodeGeneratorArm64(); }
   Arm64Assembler* GetAssembler() override { return &assembler_; }
   const Arm64Assembler& GetAssembler() const override { return assembler_; }
   vixl::aarch64::MacroAssembler* GetVIXLAssembler() { return GetAssembler()->GetVIXLAssembler(); }
@@ -840,6 +1017,7 @@ class CodeGeneratorARM64 : public CodeGenerator {
       HInvokeStaticOrDirect* invoke, Location temp, SlowPathCode* slow_path = nullptr) override;
   void GenerateVirtualCall(
       HInvokeVirtual* invoke, Location temp, SlowPathCode* slow_path = nullptr) override;
+  void GenerateInvokeInterfaceCall(HInvokeInterface* invoke, bool branch_with_link);
 
   void MoveFromReturnRegister(Location trg, DataType::Type type) override;
 
@@ -945,6 +1123,14 @@ class CodeGeneratorARM64 : public CodeGenerator {
   // Emit the CBNZ instruction for baker read barrier and record
   // the associated patch for AOT or slow path for JIT.
   void EmitBakerReadBarrierCbnz(uint32_t custom_data);
+
+  // Emit the BL instruction for the check cast stub branch and record the associated patch
+  // for AOT. `class_reg` contains the class register to be used in the stub.
+  void EmitCheckCastStubBranch(HCheckCast* instruction, uint32_t class_reg);
+
+  // Emit the b.lo instruction for the class initialization check stub branch and record the
+  // associated patch for AOT. `class_reg` contains the class register to be used in the stub.
+  void EmitClinitCheckStubBranch(HInstruction* instruction, uint32_t class_reg);
 
   vixl::aarch64::Literal<uint32_t>* DeduplicateBootImageAddressLiteral(uint64_t address) {
     return jit_patches_.DeduplicateBootImageAddressLiteral(address);
@@ -1135,6 +1321,23 @@ class CodeGeneratorARM64 : public CodeGenerator {
 
   bool IsIntrinsicCallFree(HInvoke* invoke) const override;
 
+  // SIMD helpers.
+  virtual Location AllocateSIMDScratchLocation(vixl::aarch64::UseScratchRegisterScope* scope) = 0;
+  virtual void FreeSIMDScratchLocation(Location loc,
+                                       vixl::aarch64::UseScratchRegisterScope* scope)  = 0;
+  virtual void LoadSIMDRegFromStack(Location destination, Location source) = 0;
+  virtual void MoveSIMDRegToSIMDReg(Location destination, Location source) = 0;
+  virtual void MoveToSIMDStackSlot(Location destination, Location source) = 0;
+  virtual void SaveLiveRegistersHelper(LocationSummary* locations,
+                                       int64_t spill_offset) = 0;
+  virtual void RestoreLiveRegistersHelper(LocationSummary* locations,
+                                          int64_t spill_offset) = 0;
+
+ protected:
+  CodeGeneratorARM64(HGraph* graph,
+                     const CompilerOptions& compiler_options,
+                     OptimizingCompilerStats* stats = nullptr);
+
  private:
   static RegisterSet ComputeCalleeSaves();
   static RegisterSet ComputeBlockedRegisters(HGraph* graph);
@@ -1163,6 +1366,14 @@ class CodeGeneratorARM64 : public CodeGenerator {
       BitField<uint32_t,
                kBitsForBakerReadBarrierKind + kBakerReadBarrierBitsForRegister,
                kBakerReadBarrierBitsForRegister>;
+
+  static constexpr size_t kBitsForCheckCastTypeCheckKind =
+      MinimumBitsToStore(static_cast<size_t>(TypeCheckKind::kLast));
+  // 5 bits to encode any of the 32 ARM64 registers.
+  static constexpr size_t kBitsForCheckCastRegister = 5;
+  using CheckCastTypeCheckKindField = BitField<TypeCheckKind, 0, kBitsForCheckCastTypeCheckKind>;
+  using CheckCastRegisterField =
+      BitField<uint32_t, kBitsForCheckCastTypeCheckKind, kBitsForCheckCastRegister>;
 
   static void CheckValidReg(uint32_t reg) {
     DCHECK(reg < vixl::aarch64::lr.GetCode() &&
@@ -1205,6 +1416,14 @@ class CodeGeneratorARM64 : public CodeGenerator {
                                     uint32_t encoded_data,
                                     /*out*/ std::string* debug_name);
 
+  void CompileCheckCastStub(Arm64Assembler& assembler,
+                            uint32_t encoded_data,
+                            /*out*/ std::string* debug_name);
+
+  void CompileClinitCheckStub(Arm64Assembler& assembler,
+                              uint32_t class_reg,
+                              /*out*/ std::string* debug_name);
+
   // The PcRelativePatchInfo is used for PC-relative addressing of methods/strings/types,
   // whether through .data.img.rel.ro, .bss, or directly in the boot image.
   struct PcRelativePatchInfo : PatchInfo<vixl::aarch64::Label> {
@@ -1219,6 +1438,18 @@ class CodeGeneratorARM64 : public CodeGenerator {
 
     vixl::aarch64::Label label;
     uint32_t custom_data;
+  };
+
+  struct CheckCastStubPatchInfo {
+    explicit CheckCastStubPatchInfo(uint32_t data) : label(), custom_data(data) {}
+    vixl::aarch64::Label label;
+    uint32_t custom_data;
+  };
+
+  struct ClinitCheckStubPatchInfo {
+    explicit ClinitCheckStubPatchInfo(uint32_t cr) : label(), class_reg(cr) {}
+    vixl::aarch64::Label label;
+    uint32_t class_reg;
   };
 
   vixl::aarch64::Label* NewPcRelativePatch(const DexFile* dex_file,
@@ -1242,9 +1473,7 @@ class CodeGeneratorARM64 : public CodeGenerator {
   ArenaVector<std::unique_ptr<JumpTableARM64>> jump_tables_;
 
   LocationsBuilderARM64Neon location_builder_neon_;
-  InstructionCodeGeneratorARM64Neon instruction_visitor_neon_;
   LocationsBuilderARM64Sve location_builder_sve_;
-  InstructionCodeGeneratorARM64Sve instruction_visitor_sve_;
 
   LocationsBuilderARM64* location_builder_;
   InstructionCodeGeneratorARM64* instruction_visitor_;
@@ -1284,6 +1513,10 @@ class CodeGeneratorARM64 : public CodeGenerator {
   ArenaDeque<PatchInfo<vixl::aarch64::Label>> call_entrypoint_patches_;
   // Baker read barrier patch info.
   ArenaDeque<BakerReadBarrierPatchInfo> baker_read_barrier_patches_;
+  // Check cast stub patch info.
+  ArenaDeque<CheckCastStubPatchInfo> check_cast_stub_patches_;
+  // Class initialization check stub patch info.
+  ArenaDeque<ClinitCheckStubPatchInfo> clinit_check_stub_patches_;
 
   JitPatchesARM64 jit_patches_;
 
@@ -1302,6 +1535,48 @@ class CodeGeneratorARM64 : public CodeGenerator {
 
   friend class linker::Arm64RelativePatcherTest;
   DISALLOW_COPY_AND_ASSIGN(CodeGeneratorARM64);
+};
+
+class CodeGeneratorARM64Neon : public CodeGeneratorARM64 {
+ public:
+  CodeGeneratorARM64Neon(HGraph* graph,
+                         const CompilerOptions& compiler_options,
+                         OptimizingCompilerStats* stats)
+      : CodeGeneratorARM64(graph, compiler_options, stats) {}
+
+  bool SupportsPredicatedSIMD() const override { return false; }
+
+  void EmitInstructions() override;
+
+  Location AllocateSIMDScratchLocation(vixl::aarch64::UseScratchRegisterScope* scope) override;
+  void FreeSIMDScratchLocation(Location loc,
+                               vixl::aarch64::UseScratchRegisterScope* scope) override;
+  void LoadSIMDRegFromStack(Location destination, Location source) override;
+  void MoveSIMDRegToSIMDReg(Location destination, Location source) override;
+  void MoveToSIMDStackSlot(Location destination, Location source) override;
+  void SaveLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
+  void RestoreLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
+};
+
+class CodeGeneratorARM64Sve : public CodeGeneratorARM64 {
+ public:
+  CodeGeneratorARM64Sve(HGraph* graph,
+                        const CompilerOptions& compiler_options,
+                        OptimizingCompilerStats* stats)
+      : CodeGeneratorARM64(graph, compiler_options, stats) {}
+
+  bool SupportsPredicatedSIMD() const override { return true; }
+
+  void EmitInstructions() override;
+
+  Location AllocateSIMDScratchLocation(vixl::aarch64::UseScratchRegisterScope* scope) override;
+  void FreeSIMDScratchLocation(Location loc,
+                               vixl::aarch64::UseScratchRegisterScope* scope) override;
+  void LoadSIMDRegFromStack(Location destination, Location source) override;
+  void MoveSIMDRegToSIMDReg(Location destination, Location source) override;
+  void MoveToSIMDStackSlot(Location destination, Location source) override;
+  void SaveLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
+  void RestoreLiveRegistersHelper(LocationSummary* locations, int64_t spill_offset) override;
 };
 
 inline Arm64Assembler* ParallelMoveResolverARM64::GetAssembler() const {

@@ -29,6 +29,7 @@
 #include "base/memory_region.h"
 #include "base/pointer_size.h"
 #include "class_root.h"
+#include "dex/method_reference.h"
 #include "dex/proto_reference.h"
 #include "dex/string_reference.h"
 #include "dex/type_reference.h"
@@ -218,6 +219,7 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
   }
 
   virtual void Initialize() = 0;
+  virtual void EmitInstructions() = 0;
   virtual void Finalize();
   virtual void EmitLinkerPatches(ArenaVector<linker::LinkerPatch>* linker_patches);
   virtual bool NeedsThunkCode(const linker::LinkerPatch& patch) const;
@@ -397,6 +399,7 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
   void RecordCatchBlockInfo();
 
   const CompilerOptions& GetCompilerOptions() const { return compiler_options_; }
+  bool IsNativeDebuggable() const;
   bool EmitReadBarrier() const;
   bool EmitBakerReadBarrier() const;
   bool EmitNonBakerReadBarrier() const;
@@ -699,17 +702,33 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
   static void CreateLoadClassRuntimeCallLocationSummary(HLoadClass* cls,
                                                         Location runtime_type_index_location,
                                                         Location runtime_return_location);
-  void GenerateLoadClassRuntimeCall(HLoadClass* cls);
 
-  static void CreateLoadMethodHandleRuntimeCallLocationSummary(HLoadMethodHandle* method_handle,
-                                                             Location runtime_handle_index_location,
-                                                             Location runtime_return_location);
-  void GenerateLoadMethodHandleRuntimeCall(HLoadMethodHandle* method_handle);
+  void GenerateLoadClassRuntimeCall(HLoadClass* cls, Location temp);
+
+  void GenerateLoadClassRuntimeCall(HLoadClass* cls) {
+    GenerateLoadClassRuntimeCall(cls, cls->GetLocations()->GetTemp(0));
+  }
+
+  static void CreateLoadMethodHandleRuntimeCallLocationSummary(
+      HLoadMethodHandle* method_handle,
+      Location runtime_handle_index_location,
+      Location runtime_return_location);
+
+  void GenerateLoadMethodHandleRuntimeCall(HLoadMethodHandle* method_handle, Location temp);
+
+  void GenerateLoadMethodHandleRuntimeCall(HLoadMethodHandle* method_handle) {
+    GenerateLoadMethodHandleRuntimeCall(method_handle, method_handle->GetLocations()->GetTemp(0));
+  }
 
   static void CreateLoadMethodTypeRuntimeCallLocationSummary(HLoadMethodType* method_type,
                                                              Location runtime_type_index_location,
                                                              Location runtime_return_location);
-  void GenerateLoadMethodTypeRuntimeCall(HLoadMethodType* method_type);
+
+  void GenerateLoadMethodTypeRuntimeCall(HLoadMethodType* method_type, Location temp);
+
+  void GenerateLoadMethodTypeRuntimeCall(HLoadMethodType* method_type) {
+    GenerateLoadMethodTypeRuntimeCall(method_type, method_type->GetLocations()->GetTemp(0));
+  }
 
   static uint32_t GetBootImageOffset(ObjPtr<mirror::Object> object)
       REQUIRES_SHARED(Locks::mutator_lock_);
@@ -783,15 +802,12 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
   static QuickEntrypointEnum GetArrayAllocationEntrypoint(size_t component_size_shift);
   static ScaleFactor ScaleFactorForType(DataType::Type type);
 
-  static void CopyConstantTableData(HLoadConstantTableEntry* load, /*out*/ uint8_t* buffer);
-
   ArrayRef<const uint8_t> GetCode() const {
     return ArrayRef<const uint8_t>(GetAssembler().CodeBufferBaseAddress(),
                                    GetAssembler().CodeSize());
   }
 
   virtual HGraphVisitor* GetLocationBuilder() = 0;
-  virtual HGraphVisitor* GetInstructionVisitor() = 0;
 
   // Returns true if `invoke` is an intrinsic with code generation that it is truly there and
   // call-free (not unimplemented, no bail on instruction features, or call on slow path).
@@ -801,7 +817,30 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
   // creating locations as side effects!
   virtual bool IsIntrinsicCallFree(HInvoke* invoke) const = 0;
 
- protected:
+  template <typename SlowPathType>
+  SlowPathType* GetInvokeInterfaceSlowPath(HInvokeInterface* invoke) {
+    MethodLoadKind load_kind = invoke->GetHiddenArgumentLoadKind();
+    MethodReference method_ref = invoke->GetMethodReference();
+    auto key = std::make_pair(load_kind, method_ref);
+    return static_cast<SlowPathType*>(invoke_interface_slow_paths_.GetOrCreate(key, [&] {
+      SlowPathType* slow_path = new (GetScopedAllocator()) SlowPathType(invoke);
+      AddSlowPath(slow_path);
+      return static_cast<SlowPathCode*>(slow_path);
+    }));
+  }
+
+  template <typename SlowPathType>
+  SlowPathType* GetInvokeStaticSlowPath(HInvokeStaticOrDirect* invoke) {
+    MethodLoadKind load_kind = invoke->GetMethodLoadKind();
+    MethodReference method_ref = invoke->GetResolvedMethodReference();
+    auto key = std::make_pair(load_kind, method_ref);
+    return static_cast<SlowPathType*>(invoke_static_or_direct_slow_paths_.GetOrCreate(key, [&] {
+      SlowPathType* slow_path = new (GetScopedAllocator()) SlowPathType(invoke);
+      AddSlowPath(slow_path);
+      return static_cast<SlowPathCode*>(slow_path);
+    }));
+  }
+
   // Patch info used for recording locations of required linker patches and their targets,
   // i.e. target method, string, type or code identified by their dex file and index,
   // or boot image .data.img.rel.ro entries identified by the boot image offset.
@@ -884,6 +923,97 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
     return raw_pointer_to_labels_array + block->GetBlockId();
   }
 
+  template <bool kEmitExtraInformation, typename Visitor>
+  void DoEmitInstructions(Visitor* visitor) ALWAYS_INLINE {
+    DCHECK_IMPLIES(!kEmitExtraInformation, !IsNativeDebuggable());
+    DCHECK_IMPLIES(!kEmitExtraInformation, GetDisassemblyInformation() == nullptr);
+    DisassemblyInformation* disasm_info =
+        kEmitExtraInformation ? GetDisassemblyInformation() : nullptr;
+
+    size_t frame_start = disasm_info != nullptr ? GetAssembler()->CodeSize() : 0u;
+    GenerateFrameEntry();
+    DCHECK_EQ(GetAssembler()->cfi().GetCurrentCFAOffset(), static_cast<int>(frame_size_));
+    if (disasm_info_ != nullptr) {
+      disasm_info_->SetFrameEntryInterval(frame_start, GetAssembler()->CodeSize());
+    }
+
+    for (size_t e = block_order_->size(); current_block_index_ < e; ++current_block_index_) {
+      HBasicBlock* block = (*block_order_)[current_block_index_];
+      // Don't generate code for an empty block. Its predecessors will branch to its successor
+      // directly. Also, the label of that block will not be emitted, so this helps catch
+      // errors where we reference that label.
+      if (IsSingleJump(block)) {
+        continue;
+      }
+      Bind(block);
+
+      // This ensures that we have correct native line mapping for all native instructions.
+      // It is necessary to make stepping over a statement work. Otherwise, any initial
+      // instructions (e.g. moves) would be assumed to be the start of next statement.
+      if (kEmitExtraInformation) {
+        MaybeRecordNativeDebugInfoForBlockEntry(block->GetDexPc());
+      }
+
+      // Visit instructions as in `CRTPGraphVisitor<>::VisitNonPhiInstructions()`
+      // but with extra code before `Dispatch()`.
+      HInstruction* next = block->GetFirstInstruction();
+      DCHECK(next != nullptr);
+      bool is_control_flow = false;
+      do {
+        HInstruction* current = next;
+        DCHECK(!current->IsPhi());
+        next = current->GetNext();
+
+        if (kEmitExtraInformation && current->HasEnvironment()) {
+          // Catch StackMaps are dealt with later on in `RecordCatchBlockInfo`.
+          if (block->IsCatchBlock() && block->GetFirstInstruction() == current) {
+            DCHECK(current->IsNop());
+            // Note: If `kEmitExtraInformation` is false, we shall dispatch the `HNop` below
+            // because this code is guarded above. Code generators do not emit any instruction
+            // in `VisitNop()`.
+            continue;
+          }
+
+          // Create stackmap for HNop or any instruction which calls native code.
+          // Note that we need correct mapping for the native PC of the call instruction,
+          // so the runtime's stackmap is not sufficient since it is at PC after the call.
+          MaybeRecordNativeDebugInfo(current, block->GetDexPc());
+        }
+        size_t start_offset = disasm_info != nullptr ? GetAssembler()->CodeSize() : 0u;
+        DCHECK(CheckTypeConsistency(current));
+        is_control_flow =
+            CRTPGraphVisitor<Visitor>::template Dispatch</*kReturnIsControlFlow=*/ true>(
+                visitor, current);
+        if (disasm_info != nullptr) {
+          disasm_info->AddInstructionInterval(
+              current, start_offset, GetAssembler()->CodeSize());
+        }
+
+        DCHECK_EQ(is_control_flow, current->IsControlFlow()) << current->DebugName();
+        DCHECK_EQ(is_control_flow, next == nullptr) << current->DebugName();
+        // Visitors are not allowed to remove the next instruction from the block.
+        DCHECK_IMPLIES(next != nullptr, next->IsInBlock()) << current->DebugName();
+      } while (!is_control_flow);
+    }
+  }
+
+  template <typename Visitor>
+  void DoEmitInstructions(Visitor* visitor) ALWAYS_INLINE {
+    if (LIKELY(!IsNativeDebuggable()) && LIKELY(GetDisassemblyInformation() == nullptr)) {
+      DoEmitInstructions</*kEmitExtraInformation=*/ false>(visitor);
+    } else {
+      DoEmitInstructions</*kEmitExtraInformation=*/ true>(visitor);
+    }
+  }
+
+  // Returns true if the `block` emits nothing but a jump.
+  static bool IsSingleJump(HBasicBlock* block) {
+    HLoopInformation* loop_info = block->GetLoopInformation();
+    return (block->IsSingleGoto() || block->IsSingleTryBoundary())
+           // Back edges generate a suspend check.
+           && (loop_info == nullptr || !loop_info->IsBackEdge(*block));
+  }
+
   SlowPathCode* GetCurrentSlowPath() {
     return current_slow_path_;
   }
@@ -932,8 +1062,15 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
 
   // The order to use for code generation.
   const ArenaVector<HBasicBlock*>* block_order_;
-
   DisassemblyInformation* disasm_info_;
+
+  // Shared slow paths for interface invokes.
+  ArenaSafeMap<std::pair<MethodLoadKind, MethodReference>, SlowPathCode*>
+      invoke_interface_slow_paths_;
+
+  // Shared slow paths for static/direct invokes.
+  ArenaSafeMap<std::pair<MethodLoadKind, MethodReference>, SlowPathCode*>
+      invoke_static_or_direct_slow_paths_;
 
  private:
   void InitializeCodeGenerationData();
@@ -976,10 +1113,11 @@ class CodeGenerator : public DeletableArenaObject<kArenaAllocCodeGenerator> {
   // needs the environment including a valid stack frame.
   bool requires_current_method_;
 
-  // The CodeGenerationData contains a ScopedArenaAllocator intended for reusing the
-  // ArenaStack memory allocated in previous passes instead of adding to the memory
-  // held by the ArenaAllocator. This ScopedArenaAllocator is created in
-  // CodeGenerator::Compile() and remains alive until the CodeGenerator is destroyed.
+  // At the start of `CodeGenerator::Compile()`, we create a new `ScopedArenaAllocator`
+  // to reuse the `ArenaStack` memory allocated in previous passes instead of adding
+  // to the memory held by the ArenaAllocator. We use it for the `CodeGenerationData`
+  // and other data as needed. It remains alive until the CodeGenerator is destroyed.
+  std::optional<ScopedArenaAllocator> code_generation_data_allocator_;
   std::unique_ptr<CodeGenerationData> code_generation_data_;
 
   // Which intrinsics we don't have handcrafted code for.
@@ -1131,16 +1269,57 @@ class SlowPathGenerator {
   DISALLOW_COPY_AND_ASSIGN(SlowPathGenerator);
 };
 
-class InstructionCodeGenerator : public HGraphVisitor {
+class InstructionCodeGenerator {
  public:
   InstructionCodeGenerator(HGraph* graph, CodeGenerator* codegen)
-      : HGraphVisitor(graph),
-        deopt_slow_paths_(graph, codegen) {}
+      : deopt_slow_paths_(graph, codegen),
+        graph_(graph) {}
+
+  HGraph* GetGraph() const { return graph_; }
+
+  [[noreturn]] void VisitInstruction(HInstruction* instruction) {
+    LOG(FATAL) << "Unreachable instruction " << instruction->DebugName()
+               << "#" << instruction->GetId();
+    UNREACHABLE();
+  }
+
+  [[noreturn]] void NoSIMDForInstruction(HInstruction* instruction) {
+    LOG(FATAL) << "No SIMD for " << instruction->DebugName() << "#" << instruction->GetId();
+    UNREACHABLE();
+  }
+
+#define DECLARE_VISIT_INSTRUCTION(name, super)     \
+  void Visit##name(H##name* instr);
+  FOR_EACH_CONCRETE_INSTRUCTION(DECLARE_VISIT_INSTRUCTION)
+#undef DECLARE_VISIT_INSTRUCTION
+
+  // The default `ForwardVisit()` function, identical to the `CRTPGraphVisitor<>` implementation.
+  // `InstructionCodeGenerator*` classes do not inherit from `CRTPGraphVisitor<>`.
+  //
+  // Overloads for instruction visit functions declared directly in the `InstructionCodeGenerator`
+  // are provided below and forward to the `VisitInstruction()` which should never be reached.
+  // This allows architecture-specific codegens to provide a shared unreachable code path for
+  // for other architectures' instructions without explicitly mentioning them.
+  template <typename U, typename I>
+  static consteval auto ForwardVisit(void (U::*visit)(I*)) {
+    return visit;
+  }
+
+#define DEFINE_FORWARD_VISIT(name, super)                                                 \
+  static consteval auto ForwardVisit(void (InstructionCodeGenerator::*visit)(H##name*)) { \
+    DCHECK(visit == &InstructionCodeGenerator::Visit##name);                              \
+    return &InstructionCodeGenerator::VisitInstruction;                                   \
+  }
+  FOR_EACH_CONCRETE_INSTRUCTION(DEFINE_FORWARD_VISIT)
+#undef DEFINE_FORWARD_VISIT
 
  protected:
   // Add slow-path generator for each instruction/slow-path combination that desires sharing.
   // TODO: under current regime, only deopt sharing make sense; extend later.
   SlowPathGenerator<HDeoptimize> deopt_slow_paths_;
+
+ private:
+  HGraph* graph_;
 };
 
 // Tests if slow-paths for both instructions save the same set of live registers.

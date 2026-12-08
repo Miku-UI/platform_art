@@ -39,11 +39,14 @@ class StubTest_ReadBarrierForRoot_Test;
 namespace mirror {
 
 // String Compression
-static constexpr bool kUseStringCompression = true;
 enum class StringCompressionFlag : uint32_t {
     kCompressed = 0u,
     kUncompressed = 1u
 };
+
+// Witten in place of a character that cannot be represented. This may happen if
+// a byte is changed under a concurrent write to the array being decoded.
+static constexpr char kBadUtf8ReplacementChar = '?';
 
 // C++ mirror of java.lang.String
 class MANAGED String final : public Object {
@@ -77,7 +80,7 @@ class MANAGED String final : public Object {
   static size_t SizeOf(int32_t count) {
     size_t size = sizeof(String);
     int32_t len = GetLengthFromCount(count);
-    if (kUseStringCompression && IsCompressed(count)) {
+    if (IsCompressed(count)) {
       size += sizeof(uint8_t) * len;
     } else {
       size += sizeof(uint16_t) * len;
@@ -145,6 +148,14 @@ class MANAGED String final : public Object {
                                                          int32_t offset,
                                                          int32_t high_byte,
                                                          gc::AllocatorType allocator_type)
+      REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Roles::uninterruptible_);
+
+  template <bool kIsInstrumented = true>
+  ALWAYS_INLINE static ObjPtr<String> AllocAsciiFromByteArray(Thread* self,
+                                                              int32_t byte_length,
+                                                              Handle<ByteArray> array,
+                                                              int32_t offset,
+                                                              gc::AllocatorType allocator_type)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Roles::uninterruptible_);
 
   template <bool kIsInstrumented = true>
@@ -244,13 +255,15 @@ class MANAGED String final : public Object {
 
   template<VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags>
   bool IsCompressed() REQUIRES_SHARED(Locks::mutator_lock_) {
-    return kUseStringCompression && IsCompressed(GetCount());
+    return IsCompressed(GetCount());
   }
 
   bool IsValueNull() REQUIRES_SHARED(Locks::mutator_lock_);
 
   template<typename MemoryType>
   static bool AllASCII(const MemoryType* chars, const int length);
+
+  ALWAYS_INLINE static size_t CountLeadingAscii(const uint8_t* bytes, size_t length);
 
   static bool DexFileStringAllASCII(const char* chars, const int length);
 
@@ -259,22 +272,18 @@ class MANAGED String final : public Object {
   }
 
   ALWAYS_INLINE static StringCompressionFlag GetCompressionFlagFromCount(int32_t count) {
-    return kUseStringCompression
-        ? static_cast<StringCompressionFlag>(static_cast<uint32_t>(count) & 1u)
-        : StringCompressionFlag::kUncompressed;
+    return static_cast<StringCompressionFlag>(static_cast<uint32_t>(count) & 1u);
   }
 
   ALWAYS_INLINE static int32_t GetLengthFromCount(int32_t count) {
-    return kUseStringCompression ? static_cast<int32_t>(static_cast<uint32_t>(count) >> 1) : count;
+    return static_cast<int32_t>(static_cast<uint32_t>(count) >> 1);
   }
 
   ALWAYS_INLINE static int32_t GetFlaggedCount(int32_t length, bool compressible) {
-    return kUseStringCompression
-        ? static_cast<int32_t>((static_cast<uint32_t>(length) << 1) |
-                               (static_cast<uint32_t>(compressible
-                                                          ? StringCompressionFlag::kCompressed
-                                                          : StringCompressionFlag::kUncompressed)))
-        : length;
+    return static_cast<int32_t>(
+        (static_cast<uint32_t>(length) << 1) |
+        (static_cast<uint32_t>(compressible ? StringCompressionFlag::kCompressed
+                                            : StringCompressionFlag::kUncompressed)));
   }
 
   // Returns a human-readable equivalent of 'descriptor'. So "I" would be "int",

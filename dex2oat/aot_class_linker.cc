@@ -16,6 +16,7 @@
 
 #include "aot_class_linker.h"
 
+#include "art_field-inl.h"
 #include "base/stl_util.h"
 #include "class_status.h"
 #include "compiler_callbacks.h"
@@ -33,7 +34,8 @@ namespace art HIDDEN {
 
 AotClassLinker::AotClassLinker(InternTable* intern_table)
     : ClassLinker(intern_table, /*fast_class_not_found_exceptions=*/ false),
-      preinitialization_transactions_() {}
+      preinitialization_transactions_(),
+      dex_files_(nullptr) {}
 
 AotClassLinker::~AotClassLinker() {}
 
@@ -44,6 +46,12 @@ bool AotClassLinker::CanAllocClass() {
     return false;
   }
   return ClassLinker::CanAllocClass();
+}
+
+bool AotClassLinker::IsInDexFiles(mirror::Class* klass) {
+  return dex_files_ != nullptr &&
+         std::find(dex_files_->begin(), dex_files_->end(), &klass->GetDexFile()) !=
+             dex_files_->end();
 }
 
 // Wrap the original InitializeClass with creation of transaction when in strict mode.
@@ -73,28 +81,38 @@ bool AotClassLinker::InitializeClass(Thread* self,
     CHECK(klass->IsThrowableClass()) << klass->PrettyDescriptor();
   }
 
-  // When in strict_mode, don't initialize a class if it belongs to boot but not initialized.
-  if (strict_mode && klass->IsBootStrapClassLoaded()) {
-    AbortTransactionF(self,
-                      "Can't resolve %s because it is an uninitialized boot class.",
-                      klass->PrettyTypeOf().c_str());
-    return false;
-  }
-
-  // Don't initialize klass if it's superclass is not initialized, because superclass might abort
-  // the transaction and rolled back after klass's change is commited.
-  if (strict_mode && !klass->IsInterface() && klass->HasSuperClass()) {
-    if (klass->GetSuperClass()->GetStatus() == ClassStatus::kInitializing) {
+  if (strict_mode) {
+    if (klass->IsBootStrapClassLoaded()) {
+      // When in strict_mode, don't initialize a class if it belongs to boot but not initialized.
       AbortTransactionF(self,
-                        "Can't resolve %s because it's superclass is not initialized.",
+                        "Can't resolve %s because it is an uninitialized boot class.",
+                        klass->PrettyTypeOf().c_str());
+      return false;
+    } else if (!IsInDexFiles(klass.Get())) {
+      // Don't initialize klass that comes from a class loader context library (not the app itself).
+      // Such classes may be unverified. Verification attempt may fail, causing aborted transaction,
+      // which is ignored by the verifier (it attempts to proceed instead of returning immediately).
+      AbortTransactionF(self,
+                        "Can't resolve %s because it's in unverified class loader context library.",
                         klass->PrettyTypeOf().c_str());
       return false;
     }
-  }
 
-  if (strict_mode) {
+    // Don't initialize klass if it's superclass is not initialized, because superclass might abort
+    // the transaction and rolled back after klass's change is committed.
+    if (!klass->IsInterface() && klass->HasSuperClass()) {
+      if (klass->GetSuperClass()->GetStatus() == ClassStatus::kInitializing) {
+        AbortTransactionF(self,
+                          "Can't resolve %s because it's superclass is not initialized.",
+                          klass->PrettyTypeOf().c_str());
+        return false;
+      }
+    }
+
+
     EnterTransactionMode(/*strict=*/ true, klass.Get());
   }
+
   bool success = ClassLinker::InitializeClass(self, klass, can_init_statics, can_init_parents);
 
   if (strict_mode) {
@@ -108,6 +126,22 @@ bool AotClassLinker::InitializeClass(Thread* self,
     }
   }
   return success;
+}
+
+bool AotClassLinker::VerifyClassUsingOatFile(Thread* self,
+                                             const DexFile& dex_file,
+                                             Handle<mirror::Class> klass,
+                                             ClassStatus& oat_file_class_status) {
+  // If we're compiling, we can only verify the class using the oat file if
+  // we are not compiling the image or if the class we're verifying is not part of
+  // the compilation unit (app - dependencies).
+  // Be conservative (forbid verification) in case there aren't any dex files.
+  if (dex_files_ == nullptr ||
+      std::find(dex_files_->begin(), dex_files_->end(), &dex_file) != dex_files_->end()) {
+    return false;
+  }
+
+  return ClassLinker::VerifyClassUsingOatFile(self, dex_file, klass, oat_file_class_status);
 }
 
 verifier::FailureKind AotClassLinker::PerformClassVerification(
@@ -242,11 +276,13 @@ const SdkChecker* AotClassLinker::GetSdkChecker() const {
   return sdk_checker_.get();
 }
 
-bool AotClassLinker::DenyAccessBasedOnPublicSdk(ArtMethod* art_method) const {
-  return sdk_checker_ != nullptr && sdk_checker_->ShouldDenyAccess(art_method);
+bool AotClassLinker::DenyAccessBasedOnPublicSdk(ObjPtr<mirror::Class> declaring_class,
+                                                ArtMethod* art_method) const {
+  return sdk_checker_ != nullptr && sdk_checker_->ShouldDenyAccess(declaring_class, art_method);
 }
-bool AotClassLinker::DenyAccessBasedOnPublicSdk(ArtField* art_field) const {
-  return sdk_checker_ != nullptr && sdk_checker_->ShouldDenyAccess(art_field);
+bool AotClassLinker::DenyAccessBasedOnPublicSdk(ObjPtr<mirror::Class> declaring_class,
+                                                ArtField* art_field) const {
+  return sdk_checker_ != nullptr && sdk_checker_->ShouldDenyAccess(declaring_class, art_field);
 }
 bool AotClassLinker::DenyAccessBasedOnPublicSdk(std::string_view type_descriptor) const {
   return sdk_checker_ != nullptr && sdk_checker_->ShouldDenyAccess(type_descriptor);

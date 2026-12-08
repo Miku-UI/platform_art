@@ -176,8 +176,8 @@ enum class ThreadFlag : uint32_t {
   // in any case not check for such requests; other clients of SuspendAll might.
   // Prevents a situation in which we are asked to suspend just before we suspend all
   // other threads, and then notice the suspension request and suspend ourselves,
-  // leading to deadlock. Guarded by thread_suspend_count_lock_ .
-  // Should not ever be set when we try to transition to kRunnable.
+  // leading to deadlock. Modified only by the thread itself while holding
+  // thread_suspend_count_lock_. Should not ever be set when we try to transition to kRunnable.
   // TODO(b/296639267): Generalize use to prevent SuspendAll from blocking
   // in-progress GC.
   kSuspensionImmune = 1u << 6,
@@ -225,6 +225,8 @@ enum VirtualThreadFlag : uint8_t {
   kParking = 1u << 1,
   // The flag is set when a virtual thread is being unparked and mounted from the carrier thread.
   kUnparking = 1u << 2,
+  // The flag is set when a virtual thread is forced to execute in the switch interpreter mode.
+  kForceSwitchInterpreter = 1u << 3,
 };
 
 // ART uses two types of ABI/code: quick and native.
@@ -394,7 +396,10 @@ class EXPORT Thread {
   void AllowThreadSuspension() REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Process pending thread suspension request and handle if pending.
-  void CheckSuspend(bool implicit = false) REQUIRES_SHARED(Locks::mutator_lock_);
+  void CheckSuspend() REQUIRES_SHARED(Locks::mutator_lock_);
+  // The same, but for checks that were triggered by a signal handler and thus also require signal
+  // stack cleanup.
+  void CheckSuspendImplicit() REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Process a pending empty checkpoint if pending.
   void CheckEmptyCheckpointFromWeakRefAccess(BaseMutex* cond_var_mutex);
@@ -717,9 +722,7 @@ class EXPORT Thread {
   int GetCachedNiceness() const REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Guaranteed to be non-zero.
-  uint32_t GetThreadId() const {
-    return tls32_.thin_lock_thread_id;
-  }
+  uint32_t GetThreadId() const { return tls32_.thread_id; }
 
   // Returns the thread id used for java monitor lock purpose. If a virtual thread is mounted on
   // this platform thread, the thread id of the virtual thread is returned.
@@ -789,13 +792,13 @@ class EXPORT Thread {
   }
 
   // Set the current Thread object returned by Thread.currentThread().
-  void SetCurrentPeer(mirror::Object* peer) REQUIRES_SHARED(Locks::mutator_lock_) {
+  void SetCurrentPeer(ObjPtr<mirror::Object> peer) REQUIRES_SHARED(Locks::mutator_lock_) {
     DCHECK(Thread::Current() == this) << "Don't call this from another thread.";
-    tlsPtr_.current_peer = peer;
+    tlsPtr_.current_peer = peer.Ptr();
   }
 
   // Get the current Thread object returned by Thread.currentThread().
-  mirror::Object* GetCurrentPeer() REQUIRES_SHARED(Locks::mutator_lock_) {
+  ObjPtr<mirror::Object> GetCurrentPeer() REQUIRES_SHARED(Locks::mutator_lock_) {
     DCHECK(Thread::Current() == this) << "Don't call this from another thread.";
     return tlsPtr_.current_peer;
   }
@@ -1041,6 +1044,7 @@ class EXPORT Thread {
   ALWAYS_INLINE void SetMountedVirtualThreadData(MountedVirtualThreadData* data)
       REQUIRES(Locks::thread_list_lock_) {
     DCHECK_EQ(this, Thread::Current());
+    tls32_.monitor_thread_id = data == nullptr ? tls32_.thread_id : data->virtual_thread_id_;
     tlsPtr_.mounted_virtual_thread_data.store(data, std::memory_order_release);
   }
 
@@ -1135,11 +1139,17 @@ class EXPORT Thread {
   // Offsets of various members of native Thread class, used by compiled code.
   //
 
+  template <PointerSize pointer_size>
+  static constexpr ThreadOffset<pointer_size> ThreadIdOffset() {
+    return ThreadOffset<pointer_size>(OFFSETOF_MEMBER(Thread, tls32_) +
+                                      OFFSETOF_MEMBER(tls_32bit_sized_values, thread_id));
+  }
+
   template<PointerSize pointer_size>
-  static constexpr ThreadOffset<pointer_size> ThinLockIdOffset() {
+  static constexpr ThreadOffset<pointer_size> MonitorThreadIdOffset() {
     return ThreadOffset<pointer_size>(
         OFFSETOF_MEMBER(Thread, tls32_) +
-        OFFSETOF_MEMBER(tls_32bit_sized_values, thin_lock_thread_id));
+        OFFSETOF_MEMBER(tls_32bit_sized_values, monitor_thread_id));
   }
 
   template<PointerSize pointer_size>
@@ -1464,7 +1474,7 @@ class EXPORT Thread {
   }
 
   bool GetIsGcMarking() const {
-    DCHECK(gUseReadBarrier);
+    DCHECK_IMPLIES(tls32_.is_gc_marking, gUseReadBarrier);
     return tls32_.is_gc_marking;
   }
 
@@ -1765,8 +1775,12 @@ class EXPORT Thread {
         Locks::thread_list_lock_->IsExclusiveHeld(Thread::Current()))
       << "Please suspend this thread or acquire thread_list_lock from another thread. "
       << "See the doc of mounted_virtual_thread_data field for details.";
-    return (tls32_.force_interpreter_count != 0) ||
-        tlsPtr_.mounted_virtual_thread_data.load(std::memory_order_relaxed) != nullptr;
+    if (tls32_.force_interpreter_count != 0) {
+      return true;
+    }
+    MountedVirtualThreadData* data =
+        tlsPtr_.mounted_virtual_thread_data.load(std::memory_order_relaxed);
+    return data != nullptr && (data->flags_ & kForceSwitchInterpreter) != 0;
   }
 
   bool IncrementMakeVisiblyInitializedCounter() {
@@ -2279,7 +2293,8 @@ class EXPORT Thread {
     explicit tls_32bit_sized_values(bool is_daemon)
         : state_and_flags(0u),
           suspend_count(0),
-          thin_lock_thread_id(0),
+          thread_id(0),
+          monitor_thread_id(0),
           tid(0),
           daemon(is_daemon),
           throwing_OutOfMemoryError(false),
@@ -2308,12 +2323,16 @@ class EXPORT Thread {
     // at the next poll.
     int suspend_count GUARDED_BY(Locks::thread_suspend_count_lock_);
 
-    // Thin lock thread id. This is a small integer used by the thin lock implementation.
+    // Thread id. This is a small integer used by the thin lock implementation.
     // This is not to be confused with the native thread's tid, nor is it the value returned
     // by java.lang.Thread.getId --- this is a distinct value, used only for locking. One
     // important difference between this id and the ids visible to managed code is that these
     // ones get reused (to ensure that they fit in the number of bits available).
-    uint32_t thin_lock_thread_id;
+    uint32_t thread_id;
+
+    // It's the virtual thread id if a virtual thread is mounted onto this carrier thread.
+    // Otherwise, this value should have the same value as thread_id.
+    uint32_t monitor_thread_id;
 
     // System thread id.
     uint32_t tid;
@@ -2344,7 +2363,8 @@ class EXPORT Thread {
     // Thread "interrupted" status; stays raised until queried or thrown.
     Atomic<bool32_t> interrupted;
 
-    AtomicInteger park_state_;
+    // Contains kPermitAvailable, kNoPermit, or kNoPermitWaiterWaiting; see Thread::Park().
+    Atomic<uint32_t> park_state_;
 
     // Determines whether the thread is allowed to directly access a weak ref
     // (Reference::GetReferent() and system weaks) and to potentially mark an object alive/gray.

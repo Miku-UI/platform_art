@@ -47,10 +47,12 @@ class AotClassLinker : public ClassLinker {
   const SdkChecker* GetSdkChecker() const;
 
   // Verifies if the method is accessible according to the SdkChecker (if installed).
-  bool DenyAccessBasedOnPublicSdk(ArtMethod* art_method) const override
+  bool DenyAccessBasedOnPublicSdk(ObjPtr<mirror::Class> declaring_class,
+                                  ArtMethod* art_method) const override
       REQUIRES_SHARED(Locks::mutator_lock_);
   // Verifies if the field is accessible according to the SdkChecker (if installed).
-  bool DenyAccessBasedOnPublicSdk(ArtField* art_field) const override
+  bool DenyAccessBasedOnPublicSdk(ObjPtr<mirror::Class> declaring_class,
+                                  ArtField* art_field) const override
       REQUIRES_SHARED(Locks::mutator_lock_);
   // Verifies if the descriptor is accessible according to the SdkChecker (if installed).
   bool DenyAccessBasedOnPublicSdk(std::string_view type_descriptor) const override;
@@ -144,6 +146,17 @@ class AotClassLinker : public ClassLinker {
   // Get transactional switch interpreter entrypoint for AOT compilation.
   const void* GetTransactionalInterpreter() override;
 
+  void SetDexFiles(const std::vector<const DexFile*>* dex_files) {
+    dex_files_ = dex_files;
+  }
+
+  bool VerifyClassUsingOatFile(Thread* self,
+                               const DexFile& dex_file,
+                               Handle<mirror::Class> klass,
+                               ClassStatus& oat_file_class_status) override
+      REQUIRES_SHARED(Locks::mutator_lock_)
+      REQUIRES(!Locks::dex_lock_);
+
  protected:
   // Overridden version of PerformClassVerification allows skipping verification if the class was
   // previously verified but unloaded.
@@ -170,6 +183,8 @@ class AotClassLinker : public ClassLinker {
       REQUIRES_SHARED(Locks::mutator_lock_)
       REQUIRES(!Locks::dex_lock_);
 
+  bool IsInDexFiles(mirror::Class* klass) REQUIRES_SHARED(Locks::mutator_lock_);
+
  private:
   std::unique_ptr<SdkChecker> sdk_checker_;
 
@@ -178,6 +193,8 @@ class AotClassLinker : public ClassLinker {
   // handled under a stack discipline. Because GC needs to go over all transactions, we choose list
   // as substantial data structure instead of stack.
   std::forward_list<Transaction> preinitialization_transactions_;
+
+  const std::vector<const DexFile*>* dex_files_;
 };
 
 }  // namespace art

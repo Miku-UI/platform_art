@@ -54,6 +54,7 @@
 #include "dex/type_lookup_table.h"
 #include "dex/type_reference.h"
 #include "dex/verification_results.h"
+#include "dex2oat_sigbus_handler.h"
 #include "driver/compiled_method-inl.h"
 #include "driver/compiler_driver-inl.h"
 #include "driver/compiler_options.h"
@@ -95,6 +96,12 @@ namespace {  // anonymous namespace
 static constexpr bool kOatWriterForceOatCodeLayout = false;
 
 static constexpr bool kOatWriterDebugOatCodeLayout = false;
+
+enum MethodHotness : uint32_t {
+  kPostStartupBit = 1u << 0,
+  kHotBit = 1u << 1,
+  kStartupBit = 1u << 2,
+};
 
 using UnalignedDexFileHeader __attribute__((__aligned__(1))) = DexFile::Header;
 
@@ -516,7 +523,8 @@ bool OatWriter::AddDexFileSource(File&& dex_file_fd, const char* location) {
   std::string error_msg;
   ArtDexFileLoader loader(&dex_file_fd, location);
   std::vector<std::unique_ptr<const DexFile>> dex_files;
-  if (!loader.Open(/*verify=*/false,
+  if (!loader.Open(location,
+                   /*verify=*/false,
                    /*verify_checksum=*/false,
                    &error_msg,
                    &dex_files)) {
@@ -533,7 +541,7 @@ bool OatWriter::AddDexFileSource(File&& dex_file_fd, const char* location) {
 bool OatWriter::AddVdexDexFilesSource(const VdexFile& vdex_file, const char* location) {
   DCHECK(write_state_ == WriteState::kAddingDexFileSources);
   DCHECK(vdex_file.HasDexSection());
-  auto container = std::make_shared<MemoryDexFileContainer>(vdex_file.Begin(), vdex_file.End());
+  auto storage = DexFileLoader::CreateMemoryDexStorage(vdex_file.Begin(), vdex_file.End());
   const uint8_t* current_dex_data = nullptr;
   size_t i = 0;
   for (; i < vdex_file.GetNumberOfDexFiles(); ++i) {
@@ -548,8 +556,8 @@ bool OatWriter::AddVdexDexFilesSource(const VdexFile& vdex_file, const char* loc
       return false;
     }
     // We used `zipped_dex_file_locations_` to keep the strings in memory.
-    std::string multidex_location = DexFileLoader::GetMultiDexLocation(location, i);
-    if (!AddRawDexFileSource(container,
+    DexLocation multidex_location(location, i);
+    if (!AddRawDexFileSource(storage,
                              current_dex_data,
                              multidex_location.c_str(),
                              vdex_file.GetLocationChecksum(i))) {
@@ -570,16 +578,17 @@ bool OatWriter::AddVdexDexFilesSource(const VdexFile& vdex_file, const char* loc
 }
 
 // Add dex file source from raw memory.
-bool OatWriter::AddRawDexFileSource(const std::shared_ptr<DexFileContainer>& container,
+bool OatWriter::AddRawDexFileSource(const std::shared_ptr<DexStorage>& storage,
                                     const uint8_t* dex_file_begin,
                                     const char* location,
                                     uint32_t location_checksum) {
   DCHECK(write_state_ == WriteState::kAddingDexFileSources);
   std::string error_msg;
-  ArtDexFileLoader loader(container->Begin(), container->Size(), location);
-  CHECK_GE(dex_file_begin, container->Begin());
-  CHECK_LE(dex_file_begin, container->End());
-  auto dex_file = loader.OpenOne(dex_file_begin - container->Begin(),
+  ArtDexFileLoader loader(storage->Begin(), storage->Size());
+  CHECK_GE(dex_file_begin, storage->Begin());
+  CHECK_LE(dex_file_begin, storage->End());
+  auto dex_file = loader.OpenOne(DexLocation(location),
+                                 dex_file_begin - storage->Begin(),
                                  location_checksum,
                                  nullptr,
                                  /*verify=*/false,
@@ -1124,16 +1133,14 @@ class OatWriter::LayoutCodeMethodVisitor final : public OatDexMethodVisitor {
         // Note: Bin-to-bin order does not matter. If the kernel does or does not read-ahead
         // any memory, it only goes into the buffer cache and does not grow the PSS until the
         // first time that memory is referenced in the process.
-        constexpr uint32_t kStartupBit = 4u;
-        constexpr uint32_t kHotBit = 2u;
-        constexpr uint32_t kPostStartupBit = 1u;
         hotness_bits =
-            (pci->IsHotMethod(profile_index_, method_index) ? kHotBit : 0u) |
-            (pci->IsStartupMethod(profile_index_, method_index) ? kStartupBit : 0u) |
-            (pci->IsPostStartupMethod(profile_index_, method_index) ? kPostStartupBit : 0u);
+            (pci->IsHotMethod(profile_index_, method_index) ? MethodHotness::kHotBit : 0u) |
+            (pci->IsStartupMethod(profile_index_, method_index) ? MethodHotness::kStartupBit : 0u) |
+            (pci->IsPostStartupMethod(profile_index_, method_index) ? MethodHotness::kPostStartupBit
+                                                                    : 0u);
         if (kIsDebugBuild) {
           // Check for bins that are always-empty given a real profile.
-          if (hotness_bits == kHotBit) {
+          if (hotness_bits == MethodHotness::kHotBit) {
             // This is not fatal, so only warn.
             LOG(WARNING) << "Method " << method_ref.PrettyMethod() << " was hot but wasn't marked "
                          << "either start-up or post-startup. Possible corrupted profile?";
@@ -1285,6 +1292,23 @@ class OatWriter::LayoutReserveOffsetCodeMethodVisitor : public OrderedMethodVisi
       offset_ += code_size;
     }
 
+    // All startup methods are sorted before non-startup methods by LayoutCodeMethodVisitor
+    // (via OrderedMethodData::operator< with MethodHotness::kStartupBit as the highest-order bit).
+    // As a result, all startup methods are laid out contiguously at the start of the executable
+    // section, and offset_after_last_startup_method_ marks the boundary between startup and
+    // non-startup code.
+    if ((method_data.hotness_bits & MethodHotness::kStartupBit) != 0) {
+      if (!kOatWriterForceOatCodeLayout) {
+        DCHECK(!seen_non_startup_method_)
+            << "Startup method " << method_ref.PrettyMethod()
+            << " found after non-startup method";
+      }
+      DCHECK_GE(offset_, offset_after_last_startup_method_);
+      offset_after_last_startup_method_ = offset_;
+    } else {
+      seen_non_startup_method_ = true;
+    }
+
     // Exclude dex methods without native code.
     if (generate_debug_info_ && code_size != 0) {
       DCHECK(has_debug_info);
@@ -1326,6 +1350,10 @@ class OatWriter::LayoutReserveOffsetCodeMethodVisitor : public OrderedMethodVisi
     return offset_;
   }
 
+  size_t GetOffsetAfterLastStartupMethod() const {
+    return offset_after_last_startup_method_;
+  }
+
  private:
   LayoutReserveOffsetCodeMethodVisitor(OatWriter* writer,
                                        size_t offset,
@@ -1334,6 +1362,8 @@ class OatWriter::LayoutReserveOffsetCodeMethodVisitor : public OrderedMethodVisi
       : OrderedMethodVisitor(ordered_methods),
         writer_(writer),
         offset_(offset),
+        offset_after_last_startup_method_(0u),
+        seen_non_startup_method_(false),
         relative_patcher_(writer->relative_patcher_),
         executable_offset_(writer->oat_header_->GetExecutableOffset()),
         debuggable_(compiler_options.GetDebuggable()),
@@ -1377,6 +1407,13 @@ class OatWriter::LayoutReserveOffsetCodeMethodVisitor : public OrderedMethodVisi
 
   // Offset of the code of the compiled methods.
   size_t offset_;
+
+  // Offset after the last startup method, used to indicate startup code size extents for
+  // profile-guided compilation.
+  size_t offset_after_last_startup_method_;
+
+  // Invariant check: startup methods must strictly precede non-startup methods.
+  bool seen_non_startup_method_;
 
   // Deduplication is already done on a pointer basis by the compiler driver,
   // so we can simply compare the pointers to find out if things are duplicated.
@@ -1862,6 +1899,16 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
                                                                       offset_ + literal_offset);
               break;
             }
+            case LinkerPatch::Type::kCheckCastStub: {
+              writer_->relative_patcher_->PatchCheckCastStub(
+                  &patched_code_, patch, offset_ + literal_offset);
+              break;
+            }
+            case LinkerPatch::Type::kClinitCheckStub: {
+              writer_->relative_patcher_->PatchClinitCheckStub(
+                  &patched_code_, patch, offset_ + literal_offset);
+              break;
+            }
             default: {
               DCHECK(false) << "Unexpected linker patch type: " << patch.GetType();
               break;
@@ -1967,8 +2014,10 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
       REQUIRES_SHARED(Locks::mutator_lock_) {
     ClassLinker* linker = Runtime::Current()->GetClassLinker();
     StringReference target_string = patch.TargetString();
-    ObjPtr<mirror::String> string =
-        linker->LookupString(target_string.StringIndex(), GetDexCache(target_string.dex_file));
+    ObjPtr<mirror::DexCache> dex_cache = GetDexCache(target_string.dex_file);
+    DCHECK_EQ(Runtime::Current()->GetInternTable()->WeakSize(), 0u);
+    ObjPtr<mirror::String> string = linker->LookupString(
+        target_string.StringIndex(), dex_cache, /*search_weak_interns_if_accessible=*/ false);
     DCHECK(string != nullptr);
     DCHECK(writer_->GetCompilerOptions().IsBootImage() ||
            writer_->GetCompilerOptions().IsBootImageExtension());
@@ -2434,6 +2483,14 @@ size_t OatWriter::InitOatCodeDexFiles(size_t offset) {
     // order again.
     DCHECK(ordered_methods_.empty());
     ordered_methods_ = layout_code_visitor.ReleaseOrderedMethods();
+    if (!kOatWriterForceOatCodeLayout) {
+      DCHECK(std::is_partitioned(
+          ordered_methods_.begin(),
+          ordered_methods_.end(),
+          [](const OrderedMethodData& m) {
+            return (m.hotness_bits & MethodHotness::kStartupBit) != 0;
+          }));
+    }
 
     LayoutReserveOffsetCodeMethodVisitor layout_reserve_code_visitor(
         this,
@@ -2442,6 +2499,22 @@ size_t OatWriter::InitOatCodeDexFiles(size_t offset) {
     success = layout_reserve_code_visitor.Visit();
     DCHECK(success);
     offset = layout_reserve_code_visitor.GetOffset();
+
+    if (profile_compilation_info_ != nullptr) {
+      size_t offset_after_last_startup =
+          layout_reserve_code_visitor.GetOffsetAfterLastStartupMethod();
+      if (offset_after_last_startup != 0u) {
+        DCHECK_GE(offset_after_last_startup, oat_header_->GetExecutableOffset());
+        DCHECK_LE(offset_after_last_startup, offset);
+        oat_header_->SetExecutableStartupCodeSize(
+            offset_after_last_startup - oat_header_->GetExecutableOffset());
+      } else {
+        oat_header_->SetExecutableStartupCodeSize(0u);
+      }
+    } else {
+      // Without a profile, we treat all code as startup.
+      oat_header_->SetExecutableStartupCodeSize(offset - oat_header_->GetExecutableOffset());
+    }
 
     if (kOatWriterDebugOatCodeLayout) {
       LOG(INFO) << "IniatOatCodeDexFiles: method order: ";
@@ -3390,7 +3463,7 @@ size_t OatWriter::WriteDataImgRelRo(OutputStream* out,
       ObjPtr<mirror::Class> type =
           class_linker->LookupResolvedType(target_type.TypeIndex(), dex_cache, class_loader);
       CHECK(type != nullptr);
-      uint32_t app_image_offset = image_writer_->GetGlobalImageOffset(type.Ptr());
+      uint32_t app_image_offset = image_writer_->GetGlobalImageOffset(type);
       data.push_back(app_image_offset);
     }
     for (size_t i : Range(app_image_rel_ro_string_entries_sorted_.size())) {
@@ -3403,10 +3476,11 @@ size_t OatWriter::WriteDataImgRelRo(OutputStream* out,
       }
       StringReference target_string = app_image_rel_ro_string_entries_sorted_[i]->first;
       update_for_dex_file(target_string.dex_file);
-      ObjPtr<mirror::String> string =
-          class_linker->LookupString(target_string.StringIndex(), dex_cache);
+      DCHECK_EQ(Runtime::Current()->GetInternTable()->WeakSize(), 0u);
+      ObjPtr<mirror::String> string = class_linker->LookupString(
+          target_string.StringIndex(), dex_cache, /*search_weak_interns_if_accessible=*/ false);
       CHECK(string != nullptr);
-      uint32_t app_image_offset = image_writer_->GetGlobalImageOffset(string.Ptr());
+      uint32_t app_image_offset = image_writer_->GetGlobalImageOffset(string);
       data.push_back(app_image_offset);
     }
   }
@@ -3444,8 +3518,8 @@ bool OatWriter::WriteDexFiles(File* file,
   if (copy_dex_files == CopyOption::kOnlyIfCompressed) {
     extract_dex_files_into_vdex_ = false;
     for (OatDexFile& oat_dex_file : oat_dex_files_) {
-      const DexFileContainer* container = oat_dex_file.GetDexFile()->GetContainer().get();
-      if (!container->IsFileMap()) {
+      const DexStorage* storage = oat_dex_file.GetDexFile()->GetStorage().get();
+      if (!storage->IsFileMap()) {
         extract_dex_files_into_vdex_ = true;
         break;
       }
@@ -3520,6 +3594,8 @@ bool OatWriter::WriteDexFiles(File* file,
                  << " error: " << error_msg;
       return false;
     }
+    Dex2oatSigbusHandler::RegisterRegion(
+        dex_files_map.Begin(), dex_files_map.Size(), file->Fd(), /*offset=*/ 0, file->GetPath());
     vdex_begin_ = dex_files_map.Begin();
 
     // Write dex files.
@@ -3595,7 +3671,7 @@ bool OatWriter::OpenDexFiles(
   DCHECK_EQ(opened_dex_files_map->size(), 1u);
   DCHECK(vdex_begin_ == opened_dex_files_map->front().Begin());
   std::vector<std::unique_ptr<const DexFile>> dex_files;
-  auto dex_container = std::make_shared<MemoryDexFileContainer>(vdex_begin_, vdex_size_);
+  auto storage = DexFileLoader::CreateMemoryDexStorage(vdex_begin_, vdex_size_);
   for (OatDexFile& oat_dex_file : oat_dex_files_) {
     const uint8_t* raw_dex_file = vdex_begin_ + oat_dex_file.dex_file_offset_;
 
@@ -3616,9 +3692,10 @@ bool OatWriter::OpenDexFiles(
 
     // Now, open the dex file.
     std::string error_msg;
-    ArtDexFileLoader dex_file_loader(dex_container, oat_dex_file.GetLocation());
+    ArtDexFileLoader dex_file_loader(storage);
     // All dex files have been already verified in WriteDexFiles before we copied them.
-    dex_files.emplace_back(dex_file_loader.OpenOne(oat_dex_file.dex_file_offset_,
+    dex_files.emplace_back(dex_file_loader.OpenOne(DexLocation(oat_dex_file.GetLocation()),
+                                                   oat_dex_file.dex_file_offset_,
                                                    oat_dex_file.dex_file_location_checksum_,
                                                    /*oat_dex_file=*/nullptr,
                                                    /*verify=*/false,
@@ -3809,6 +3886,7 @@ bool OatWriter::FinishVdexFile(File* vdex_file, verifier::VerifierDeps* verifier
 
   uint8_t* vdex_begin = vdex_begin_;
   MemMap extra_map;
+  std::optional<ScopedDex2oatSigbusHandlerRegion> extra_map_region(std::nullopt);
   if (extract_dex_files_into_vdex_) {
     DCHECK(vdex_begin != nullptr);
     // Write data to the last already mmapped page of the vdex file.
@@ -3834,6 +3912,11 @@ bool OatWriter::FinishVdexFile(File* vdex_file, verifier::VerifierDeps* verifier
                    << " error: " << error_msg;
         return false;
       }
+      extra_map_region.emplace(extra_map.Begin(),
+                               extra_map.Size(),
+                               vdex_file->Fd(),
+                               /*offset=*/ mmapped_vdex_size,
+                               vdex_file->GetPath());
       memcpy(extra_map.Begin(), buffer.data() + first_chunk_size, tail_size);
     }
   } else {
@@ -3853,6 +3936,8 @@ bool OatWriter::FinishVdexFile(File* vdex_file, verifier::VerifierDeps* verifier
                  << " error: " << error_msg;
       return false;
     }
+    extra_map_region.emplace(
+        extra_map.Begin(), extra_map.Size(), vdex_file->Fd(), /*offset=*/ 0, vdex_file->GetPath());
     vdex_begin = extra_map.Begin();
     memcpy(vdex_begin + old_vdex_size, buffer.data(), buffer.size());
   }
@@ -3970,7 +4055,7 @@ void OatWriter::SetMultiOatRelativePatcherAdjustment() {
 
 OatWriter::OatDexFile::OatDexFile(std::unique_ptr<const DexFile> dex_file)
     : dex_file_(std::move(dex_file)),
-      dex_file_location_(std::make_unique<std::string>(dex_file_->GetLocation())),
+      dex_file_location_(std::make_unique<std::string>(dex_file_->GetLocation().ToString())),
       dex_file_size_(dex_file_->Size()),
       offset_(0),
       dex_file_location_size_(strlen(dex_file_location_->c_str())),

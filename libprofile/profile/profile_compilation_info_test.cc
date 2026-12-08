@@ -14,25 +14,37 @@
  * limitations under the License.
  */
 
+#include "profile/profile_compilation_info.h"
+
+#include <flag_macros.h>
 #include <gtest/gtest.h>
-#include <algorithm>
 #include <stdio.h>
+
+#include <algorithm>
 
 #include "base/arena_allocator.h"
 #include "base/common_art_test.h"
 #include "base/unix_file/fd_file.h"
+#include "com_android_art_rw_flags.h"
+#include "dex/class_accessor-inl.h"
+#include "dex/code_item_accessors-inl.h"
 #include "dex/dex_file.h"
 #include "dex/dex_file_loader.h"
+#include "dex/dex_instruction-inl.h"
 #include "dex/method_reference.h"
 #include "dex/type_reference.h"
-#include "profile/profile_compilation_info.h"
+#include "gmock/gmock.h"
 #include "profile/profile_test_helper.h"
 #include "ziparchive/zip_writer.h"
 
 namespace art {
 
-using ItemMetadata = FlattenProfileData::ItemMetadata;
+using ::testing::ElementsAre;
+using ::testing::Pointee;
 
+using ItemMetadata = FlattenProfileData::ItemMetadata;
+using ProcessInfo = ProfileCompilationInfo::ProcessInfo;
+using ProcessFlags = ProfileCompilationInfo::ProcessFlags;
 class ProfileCompilationInfoTest : public CommonArtTest, public ProfileTestHelper {
  public:
   void SetUp() override {
@@ -168,9 +180,27 @@ class ProfileCompilationInfoTest : public CommonArtTest, public ProfileTestHelpe
     }
   }
 
-  bool IsEmpty(const ProfileCompilationInfo& info) {
-    return info.IsEmpty();
+  void CreateCorruptedProfile(const ScratchFile& profile) {
+    ProfileCompilationInfo saved_info;
+    for (uint16_t i = 0; i < 10; i++) {
+      ASSERT_TRUE(AddMethod(&saved_info, dex1, /*method_idx=*/i));
+      ASSERT_TRUE(AddMethod(&saved_info, dex2, /*method_idx=*/i));
+    }
+    // Add a class. Since the Classes section is saved before the Methods section,
+    // truncating the file from the end will only corrupt the Methods section,
+    // leaving the Classes section fully intact and successfully parsable.
+    ASSERT_TRUE(AddClass(&saved_info, dex1, dex::TypeIndex(0)));
+    uint64_t bytes_written = 0;
+
+    ASSERT_TRUE(saved_info.Save(profile.GetFilename(), &bytes_written));
+
+    // Truncate the file by 10 bytes to corrupt the classes/methods sections
+    // while leaving the header and dex files sections completely intact.
+    ASSERT_GT(bytes_written, 20u);
+    ASSERT_EQ(0, truncate(profile.GetFilename().c_str(), bytes_written - 10)) << strerror(errno);
   }
+
+  bool IsEmpty(const ProfileCompilationInfo& info) { return info.IsEmpty(); }
 
   void SizeStressTest(bool random) {
     ProfileCompilationInfo boot_profile(/*for_boot_image=*/ true);
@@ -1239,11 +1269,12 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoading) {
   ProfileCompilationInfo loaded_info;
 
   // Filter out dex locations. Keep only dex_location1 and dex_location3.
-  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [&dex1 = dex1, &dex3 = dex3](const std::string& dex_location, uint32_t checksum) -> bool {
-          return (dex_location == dex1->GetLocation() && checksum == dex1->GetLocationChecksum())
-              || (dex_location == dex3->GetLocation() && checksum == dex3->GetLocationChecksum());
-        };
+  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn = [&dex1 = dex1, &dex3 = dex3](
+                                                              const art::DexLocation& dex_location,
+                                                              uint32_t checksum) -> bool {
+    return (dex_location == dex1->GetLocation() && checksum == dex1->GetLocationChecksum()) ||
+           (dex_location == dex3->GetLocation() && checksum == dex3->GetLocationChecksum());
+  };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
 
   // Verify that we filtered out locations during load.
@@ -1294,8 +1325,8 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoadingRemoveAll) {
   ProfileCompilationInfo loaded_info;
 
   // Remove all elements.
-  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [](const std::string&, uint32_t) -> bool { return false; };
+  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn = [](const art::DexLocation&,
+                                                             uint32_t) -> bool { return false; };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
 
   // Verify that we filtered out everything.
@@ -1324,8 +1355,8 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoadingKeepAll) {
   ProfileCompilationInfo loaded_info;
 
   // Keep all elements.
-  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [](const std::string&, uint32_t) -> bool { return true; };
+  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn = [](const art::DexLocation&,
+                                                             uint32_t) -> bool { return true; };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
 
 
@@ -1372,14 +1403,12 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoadingWithClasses) {
   ASSERT_TRUE(saved_info.Save(GetFd(profile)));
   ASSERT_EQ(0, profile.GetFile()->Flush());
 
-
   // Filter out dex locations: keep only `dex2_1000->GetLocation()`.
   ProfileCompilationInfo loaded_info;
   ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [dex2_1000](const std::string& dex_location, uint32_t checksum) -> bool {
-          return dex_location == dex2_1000->GetLocation() &&
-                 checksum == dex2_1000->GetLocationChecksum();
-        };
+      [dex2_1000](const art::DexLocation& dex_location, uint32_t checksum) -> bool {
+    return dex_location == dex2_1000->GetLocation() && checksum == dex2_1000->GetLocationChecksum();
+  };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
   EXPECT_EQ(1000u, loaded_info.GetNumberOfStartupClasses(0));
 
@@ -1568,6 +1597,56 @@ TEST_F(ProfileCompilationInfoTest, MethodFlagsMerge) {
   ProfileCompilationInfo loaded_info(/*for_boot_image=*/ true);
   ASSERT_TRUE(loaded_info.Load(GetFd(profile)));
   run_test(loaded_info);
+}
+
+TEST_F(ProfileCompilationInfoTest, MethodCountsAndCompilationDecision) {
+  ProfileCompilationInfo info;
+  EXPECT_TRUE(info.IsEmpty());
+
+  // Add method 0 as Hot
+  AddMethod(&info, dex1, 0, Hotness::kFlagHot);
+  // Add method 1 as Startup
+  AddMethod(&info, dex1, 1, Hotness::kFlagStartup);
+  // Add method 2 as Hot AND Startup
+  AddMethod(&info, dex1, 2, static_cast<Hotness::Flag>(Hotness::kFlagHot | Hotness::kFlagStartup));
+  // Add method 3 as Startup AND Post-Startup
+  AddMethod(&info,
+            dex1,
+            3,
+            static_cast<Hotness::Flag>(Hotness::kFlagStartup | Hotness::kFlagPostStartup));
+
+  EXPECT_FALSE(info.IsEmpty());
+
+  // Verify IsEmpty() behavior when adding a startup-only method
+  ProfileCompilationInfo startup_only_info;
+  EXPECT_TRUE(startup_only_info.IsEmpty());
+  AddMethod(&startup_only_info, dex1, 1, Hotness::kFlagStartup);
+  EXPECT_FALSE(startup_only_info.IsEmpty());
+
+  // Low RAM mode: Hot methods only (method 0 and method 2) -> 2 methods
+  EXPECT_EQ(2u, info.GetNumberOfMethodsForCompilation(/*is_low_memory_mode=*/true));
+
+  // Non-Low RAM mode: Hot OR Startup methods (method 0, method 1, method 2, method 3) -> 4 methods
+  EXPECT_EQ(4u, info.GetNumberOfMethodsForCompilation(/*is_low_memory_mode=*/false));
+
+  // Total flags across methods (m0: 1, m1: 1, m2: 2, m3: 2) -> 6 flags
+  EXPECT_EQ(6u, info.GetNumberOfAllMethodFlags());
+
+  // Check IsMethodForCompilation
+  EXPECT_TRUE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/0, /*is_low_memory_mode=*/true));
+  EXPECT_FALSE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/1, /*is_low_memory_mode=*/true));
+  EXPECT_TRUE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/1, /*is_low_memory_mode=*/false));
+  EXPECT_TRUE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/2, /*is_low_memory_mode=*/true));
+  EXPECT_TRUE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/2, /*is_low_memory_mode=*/false));
+  EXPECT_FALSE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/3, /*is_low_memory_mode=*/true));
+  EXPECT_TRUE(info.IsMethodForCompilation(
+      /*profile_index=*/0, /*method_index=*/3, /*is_low_memory_mode=*/false));
 }
 
 TEST_F(ProfileCompilationInfoTest, SizeStressTestAllIn) {
@@ -2129,13 +2208,13 @@ TEST_F(ProfileCompilationInfoTest, MergeFlattenData) {
   }
 }
 
-// Test addition, saving and loading of no-preload classes in the profile.
+// Test addition, saving, loading and merging of no-preload classes in the profile.
 TEST_F(ProfileCompilationInfoTest, NoPreloadClasses) {
   ScratchFile profile;
 
   // Add a few no-preload classes.
   ProfileCompilationInfo info1;
-  for (uint32_t type_index = 0; type_index < 10; ++type_index) {
+  for (uint32_t type_index = 0; type_index < 5; ++type_index) {
     ASSERT_TRUE(info1.AddClassNoPreload(*dex1, dex::TypeIndex(type_index)));
   }
 
@@ -2147,6 +2226,50 @@ TEST_F(ProfileCompilationInfoTest, NoPreloadClasses) {
   ProfileCompilationInfo info2;
   ASSERT_TRUE(info2.Load(profile.GetFd()));
   ASSERT_TRUE(info2.Equals(info1));
+
+  // Add no-preload classes to the first profile, make sure it differs from the second one.
+  // Then merge first profile into the second one and ensure they are identical.
+  for (uint32_t type_index = 5; type_index < 10; ++type_index) {
+    ASSERT_TRUE(info1.AddClassNoPreload(*dex1, dex::TypeIndex(type_index)));
+  }
+  ASSERT_FALSE(info2.Equals(info1));
+  ASSERT_TRUE(info2.MergeWith(info1));
+  ASSERT_TRUE(info2.Equals(info1));
+}
+
+// Verify that merging classes with extra descriptors works correctly.
+TEST_F(ProfileCompilationInfoTest, MergeClassesWithExtraDescriptors) {
+  ProfileCompilationInfo info1;
+  ProfileCompilationInfo info2;
+
+  // Add a class that is not in dex1 to info1. This will create an extra descriptor.
+  std::string extra_class1 = "LExtraClass1;";
+  ASSERT_TRUE(info1.AddClass(*dex1, extra_class1));
+  EXPECT_EQ(1u, info1.GetNumberOfResolvedClasses());
+
+  // Add a different extra descriptor to info2, and also the same one.
+  // This ensures that info2 has a different extra descriptor index mapping.
+  std::string extra_class2 = "LExtraClass2;";
+  ASSERT_TRUE(info2.AddClass(*dex1, extra_class2));
+  ASSERT_TRUE(info2.AddClass(*dex1, extra_class1));
+  EXPECT_EQ(2u, info2.GetNumberOfResolvedClasses());
+
+  // Merge info2 into info1.
+  // This will exercise the `extra_descriptors_remap` logic in the `merge` lambda.
+  ASSERT_TRUE(info1.MergeWith(info2));
+
+  // info1 should now have both extra classes.
+  EXPECT_EQ(2u, info1.GetNumberOfResolvedClasses());
+
+  // Verify that saving and loading works correctly, which validates the internal state.
+  ScratchFile profile;
+  ASSERT_TRUE(info1.Save(profile.GetFd()));
+  ASSERT_EQ(0, profile.GetFile()->Flush());
+
+  ProfileCompilationInfo loaded_info;
+  ASSERT_TRUE(loaded_info.Load(profile.GetFd()));
+  EXPECT_EQ(2u, loaded_info.GetNumberOfResolvedClasses());
+  ASSERT_TRUE(loaded_info.Equals(info1));
 }
 
 TEST_F(ProfileCompilationInfoTest, GetLocationBasename) {
@@ -2172,9 +2295,328 @@ TEST_F(ProfileCompilationInfoTest, GetProfileDexFileBaseKey) {
             ProfileCompilationInfo::GetProfileDexFileBaseKey("/dir/base.apk", "classes2.dex"));
 
   // New multidex syntax (v41 container)
-  EXPECT_EQ("base.apk!0", ProfileCompilationInfo::GetProfileDexFileBaseKey("base.apk", "0"));
+  EXPECT_EQ("base.apk", ProfileCompilationInfo::GetProfileDexFileBaseKey("base.apk", "0"));
   EXPECT_EQ("base.apk!1", ProfileCompilationInfo::GetProfileDexFileBaseKey("/dir/base.apk", "1"));
   EXPECT_EQ("base.apk!10", ProfileCompilationInfo::GetProfileDexFileBaseKey("base.apk", "10"));
+}
+
+TEST_F(ProfileCompilationInfoTest, IsBaseKeyEquivalent) {
+  EXPECT_TRUE(ProfileCompilationInfo::IsBaseKeyEquivalent("base.apk!classes2.dex", "base.apk!1"));
+  EXPECT_TRUE(ProfileCompilationInfo::IsBaseKeyEquivalent("base.apk!1", "base.apk!classes2.dex"));
+  EXPECT_TRUE(ProfileCompilationInfo::IsBaseKeyEquivalent(
+      "base.apk!classes2.dex", "base.apk!classes2.dex"));
+  EXPECT_TRUE(ProfileCompilationInfo::IsBaseKeyEquivalent("base.apk!1", "base.apk!1"));
+  EXPECT_FALSE(ProfileCompilationInfo::IsBaseKeyEquivalent("base.apk!classes2.dex", "base.apk!2"));
+  EXPECT_FALSE(ProfileCompilationInfo::IsBaseKeyEquivalent(
+      "base.apk!classes2.dex", "other.apk!classes2.dex"));
+}
+
+TEST_F(ProfileCompilationInfoTest, LoadCorruptedWithoutClear) {
+  ScratchFile profile;
+  ASSERT_NO_FATAL_FAILURE(CreateCorruptedProfile(profile));
+
+  ProfileCompilationInfo loaded_info;
+  // Loading a corrupted profile with clear_if_invalid = false should fail,
+  // and the loaded object should not be empty (contains partial/invalid data).
+  EXPECT_FALSE(loaded_info.Load(profile.GetFilename(), /*clear_if_invalid=*/false));
+  EXPECT_FALSE(loaded_info.IsEmpty());
+}
+
+TEST_F(ProfileCompilationInfoTest, LoadCorruptedWithClearAndArtService) {
+  if (!ProfileCompilationInfo::HasArtService()) {
+    GTEST_SKIP() << "ART Service not enabled/available";
+  }
+
+  ScratchFile profile;
+  ASSERT_NO_FATAL_FAILURE(CreateCorruptedProfile(profile));
+
+  struct stat st_before;
+  EXPECT_EQ(0, stat(profile.GetFilename().c_str(), &st_before)) << strerror(errno);
+
+  ProfileCompilationInfo loaded_info;
+  // Loading a corrupted profile with clear_if_invalid = true should return true (as it is cleared).
+  EXPECT_TRUE(loaded_info.Load(profile.GetFilename(), /*clear_if_invalid=*/true));
+  EXPECT_TRUE(loaded_info.IsEmpty());
+
+  // With ART Service, the file on disk should remain untouched (non-empty).
+  EXPECT_GT(OS::GetFileSizeBytes(profile.GetFilename().c_str()), 0);
+
+  struct stat st_after;
+  EXPECT_EQ(0, stat(profile.GetFilename().c_str(), &st_after)) << strerror(errno);
+  EXPECT_EQ(st_before.st_mtime, st_after.st_mtime);
+}
+
+TEST_F(ProfileCompilationInfoTest, LoadCorruptedWithClearAndNoArtService) {
+  if (ProfileCompilationInfo::HasArtService()) {
+    GTEST_SKIP() << "ART Service is enabled/available";
+  }
+
+  ScratchFile profile;
+  ASSERT_NO_FATAL_FAILURE(CreateCorruptedProfile(profile));
+
+  ProfileCompilationInfo loaded_info;
+  // Loading a corrupted profile with clear_if_invalid = true should return true.
+  EXPECT_TRUE(loaded_info.Load(profile.GetFilename(), /*clear_if_invalid=*/true));
+  EXPECT_TRUE(loaded_info.IsEmpty());
+
+  // Without ART Service, the file on disk should be truncated to 0 bytes.
+  EXPECT_EQ(0, OS::GetFileSizeBytes(profile.GetFilename().c_str()));
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  FindOrAddProcess,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ProfileCompilationInfo info;
+  // Test basic insertion and index assignment.
+  ProcessInfo* process1_info = info.GetOrAddProcess("system_server");
+  ProcessInfo* process2_info = info.GetOrAddProcess("com.google.android.youtube");
+  ASSERT_NE(nullptr, process1_info);
+  ASSERT_NE(nullptr, process2_info);
+  EXPECT_NE(process1_info, process2_info);
+
+  // Test deduplication and lookup via FindProcess.
+  EXPECT_EQ(process1_info, info.FindProcess("system_server"));
+  EXPECT_EQ(process2_info, info.FindProcess("com.google.android.youtube"));
+  EXPECT_EQ(nullptr, info.FindProcess("non_existent"));
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  SaveAndLoadProcessesSection,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ScratchFile profile;
+  ProfileCompilationInfo info;
+  ASSERT_TRUE(AddMethod(&info, dex1, /*method_idx=*/0));
+  ProcessInfo* process_1_before_load = info.GetOrAddProcess("com.app.foo");
+  ProcessInfo* process_2_before_load = info.GetOrAddProcess("com.app.bar");
+  ASSERT_NE(nullptr, process_1_before_load);
+  ASSERT_NE(nullptr, process_2_before_load);
+  ASSERT_TRUE(info.Save(profile.GetFilename(), /*bytes_written=*/nullptr));
+
+  ProfileCompilationInfo loaded_info;
+  ASSERT_TRUE(loaded_info.Load(profile.GetFilename(), /*clear_if_invalid=*/false));
+  ProcessInfo* process_1_after_load = loaded_info.FindProcess("com.app.foo");
+  ProcessInfo* process_2_after_load = loaded_info.FindProcess("com.app.bar");
+  ASSERT_NE(nullptr, process_1_after_load);
+  ASSERT_NE(nullptr, process_2_after_load);
+  EXPECT_EQ(*process_1_before_load, *process_1_after_load);
+  EXPECT_EQ(*process_2_before_load, *process_2_after_load);
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  MergeProcessesSection,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ProfileCompilationInfo info1;
+  ASSERT_TRUE(AddMethod(&info1, dex1, /*method_idx=*/0));
+  ProcessInfo* process_A = info1.GetOrAddProcess("process_A");
+  ASSERT_NE(nullptr, process_A);
+  ProfileCompilationInfo info2;
+  ASSERT_TRUE(AddMethod(&info2, dex1, /*method_idx=*/1));
+  ProcessInfo* process_B = info2.GetOrAddProcess("process_B");
+  ASSERT_NE(nullptr, process_B);
+  process_B->flags = ProcessFlags(ProcessFlags::kForeground);
+  ASSERT_NE(nullptr, info2.GetOrAddProcess("process_A"));
+
+  ASSERT_TRUE(info1.MergeWith(info2));
+  ASSERT_NE(nullptr, info1.FindProcess("process_A"));
+  ASSERT_NE(nullptr, info1.FindProcess("process_B"));
+  EXPECT_FALSE(info1.FindProcess("process_A")->flags.HasFlag(ProcessFlags::kForeground));
+  EXPECT_TRUE(info1.FindProcess("process_B")->flags.HasFlag(ProcessFlags::kForeground));
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  SaveAndLoadProcessStartupClassesSection,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ScratchFile profile;
+  ProfileCompilationInfo info;
+  ASSERT_TRUE(
+      info.AddClass(*dex1, dex::TypeIndex(0), ProfileSampleAnnotation::kNone, "com.app.foo"));
+  ASSERT_TRUE(
+      info.AddClass(*dex1, dex::TypeIndex(1), ProfileSampleAnnotation::kNone, "com.app.foo"));
+  ASSERT_TRUE(
+      info.AddClass(*dex1, dex::TypeIndex(2), ProfileSampleAnnotation::kNone, "com.app.bar"));
+  ASSERT_TRUE(info.Save(profile.GetFilename(), /*bytes_written=*/nullptr));
+
+  ProfileCompilationInfo loaded_info;
+  ASSERT_TRUE(loaded_info.Load(profile.GetFilename(), /*clear_if_invalid=*/false));
+  const ArenaSet<dex::TypeIndex>* foo_classes =
+      loaded_info.GetProcessStartupClasses(*dex1, "com.app.foo");
+  const ArenaSet<dex::TypeIndex>* bar_classes =
+      loaded_info.GetProcessStartupClasses(*dex1, "com.app.bar");
+  EXPECT_THAT(foo_classes, Pointee(ElementsAre(dex::TypeIndex(0), dex::TypeIndex(1))));
+  EXPECT_THAT(bar_classes, Pointee(ElementsAre(dex::TypeIndex(2))));
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  MergeProcessStartupClassesSection,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ProfileCompilationInfo info1;
+  ASSERT_TRUE(
+      info1.AddClass(*dex1, dex::TypeIndex(0), ProfileSampleAnnotation::kNone, "process_A"));
+  ASSERT_TRUE(
+      info1.AddClass(*dex1, dex::TypeIndex(1), ProfileSampleAnnotation::kNone, "process_B"));
+
+  ProfileCompilationInfo info2;
+  ASSERT_TRUE(
+      info2.AddClass(*dex1, dex::TypeIndex(2), ProfileSampleAnnotation::kNone, "process_A"));
+  ASSERT_TRUE(
+      info2.AddClass(*dex2, dex::TypeIndex(0), ProfileSampleAnnotation::kNone, "process_C"));
+
+  ASSERT_TRUE(info1.MergeWith(info2));
+  const ArenaSet<dex::TypeIndex>* procA_classes =
+      info1.GetProcessStartupClasses(*dex1, "process_A");
+  const ArenaSet<dex::TypeIndex>* procB_classes =
+      info1.GetProcessStartupClasses(*dex1, "process_B");
+  const ArenaSet<dex::TypeIndex>* procC_classes =
+      info1.GetProcessStartupClasses(*dex2, "process_C");
+
+  EXPECT_THAT(procA_classes, Pointee(ElementsAre(dex::TypeIndex(0), dex::TypeIndex(2))));
+  EXPECT_THAT(procB_classes, Pointee(ElementsAre(dex::TypeIndex(1))));
+  EXPECT_THAT(procC_classes, Pointee(ElementsAre(dex::TypeIndex(0))));
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  EqualsProcessStartupClassesSection,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ProfileCompilationInfo info1;
+  ProfileCompilationInfo info2;
+  ASSERT_TRUE(info1.AddClass(*dex1, dex::TypeIndex(0), ProfileSampleAnnotation::kNone, "com.app"));
+  ASSERT_TRUE(info2.AddClass(*dex1, dex::TypeIndex(0), ProfileSampleAnnotation::kNone, "com.app"));
+  EXPECT_TRUE(info1.Equals(info2));
+
+  // Add an extra class to process in info2
+  ASSERT_TRUE(info2.AddClass(*dex1, dex::TypeIndex(1), ProfileSampleAnnotation::kNone, "com.app"));
+  EXPECT_FALSE(info1.Equals(info2));
+}
+
+TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
+                  SaveAndLoadProcessStartupClassesSparseBitmap,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      per_process_profiles_and_app_images))) {
+  ScratchFile profile;
+  ProfileCompilationInfo info;
+  const DexFile* dex1_1000 = BuildDex("location1_1000",
+                                      /*location_checksum=*/7,
+                                      "LC1_1000;",
+                                      /*num_method_ids=*/1u,
+                                      /*num_class_ids=*/1000u);
+
+  // Obtain ProcessInfo* directly to test the new pointer overloads.
+  ProfileCompilationInfo::ProcessInfo* proc_foo = info.GetOrAddProcess("com.app.foo");
+  ProfileCompilationInfo::ProcessInfo* proc_bar = info.GetOrAddProcess("com.app.bar");
+  ASSERT_NE(nullptr, proc_foo);
+  ASSERT_NE(nullptr, proc_bar);
+
+  // Add 20 classes to dex1_1000 in total (spanning 3 bytes in the rank bitmap: bits 0-19).
+  for (uint16_t i = 0; i < 20; ++i) {
+    ASSERT_TRUE(info.AddClass(*dex1_1000, dex::TypeIndex(i)));
+  }
+
+  // Add a sparse subset of startup classes for "com.app.foo", explicitly testing byte boundaries:
+  // rank 0 (byte 0 start), rank 7 (byte 0 end), rank 8 (byte 1 start), rank 15 (byte 1 end), rank
+  // 19 (byte 2).
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(0), ProfileSampleAnnotation::kNone, proc_foo));
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(7), ProfileSampleAnnotation::kNone, proc_foo));
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(8), ProfileSampleAnnotation::kNone, proc_foo));
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(15), ProfileSampleAnnotation::kNone, proc_foo));
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(19), ProfileSampleAnnotation::kNone, proc_foo));
+
+  // Add a different sparse subset for "com.app.bar".
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(2), ProfileSampleAnnotation::kNone, proc_bar));
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(10), ProfileSampleAnnotation::kNone, proc_bar));
+  ASSERT_TRUE(
+      info.AddClass(*dex1_1000, dex::TypeIndex(18), ProfileSampleAnnotation::kNone, proc_bar));
+
+  ASSERT_TRUE(info.Save(profile.GetFilename(), /*bytes_written=*/nullptr));
+
+  ProfileCompilationInfo loaded_info;
+  ASSERT_TRUE(loaded_info.Load(profile.GetFilename(), /*clear_if_invalid=*/false));
+
+  // Test lookup using const ProcessInfo* overload on the loaded object.
+  const ProfileCompilationInfo::ProcessInfo* loaded_foo = loaded_info.FindProcess("com.app.foo");
+  const ProfileCompilationInfo::ProcessInfo* loaded_bar = loaded_info.FindProcess("com.app.bar");
+  ASSERT_NE(nullptr, loaded_foo);
+  ASSERT_NE(nullptr, loaded_bar);
+
+  const ArenaSet<dex::TypeIndex>* foo_classes =
+      loaded_info.GetProcessStartupClasses(*dex1_1000, loaded_foo);
+  const ArenaSet<dex::TypeIndex>* bar_classes =
+      loaded_info.GetProcessStartupClasses(*dex1_1000, loaded_bar);
+  EXPECT_THAT(foo_classes,
+              Pointee(ElementsAre(dex::TypeIndex(0),
+                                  dex::TypeIndex(7),
+                                  dex::TypeIndex(8),
+                                  dex::TypeIndex(15),
+                                  dex::TypeIndex(19))));
+  EXPECT_THAT(bar_classes,
+              Pointee(ElementsAre(dex::TypeIndex(2), dex::TypeIndex(10), dex::TypeIndex(18))));
+}
+
+TEST_F(ProfileCompilationInfoTest, IgnoreNonInvokeInlineCachePc) {
+  std::string filename = GetTestDexFileName("MultiDex");
+  std::vector<std::unique_ptr<const DexFile>> dex_files = OpenDexFiles(filename.c_str());
+  ASSERT_EQ(dex_files.size(), 2u);
+  // classes2.dex (which contains LSecond;)
+  const DexFile* dex_file = dex_files[1].get();
+
+  // Verify that Method 1 (Second.getSecond()) has PC 0 as a non-invoke instruction (CONST_STRING)
+  // with a VRegB that is out-of-bounds of Method IDs (5 >= 3).
+  ASSERT_EQ(dex_file->NumMethodIds(), 3u);
+  // LSecond;
+  const dex::ClassDef& class_def = dex_file->GetClassDef(0);
+  ClassAccessor class_accessor(*dex_file, class_def);
+  const ClassAccessor::Method* target_method = nullptr;
+  auto methods_range = class_accessor.GetMethods();
+  auto methods_it = methods_range.begin();
+  if (methods_it != methods_range.end()) {
+    // Skip constructor Second.<init>() (index 0)
+    ++methods_it;
+    if (methods_it != methods_range.end()) {
+      // Second.getSecond() (index 1)
+      target_method = &(*methods_it);
+    }
+  }
+  ASSERT_NE(target_method, nullptr);
+  const ClassAccessor::Method& method = *target_method;
+  ASSERT_EQ(method.GetIndex(), 1u);
+  CodeItemInstructionAccessor accessor(*dex_file, method.GetCodeItem());
+  ASSERT_TRUE(accessor.HasCodeItem());
+  // PC 0
+  const Instruction& inst = accessor.InstructionAt(0);
+  ASSERT_EQ(inst.Opcode(), Instruction::CONST_STRING);
+  ASSERT_EQ(inst.VRegB(), 5u);
+
+  // Construct a profile with an inline cache at PC 0 pointing to LSecond;
+  ProfileCompilationInfo info;
+  std::vector<ProfileInlineCache> inline_caches;
+  // LSecond;
+  std::vector<TypeReference> types = {TypeReference(dex_file, dex::TypeIndex(0))};
+  inline_caches.push_back(ProfileInlineCache(/*dex_pc=*/ 0, /*missing_types=*/ false, types));
+
+  ASSERT_TRUE(AddMethod(&info, dex_file, /*method_idx=*/ 1, inline_caches));
+
+  // Extract profile data
+  std::unique_ptr<FlattenProfileData> flatten_data = info.ExtractProfileData(dex_files);
+  ASSERT_NE(flatten_data, nullptr);
+
+  // Verify that the inline cache at PC 0 was ignored (meaning the method metadata has empty inline
+  // cache map)
+  const SafeMap<MethodReference, ItemMetadata>& methods = flatten_data->GetMethodData();
+  auto m_it = methods.find(MethodReference(dex_file, 1));
+  ASSERT_TRUE(m_it != methods.end());
+  EXPECT_TRUE(m_it->second.GetInlineCache().empty());
 }
 
 }  // namespace art

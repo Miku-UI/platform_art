@@ -35,9 +35,15 @@
 #include "android-base/result.h"
 #include "android-base/scopeguard.h"
 #include "android-base/unique_fd.h"
+#include "artd.h"
 #include "base/macros.h"
 #include "base/os.h"
+#include "base/stl_util.h"
 #include "base/unix_file/fd_file.h"
+
+#ifdef ART_TARGET_ANDROID
+#include <linux/fsverity.h>
+#endif
 
 namespace art {
 namespace artd {
@@ -45,9 +51,12 @@ namespace artd {
 namespace {
 
 using ::aidl::com::android::server::art::FsPermission;
+using ::android::base::Error;
+using ::android::base::Join;
 using ::android::base::make_scope_guard;
 using ::android::base::Result;
 using ::android::base::unique_fd;
+using FileInfo = FileHolderInterface::FileInfo;
 
 void UnlinkIfExists(std::string_view path) {
   std::error_code ec;
@@ -56,8 +65,20 @@ void UnlinkIfExists(std::string_view path) {
     LOG(WARNING) << ART_FORMAT("Failed to remove file '{}': {}", path, ec.message());
   }
 }
-
 }  // namespace
+
+std::optional<int64_t> GetSize(std::string_view path) {
+  std::error_code ec;
+  int64_t size = std::filesystem::file_size(path, ec);
+  if (ec) {
+    // It is okay if the file does not exist. We don't have to log it.
+    if (ec.value() != ENOENT) {
+      LOG(ERROR) << ART_FORMAT("Failed to get the file size of '{}': {}", path, ec.message());
+    }
+    return std::nullopt;
+  }
+  return size;
+}
 
 Result<std::unique_ptr<NewFile>> NewFile::Create(const std::string& path,
                                                  const FsPermission& fs_permission) {
@@ -290,6 +311,160 @@ Result<void> Chown(const std::string& path, const FsPermission& fs_permission) {
     return ErrnoErrorf("Failed to chown '{}'", path);
   }
   return {};
+}
+
+std::ostream& operator<<(std::ostream& os, const FdLogger& fd_logger) {
+  for (const auto& [fd, path] : fd_logger.fd_mapping_) {
+    os << fd << ":" << path << ' ';
+  }
+  return os;
+}
+
+Result<FileInfo> FileHolderForCompilation::OpenOutputFile(const std::string& path,
+                                                          const FsPermission& fs_permission,
+                                                          bool add_file_to_commit_list,
+                                                          bool maybe_enable_verity) {
+  std::unique_ptr<NewFile> new_file = OR_RETURN(NewFile::Create(path, fs_permission));
+  FileInfo file_info(new_file.get());
+  if (fd_logger_ != nullptr) {
+    fd_logger_->Add(*new_file);
+  }
+  if (add_file_to_commit_list) {
+    if (maybe_enable_verity && use_compos_) {
+      files_to_enable_verity_.push_back(new_file.get());
+    }
+    files_to_commit_.push_back(std::move(new_file));
+  } else {
+    output_files_no_commit_.push_back(std::move(new_file));
+  }
+  return file_info;
+}
+
+Result<FileInfo> FileHolderForCompilation::OpenTemporaryOutputFile(
+    const std::string& path, const FsPermission& fs_permission) {
+  return OpenOutputFile(
+      path, fs_permission, /*add_file_to_commit_list=*/false, /*enable_verity=*/false);
+}
+
+Result<FileInfo> FileHolderForCompilation::OpenOutputFileForCommit(
+    const std::string& path, const FsPermission& fs_permission, bool maybe_enable_verity) {
+  return OpenOutputFile(
+      path, fs_permission, /*add_file_to_commit_list=*/true, /*enable_verity=*/maybe_enable_verity);
+}
+
+Result<FileInfo> FileHolderForCompilation::OpenInputFile(const std::string& path) {
+  std::unique_ptr<File> file = OR_RETURN(OpenFileForReading(path));
+  if (fd_logger_ != nullptr) {
+    fd_logger_->Add(*file);
+  }
+  FileInfo file_info(file.get());
+  input_files_.push_back(std::move(file));
+  return file_info;
+}
+
+void FileHolderForCompilation::AddInputFiles(std::vector<std::unique_ptr<File>>&& files) {
+  for (auto& file : files) {
+    if (fd_logger_ != nullptr) {
+      fd_logger_->Add(*file);
+    }
+    input_files_.push_back(std::move(file));
+  }
+}
+
+void FileHolderForCompilation::MarkFileForDeletion(const std::string& path) {
+  files_to_delete_.push_back(path);
+}
+
+FdLogger* FileHolderForCompilation::GetFdLogger() { return fd_logger_.get(); }
+
+Result<void> FileHolderForCompilation::CommitAllOrAbandon() {
+  std::vector<NewFile*> files_to_commit = MakeNonOwningPointerVector(files_to_commit_);
+  std::vector<std::string_view> files_to_delete;
+  files_to_delete.reserve(files_to_delete_.size());  // Optimization: prevent multiple reallocations
+  std::ranges::transform(files_to_delete_,
+                         std::back_inserter(files_to_delete),
+                         [](const std::string& s) { return std::string_view(s); });
+
+  for (NewFile* file : files_to_commit) {
+    size_after_bytes_ += GetSize(file->TempPath()).value_or(0);
+    size_before_bytes_ += GetSize(file->FinalPath()).value_or(0);
+  }
+  for (std::string_view file : files_to_delete) {
+    size_before_bytes_ += GetSize(file).value_or(0);
+  }
+  return NewFile::CommitAllOrAbandon(files_to_commit, files_to_delete);
+}
+
+Result<void> FileHolderForCompilation::MaybeEnableVerityOnCommittedFiles() {
+  std::vector<std::string> errors;
+  for (NewFile* file : files_to_enable_verity_) {
+    const std::string& path = file->FinalPath();
+
+    if (file->Fd() >= 0) {
+      errors.push_back(ART_FORMAT("A rw fd for '{}' is still open", path));
+      continue;
+    }
+
+    Result<std::unique_ptr<File>> read_only_file = OpenFileForReading(path);
+    if (!read_only_file.has_value()) {
+      errors.push_back(ART_FORMAT(
+          "Failed to open file '{}' for verity: {}", path, read_only_file.error().message()));
+      continue;
+    }
+
+    if (Result<void> result = injector_->EnableFsVerity(**read_only_file); !result.has_value()) {
+      errors.push_back(result.error().message());
+    }
+  }
+  files_to_enable_verity_.clear();
+  if (!errors.empty()) {
+    return Errorf("{}", Join(errors, "; "));
+  }
+  return {};
+}
+
+Result<FileInfo> FileHolderForVerification::OpenTemporaryOutputFile(
+    const std::string& path, [[maybe_unused]] const FsPermission& fs_permission) {
+  auto dummy = std::make_unique<File>(kMissingOutputFd, path, /*check_usage=*/false);
+  FileInfo file_info(dummy.get());
+  files_.push_back(std::move(dummy));
+  return file_info;
+}
+
+Result<FileInfo> FileHolderForVerification::OpenOutputFileForCommit(
+    const std::string& path, const FsPermission& /*fs_permission*/, bool /*maybe_enable_verity*/) {
+  Result<std::unique_ptr<File>> file = OpenFileForReading(path);
+  if (file.ok()) {
+    FileInfo file_info(file->get());
+    files_.push_back(std::move(file.value()));
+    return file_info;
+  }
+
+  // We may fail to open the file if it does not exist (e.g., optional artifacts like
+  // swap files or .art images that were not generated by the compilation).
+  // For verification, we create and return a dummy file with an invalid FD (kMissingOutputFd, i.e.
+  // -2) instead of failing the entire process immediately. The `VerificationCmdlineBuilder` will
+  // either ignore this argument entirely (if it's in `kIgnoredArgs`, like `--swap-fd`), or it will
+  // try to match the FD against the manifest and fail the verification later if the artifact was
+  // actually required by the manifest.
+  LOG(DEBUG) << "Failed to open output file for verification (returning dummy -2 FD): "
+             << file.error().message();
+
+  auto dummy = std::make_unique<File>(kMissingOutputFd, path, /*check_usage=*/false);
+  FileInfo file_info(dummy.get());
+  files_.push_back(std::move(dummy));
+  return file_info;
+}
+
+Result<FileInfo> FileHolderForVerification::OpenInputFile(const std::string& path) {
+  std::unique_ptr<File> file = OR_RETURN(OpenFileForReading(path));
+  FileInfo file_info(file.get());
+  files_.push_back(std::move(file));
+  return file_info;
+}
+
+void FileHolderForVerification::AddInputFiles(std::vector<std::unique_ptr<File>>&& files) {
+  std::move(files.begin(), files.end(), std::back_inserter(files_));
 }
 
 }  // namespace artd

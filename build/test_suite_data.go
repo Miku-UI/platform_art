@@ -19,13 +19,18 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/blueprint/pathtools"
+
 	"android/soong/android"
 	"android/soong/cc/config"
 )
 
 func init() {
 	android.RegisterModuleType("art_host_test_data", artHostTestDataFactory)
-	android.RegisterParallelSingletonType("art_host_test_data_singleton", artHostTestDataSingletonFactory)
+	android.RegisterParallelSingletonType("art_host_test_data_singleton", artHostTestDataSingletonFactory).
+		AddToolDeps("soong_zip")
+	android.RegisterModuleType("art_host_install_file", artHostInstallFileFactory)
+	android.RegisterModuleType("art_host_unzip_file", artHostUnzipFileFactory)
 }
 
 // artHostTestDataSingleton is a global singleton that collects test data from all relevant
@@ -92,7 +97,7 @@ func (s *artHostTestDataSingleton) GenerateBuildActions(ctx android.SingletonCon
 	}
 
 	for _, tool := range prebuiltToolsForTests {
-		src := config.ClangPath(ctx, tool).String()
+		src := filepath.Join(config.ClangPathString(ctx), tool)
 		srcPath := android.ExistentPathForSource(ctx, src)
 		if srcPath.Valid() {
 			collectedFiles = append(collectedFiles, collectedFileInfo{
@@ -117,7 +122,6 @@ func (s *artHostTestDataSingleton) GenerateBuildActions(ctx android.SingletonCon
 	}
 
 	rule := android.NewRuleBuilder(pctx, ctx)
-	rule.SandboxDisabled()
 	cmd := rule.Command().
 		BuiltTool("soong_zip").
 		Flag("-j").
@@ -133,6 +137,12 @@ func (s *artHostTestDataSingleton) GenerateBuildActions(ctx android.SingletonCon
 		cmd.FlagWithArg("-e ", info.DestPath)
 		cmd.FlagWithInput("-f ", info.SrcPath)
 	}
+	// Some of the clang prebuilt tools are symlinks to another file in bin/.
+	// Add the entire clang bin/ directory as implicit inputs of the rule.
+	clangPathFiles := android.GlobFilesOutsideModuleDir(ctx, pathtools.GlobArgs{
+		Pattern: filepath.Join(config.ClangPathString(ctx), "bin", "*"),
+	})
+	cmd.Implicits(clangPathFiles)
 
 	rule.Build(
 		"create_art_host_data_zip",
@@ -162,4 +172,130 @@ func (m *artHostTestDataModule) GenerateAndroidBuildActions(ctx android.ModuleCo
 	// By setting this, we allow other modules to depend on this module and get the zip file.
 	m.outputFile = getArtHostTestDataZipPath(ctx, m.Name())
 	ctx.SetOutputFiles(android.Paths{m.outputFile}, "")
+}
+
+// artHostInstallFile is a simple custom module type that allows installing
+// a host file to a custom path under $(HOST_OUT) (e.g., out/host/linux-x86/).
+type artHostInstallFileProperties struct {
+	// Source file of this prebuilt. We use path_device_first tag to allow
+	// host modules to depend on the first device variant of a hostdex module.
+	Src          *string `android:"path_device_first"`
+	Install_path []string
+}
+
+type artHostInstallFile struct {
+	android.ModuleBase
+	properties artHostInstallFileProperties
+	outputFile android.Path
+}
+
+func artHostInstallFileFactory() android.Module {
+	module := &artHostInstallFile{}
+	module.AddProperties(&module.properties)
+	// Initialize as host-only module type
+	android.InitAndroidArchModule(module, android.HostSupported, android.MultilibCommon)
+	return module
+}
+
+func (m *artHostInstallFile) DepsMutator(ctx android.BottomUpMutatorContext) {}
+
+func (m *artHostInstallFile) GenerateAndroidBuildActions(ctx android.ModuleContext) {
+	if m.properties.Src == nil {
+		ctx.PropertyErrorf("src", "Missing required property 'src'")
+		return
+	}
+	if len(m.properties.Install_path) == 0 {
+		ctx.PropertyErrorf("install_path", "Missing required property 'install_path'")
+		return
+	}
+
+	srcFile := android.PathForModuleSrc(ctx, *m.properties.Src)
+	installDir := android.PathForModuleInstall(ctx, m.properties.Install_path...)
+	m.outputFile = ctx.InstallFile(installDir, srcFile.Base(), srcFile)
+	ctx.SetOutputFiles(android.Paths{m.outputFile}, "")
+}
+
+// Implement AndroidMkDataProvider to expose the module to Make.
+// We use Class: "ETC" (instead of "FAKE") because Make expects modules with OutputFiles
+// to have a valid prebuilt class like "ETC" during prebuilt_internal.mk validation.
+func (m *artHostInstallFile) AndroidMk() android.AndroidMkData {
+	return android.AndroidMkData{
+		Class:      "ETC",
+		OutputFile: android.OptionalPathForPath(m.outputFile),
+	}
+}
+
+// artHostUnzipFile is a simple custom module type that allows unzipping
+// an archive (like the encoded jars zip) directly to a custom path under $(HOST_OUT).
+type artHostUnzipFileProperties struct {
+	Src          *string `android:"path_device_first"`
+	Install_path []string
+	Outs         []string
+}
+
+type artHostUnzipFile struct {
+	android.ModuleBase
+	properties artHostUnzipFileProperties
+	outputFile android.Path
+}
+
+func artHostUnzipFileFactory() android.Module {
+	module := &artHostUnzipFile{}
+	module.AddProperties(&module.properties)
+	android.InitAndroidArchModule(module, android.HostSupported, android.MultilibCommon)
+	return module
+}
+
+func (m *artHostUnzipFile) DepsMutator(ctx android.BottomUpMutatorContext) {
+	ctx.AddHostToolDependencies("zipsync")
+}
+
+func (m *artHostUnzipFile) GenerateAndroidBuildActions(ctx android.ModuleContext) {
+	if m.properties.Src == nil {
+		ctx.PropertyErrorf("src", "Missing required property 'src'")
+		return
+	}
+	if len(m.properties.Install_path) == 0 {
+		ctx.PropertyErrorf("install_path", "Missing required property 'install_path'")
+		return
+	}
+
+	zipFile := android.PathForModuleSrc(ctx, *m.properties.Src)
+	installDir := android.PathForModuleInstall(ctx, m.properties.Install_path...)
+	timestampFile := android.PathForModuleOut(ctx, m.Name()+".timestamp")
+	unzipDir := android.PathForModuleOut(ctx, "unzip")
+
+	rule := android.NewRuleBuilder(pctx, ctx)
+
+	// Ensure the unzip directory in soong intermediates exists
+	rule.Command().BuiltTool("mkdir").Flag("-p").Text(unzipDir.String())
+
+	cmd := rule.Command()
+	cmd.BuiltTool("zipsync").
+		FlagWithArg("-d ", unzipDir.String()).
+		Input(zipFile)
+
+	// Declare outputs for tracking
+	for _, out := range m.properties.Outs {
+		outPath := unzipDir.Join(ctx, out)
+		cmd.ImplicitOutput(outPath)
+		ctx.InstallFile(installDir, out, outPath)
+	}
+
+	rule.Command().BuiltTool("touch").Output(timestampFile)
+
+	rule.Build("unzip_"+m.Name(), "Unzip "+zipFile.String()+" to "+unzipDir.String())
+
+	m.outputFile = timestampFile
+	ctx.SetOutputFiles(android.Paths{m.outputFile}, "")
+}
+
+// Implement AndroidMkDataProvider to expose the module to Make.
+// We use Class: "ETC" (instead of "FAKE") because Make expects modules with OutputFiles
+// to have a valid prebuilt class like "ETC" during prebuilt_internal.mk validation.
+func (m *artHostUnzipFile) AndroidMk() android.AndroidMkData {
+	return android.AndroidMkData{
+		Class:      "ETC",
+		OutputFile: android.OptionalPathForPath(m.outputFile),
+	}
 }

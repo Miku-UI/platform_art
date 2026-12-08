@@ -340,12 +340,7 @@ MACRO2(INVOKE_TRAMPOLINE, c_name, cxx_name)
     END_FUNCTION VAR(c_name)
 END_MACRO
 
-INVOKE_TRAMPOLINE art_quick_invoke_interface_trampoline_with_access_check, artInvokeInterfaceTrampolineWithAccessCheck
-
-INVOKE_TRAMPOLINE art_quick_invoke_static_trampoline_with_access_check, artInvokeStaticTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_direct_trampoline_with_access_check, artInvokeDirectTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_super_trampoline_with_access_check, artInvokeSuperTrampolineWithAccessCheck
-INVOKE_TRAMPOLINE art_quick_invoke_virtual_trampoline_with_access_check, artInvokeVirtualTrampolineWithAccessCheck
+INVOKE_TRAMPOLINE art_quick_invoke_trampoline_with_access_check, artInvokeWithAccessCheck
 
 
     /*
@@ -417,30 +412,35 @@ END_MACRO
      * On entry:
      *   [sp] = return address
      *   rdi = method pointer
-     *   rsi = argument array that must at least contain the this pointer.
+     *   rsi = argument array (For instance methods, must contain this. For static methods, may be null if there is no argument.)
      *   rdx = size of argument array in bytes
      *   rcx = (managed) thread pointer
      *   r8 = JValue* result
      *   r9 = char* shorty
      */
-DEFINE_FUNCTION art_quick_invoke_stub
+MACRO2(INVOKE_STUB, c_name, is_static)
+DEFINE_FUNCTION VAR(c_name)
 #if defined(__APPLE__)
     int3
     int3
 #else
     // Set up argument XMM registers.
     leaq 1(%r9), %r10             // R10 := shorty + 1  ; ie skip return arg character.
+    .ifc RAW_VAR(is_static), false
     leaq 4(%rsi), %r11            // R11 := arg_array + 4 ; ie skip this pointer.
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm0, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm1, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm2, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm3, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm4, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm5, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm6, .Lxmm_setup_finished
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm7, .Lxmm_setup_finished
+    .else
+    movq %rsi, %r11               // R11 := arg_array
+    .endif
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm0, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm1, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm2, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm3, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm4, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm5, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm6, .Lxmm_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_XMMS xmm7, .Lxmm_setup_finished\c_name
     .balign 16
-.Lxmm_setup_finished:
+.Lxmm_setup_finished\c_name:
     PUSH rbp                      // Save rbp.
     PUSH r8                       // Save r8/result*.
     PUSH r9                       // Save r9/shorty*.
@@ -474,13 +474,17 @@ DEFINE_FUNCTION art_quick_invoke_stub
     rep movsb                     // while (rcx--) { *rdi++ = *rsi++ }
     leaq 1(%r9), %r10             // r10 := shorty + 1  ; ie skip return arg character
     movq %rax, %rdi               // rdi := method to be called
+    .ifc RAW_VAR(is_static), false
     movl (%r11), %esi             // rsi := this pointer
     addq LITERAL(4), %r11         // arg_array++
-    LOOP_OVER_SHORTY_LOADING_GPRS rdx, edx, .Lgpr_setup_finished
-    LOOP_OVER_SHORTY_LOADING_GPRS rcx, ecx, .Lgpr_setup_finished
-    LOOP_OVER_SHORTY_LOADING_GPRS r8, r8d, .Lgpr_setup_finished
-    LOOP_OVER_SHORTY_LOADING_GPRS r9, r9d, .Lgpr_setup_finished
-.Lgpr_setup_finished:
+    .else
+    LOOP_OVER_SHORTY_LOADING_GPRS rsi, esi, .Lgpr_setup_finished\c_name
+    .endif
+    LOOP_OVER_SHORTY_LOADING_GPRS rdx, edx, .Lgpr_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_GPRS rcx, ecx, .Lgpr_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_GPRS r8, r8d, .Lgpr_setup_finished\c_name
+    LOOP_OVER_SHORTY_LOADING_GPRS r9, r9d, .Lgpr_setup_finished\c_name
+.Lgpr_setup_finished\c_name:
     call *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi) // Call the method.
     movq %rbp, %rsp               // Restore stack pointer.
     POP r15                       // Pop r15
@@ -492,112 +496,23 @@ DEFINE_FUNCTION art_quick_invoke_stub
     POP r8                        // Pop r8 - result*.
     POP rbp                       // Pop rbp
     cmpb LITERAL(68), (%r9)       // Test if result type char == 'D'.
-    je .Lreturn_double_quick
+    je .Lreturn_double_quick\c_name
     cmpb LITERAL(70), (%r9)       // Test if result type char == 'F'.
-    je .Lreturn_float_quick
+    je .Lreturn_float_quick\c_name
     movq %rax, (%r8)              // Store the result assuming its a long, int or Object*
     ret
-.Lreturn_double_quick:
+.Lreturn_double_quick\c_name:
     movsd %xmm0, (%r8)            // Store the double floating point result.
     ret
-.Lreturn_float_quick:
+.Lreturn_float_quick\c_name:
     movss %xmm0, (%r8)            // Store the floating point result.
     ret
 #endif  // __APPLE__
-END_FUNCTION art_quick_invoke_stub
+END_FUNCTION VAR(c_name)
+END_MACRO
 
-    /*
-     * Quick invocation stub.
-     * On entry:
-     *   [sp] = return address
-     *   rdi = method pointer
-     *   rsi = argument array or null if no arguments.
-     *   rdx = size of argument array in bytes
-     *   rcx = (managed) thread pointer
-     *   r8 = JValue* result
-     *   r9 = char* shorty
-     */
-DEFINE_FUNCTION art_quick_invoke_static_stub
-#if defined(__APPLE__)
-    int3
-    int3
-#else
-    // Set up argument XMM registers.
-    leaq 1(%r9), %r10             // R10 := shorty + 1  ; ie skip return arg character
-    movq %rsi, %r11               // R11 := arg_array
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm0, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm1, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm2, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm3, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm4, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm5, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm6, .Lxmm_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_XMMS xmm7, .Lxmm_setup_finished2
-    .balign 16
-.Lxmm_setup_finished2:
-    PUSH rbp                      // Save rbp.
-    PUSH r8                       // Save r8/result*.
-    PUSH r9                       // Save r9/shorty*.
-    PUSH rbx                      // Save rbx
-    PUSH r12                      // Save r12
-    PUSH r13                      // Save r13
-    PUSH r14                      // Save r14
-    PUSH r15                      // Save r15
-    movq %rsp, %rbp               // Copy value of stack pointer into base pointer.
-    CFI_DEF_CFA_REGISTER(rbp)
-
-    movl %edx, %r10d
-    addl LITERAL(100), %edx        // Reserve space for return addr, StackReference<method>, rbp,
-                                   // r8, r9, r12, r13, r14, and r15 in frame.
-    andl LITERAL(0xFFFFFFF0), %edx // Align frame size to 16 bytes.
-    subl LITERAL(72), %edx         // Remove space for return address, rbp, r8, r9, rbx, r12,
-                                   // r13, r14, and r15.
-    subq %rdx, %rsp                // Reserve stack space for argument array.
-
-#if (STACK_REFERENCE_SIZE != 4)
-#error "STACK_REFERENCE_SIZE(X86_64) size not as expected."
-#endif
-    movq LITERAL(0), (%rsp)        // Store null for method*
-
-    movl %r10d, %ecx               // Place size of args in rcx.
-    movq %rdi, %rax                // rax := method to be called
-    movq %rsi, %r11                // r11 := arg_array
-    leaq 8(%rsp), %rdi             // rdi is pointing just above the ArtMethod* in the
-                                   // stack arguments.
-    // Copy arg array into stack.
-    rep movsb                      // while (rcx--) { *rdi++ = *rsi++ }
-    leaq 1(%r9), %r10              // r10 := shorty + 1  ; ie skip return arg character
-    movq %rax, %rdi                // rdi := method to be called
-    LOOP_OVER_SHORTY_LOADING_GPRS rsi, esi, .Lgpr_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_GPRS rdx, edx, .Lgpr_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_GPRS rcx, ecx, .Lgpr_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_GPRS r8, r8d, .Lgpr_setup_finished2
-    LOOP_OVER_SHORTY_LOADING_GPRS r9, r9d, .Lgpr_setup_finished2
-.Lgpr_setup_finished2:
-    call *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi) // Call the method.
-    movq %rbp, %rsp                // Restore stack pointer.
-    POP r15                        // Pop r15
-    POP r14                        // Pop r14
-    POP r13                        // Pop r13
-    POP r12                        // Pop r12
-    POP rbx                        // Pop rbx
-    POP r9                         // Pop r9 - shorty*.
-    POP r8                         // Pop r8 - result*.
-    POP rbp                        // Pop rbp
-    cmpb LITERAL(68), (%r9)        // Test if result type char == 'D'.
-    je .Lreturn_double_quick2
-    cmpb LITERAL(70), (%r9)        // Test if result type char == 'F'.
-    je .Lreturn_float_quick2
-    movq %rax, (%r8)               // Store the result assuming its a long, int or Object*
-    ret
-.Lreturn_double_quick2:
-    movsd %xmm0, (%r8)             // Store the double floating point result.
-    ret
-.Lreturn_float_quick2:
-    movss %xmm0, (%r8)             // Store the floating point result.
-    ret
-#endif  // __APPLE__
-END_FUNCTION art_quick_invoke_static_stub
+INVOKE_STUB art_quick_invoke_stub, false
+INVOKE_STUB art_quick_invoke_static_stub, true
 
     /*
      * Long jump stub.
@@ -1136,6 +1051,12 @@ TWO_ARG_DOWNCALL art_quick_handle_fill_data, \
 DEFINE_FUNCTION art_quick_lock_object
     testq %rdi, %rdi                      // Null check object.
     jz   art_quick_lock_object_no_inline
+#ifdef VALUE_CLASSES_ARE_ENABLED
+    movl MIRROR_OBJECT_CLASS_OFFSET(%rdi), %ecx
+    UNPOISON_HEAP_REF ecx
+    testl LITERAL(CLASS_FLAGS_CLASS_IS_VALUE), MIRROR_CLASS_FLAGS_OFFSET(%rcx)
+    jnz art_quick_lock_object_no_inline
+#endif // VALUE_CLASSES_ARE_ENABLED
     LOCK_OBJECT_FAST_PATH rdi, ecx, art_quick_lock_object_no_inline
 END_FUNCTION art_quick_lock_object
 
@@ -1159,7 +1080,13 @@ END_FUNCTION art_quick_lock_object_no_inline
      */
 DEFINE_FUNCTION art_quick_unlock_object
     testq %rdi, %rdi                      // Null check object.
-    jz   art_quick_lock_object_no_inline
+    jz   art_quick_unlock_object_no_inline
+#ifdef VALUE_CLASSES_ARE_ENABLED
+    movl MIRROR_OBJECT_CLASS_OFFSET(%rdi), %ecx
+    UNPOISON_HEAP_REF ecx
+    testl LITERAL(CLASS_FLAGS_CLASS_IS_VALUE), MIRROR_CLASS_FLAGS_OFFSET(%rcx)
+    jnz art_quick_unlock_object_no_inline
+#endif // VALUE_CLASSES_ARE_ENABLED
     UNLOCK_OBJECT_FAST_PATH rdi, ecx, /*saved_rax*/ none, art_quick_unlock_object_no_inline
 END_FUNCTION art_quick_unlock_object
 
@@ -1176,6 +1103,18 @@ DEFINE_FUNCTION art_quick_unlock_object_no_inline
     RESTORE_SAVE_REFS_ONLY_FRAME          // restore frame up to return address
     RETURN_OR_DEOPT_IF_INT_RESULT_IS_ZERO_OR_DELIVER
 END_FUNCTION art_quick_unlock_object_no_inline
+
+    /*
+     * Entry from managed code that calls `artCompareValueObjects()`.
+     * RDI and RSI hold the non-null value objects to compare.
+     */
+DEFINE_FUNCTION art_quick_compare_value_objects
+    SETUP_SAVE_REFS_ONLY_FRAME
+    movq %gs:THREAD_SELF_OFFSET, %rdx     // pass Thread::Current()
+    call SYMBOL(artCompareValueObjects)   // artCompareValueObjects(lhs, rhs, Thread*)
+    RESTORE_SAVE_REFS_ONLY_FRAME          // restore frame up to return address
+    ret
+END_FUNCTION art_quick_compare_value_objects
 
 DEFINE_FUNCTION art_quick_check_instance_of
     // Type check using the bit string passes null as the target class. In that case just throw.
@@ -1362,7 +1301,9 @@ END_FUNCTION art_quick_proxy_invoke_handler
      * rdi is the conflict ArtMethod.
      * rax is a hidden argument that holds the target interface method.
      *
-     * Note that this stub writes to rdi.
+     * Note that this stub writes to rdi and r10.
+     * r10 is used as a temporary register in the unrolled loop, which is
+     * safe because it is caller-saved (scratch) in the x86_64 ABI.
      */
 DEFINE_FUNCTION art_quick_imt_conflict_trampoline
 #if defined(__APPLE__)
@@ -1371,19 +1312,62 @@ DEFINE_FUNCTION art_quick_imt_conflict_trampoline
 #else
     movq ART_METHOD_JNI_OFFSET_64(%rdi), %rdi  // Load ImtConflictTable
 .Limt_table_iterate:
-    cmpq %rax, 0(%rdi)
-    jne .Limt_table_next_entry
-    // We successfully hit an entry in the table. Load the target method
-    // and jump to it.
-    movq __SIZEOF_POINTER__(%rdi), %rdi
-    jmp *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi)
-.Limt_table_next_entry:
-    // If the entry is null, the interface method is not in the ImtConflictTable.
-    cmpq LITERAL(0), 0(%rdi)
+    // We unroll the loop 4 times to reduce branching and allow the CPU to
+    // parallelize memory accesses.
+    // Each entry is 16 bytes: [interface_method (8B), implementation_method (8B)]
+
+    // Entry 0: Check if the interface method matches.
+    movq 0(%rdi), %r10
+    cmpq %rax, %r10
+    je .Lhit_entry_0
+    // If the interface method is null, we reached the end of the table.
+    // Conflict is not resolved by this table, jump to the conflict trampoline.
+    testq %r10, %r10
     jz .Lconflict_trampoline
-    // Iterate over the entries of the ImtConflictTable.
-    addq LITERAL(2 * __SIZEOF_POINTER__), %rdi
+
+    // Entry 1
+    movq 16(%rdi), %r10
+    cmpq %rax, %r10
+    je .Lhit_entry_1
+    testq %r10, %r10
+    jz .Lconflict_trampoline
+
+    // Entry 2
+    movq 32(%rdi), %r10
+    cmpq %rax, %r10
+    je .Lhit_entry_2
+    testq %r10, %r10
+    jz .Lconflict_trampoline
+
+    // Entry 3
+    movq 48(%rdi), %r10
+    cmpq %rax, %r10
+    je .Lhit_entry_3
+    testq %r10, %r10
+    jz .Lconflict_trampoline
+
+    // Iterate over the next 4 entries of the ImtConflictTable (4 * 16B = 64B).
+    addq LITERAL(64), %rdi
     jmp .Limt_table_iterate
+
+    // We successfully hit an entry in the table. Load the implementation method
+    // (at offset +8 from the respective entry start) and jump to it.
+.Lhit_entry_0:
+    movq 8(%rdi), %rdi         // Entry 0: 0 + 8
+    jmp *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi)
+
+.Lhit_entry_1:
+    movq 24(%rdi), %rdi        // Entry 1: 16 + 8
+    jmp *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi)
+
+.Lhit_entry_2:
+    movq 40(%rdi), %rdi        // Entry 2: 32 + 8
+    jmp *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi)
+
+.Lhit_entry_3:
+    movq 56(%rdi), %rdi        // Entry 3: 48 + 8
+    jmp *ART_METHOD_QUICK_CODE_OFFSET_64(%rdi)
+
 .Lconflict_trampoline:
     // Call the runtime stub to populate the ImtConflictTable and jump to the
     // resolved method.
@@ -1596,6 +1580,9 @@ DEFINE_FUNCTION art_quick_generic_jni_trampoline
     addq LITERAL(-1), (%rsp)  // Remove the GenericJNI tag.
     movq (%rsp), %rsp
     call art_deliver_pending_exception
+.hidden art_quick_generic_jni_trampoline_end
+.global art_quick_generic_jni_trampoline_end
+art_quick_generic_jni_trampoline_end:
 END_FUNCTION art_quick_generic_jni_trampoline
 
 DEFINE_FUNCTION art_deliver_pending_exception
@@ -1652,8 +1639,7 @@ DEFINE_FUNCTION art_quick_string_compareto
     /* Build pointers to the start of string data */
     leal MIRROR_STRING_VALUE_OFFSET(%edi), %edi
     leal MIRROR_STRING_VALUE_OFFSET(%esi), %esi
-#if (STRING_COMPRESSION_FEATURE)
-    /* Differ cases */
+    /* Check for compressed strings */
     shrl    LITERAL(1), %r8d
     jnc     .Lstring_compareto_this_is_compressed
     shrl    LITERAL(1), %r9d
@@ -1708,7 +1694,6 @@ DEFINE_FUNCTION art_quick_string_compareto
     movzbl  -1(%edi), %eax        // get last compared char from this string (8-bit)
     movzbl  -1(%esi), %ecx        // get last compared char from comp string (8-bit)
     jmp     .Lstring_compareto_count_difference
-#endif // STRING_COMPRESSION_FEATURE
 .Lstring_compareto_both_not_compressed:
     /* Calculate min length and count diff */
     movl    %r8d, %ecx

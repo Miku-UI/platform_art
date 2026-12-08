@@ -23,12 +23,13 @@
 #include "base/offsets.h"
 #include "base/pointer_size.h"
 #include "dex/primitive.h"
+#include "gc/verify_object.h"
 #include "obj_ptr.h"
 #include "object_reference.h"
 #include "read_barrier_config.h"
 #include "read_barrier_option.h"
 #include "runtime_globals.h"
-#include "verify_object.h"
+#include <utility>
 
 namespace art HIDDEN {
 
@@ -80,7 +81,10 @@ class EXPORT MANAGED LOCKABLE Object {
   MIRROR_CLASS("Ljava/lang/Object;");
 
   // The number of vtable entries in java.lang.Object.
-  static constexpr size_t kVTableLength = 11;
+  static constexpr size_t kVTableLength = 5;
+
+  // The total number of declared virtual methods in java.lang.Object (including final ones).
+  static constexpr size_t kNumVirtualMethods = 11;
 
   // The size of the java.lang.Class representing a java.lang.Object.
   static uint32_t ClassSize(PointerSize pointer_size);
@@ -281,6 +285,9 @@ class EXPORT MANAGED LOCKABLE Object {
   ObjPtr<FinalizerReference> AsFinalizerReference() REQUIRES_SHARED(Locks::mutator_lock_);
   template<VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags>
   bool IsPhantomReferenceInstance() REQUIRES_SHARED(Locks::mutator_lock_);
+
+  template<VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags>
+  bool IsValueObject() REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Accessor for Java type fields.
   template<class T,
@@ -658,7 +665,8 @@ class EXPORT MANAGED LOCKABLE Object {
 
   // TODO fix thread safety analysis broken by the use of template. This should be
   // REQUIRES_SHARED(Locks::mutator_lock_).
-  template <bool kVisitNativeRoots = true,
+  template <bool kVisitNativeRoots,
+            bool kVisitDeclaringClass,
             VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags,
             ReadBarrierOption kReadBarrierOption = kWithReadBarrier,
             typename Visitor,
@@ -669,19 +677,28 @@ class EXPORT MANAGED LOCKABLE Object {
   template <bool kVisitNativeRoots = true,
             VerifyObjectFlags kVerifyFlags = kDefaultVerifyFlags,
             ReadBarrierOption kReadBarrierOption = kWithReadBarrier,
+            bool kVisitDeclaringClass = kVisitNativeRoots,
             typename Visitor,
             typename JavaLangRefVisitor = VoidFunctor>
   void VisitReferences(const Visitor& visitor, const JavaLangRefVisitor& ref_visitor) {
-    return FastVisitReferences<kVisitNativeRoots, kVerifyFlags, kReadBarrierOption>(visitor,
-                                                                                    ref_visitor);
+    return FastVisitReferences<kVisitNativeRoots,
+                               kVisitDeclaringClass,
+                               kVerifyFlags,
+                               kReadBarrierOption>(visitor, ref_visitor);
   }
 
-  ArtField* FindFieldByOffset(MemberOffset offset) REQUIRES_SHARED(Locks::mutator_lock_);
+  std::pair<ObjPtr<Class>, ArtField*> FindFieldByOffset(MemberOffset offset)
+      REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Used by object_test.
   static void SetHashCodeSeed(uint32_t new_seed);
   // Generate an identity hash code. Public for object test.
   static uint32_t GenerateIdentityHashCode();
+
+  // Compares against another object for statewise equivalence as defined for value classes.
+  // Arguments should be non-null and of the same class.
+  static bool CompareStatewise(ObjPtr<mirror::Object> that, ObjPtr<mirror::Object> other)
+      REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Returns a human-readable form of the name of the *class* of the given object.
   // So given an instance of java.lang.String, the output would

@@ -18,6 +18,7 @@ package com.android.server.art;
 
 import android.annotation.CallbackExecutor;
 import android.annotation.FlaggedApi;
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.annotation.SystemApi;
@@ -128,15 +129,13 @@ import java.util.stream.Stream;
  * system_server process, registered in {@link LocalManagerRegistry}. {@link LocalManagerRegistry}
  * specifies that in-process module interfaces should be named with the suffix {@code ManagerLocal}
  * for consistency.
- *
- * @hide
  */
 @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
 public final class ArtManagerLocal {
     private static final String[] CLASSPATHS_FOR_BOOT_IMAGE_PROFILE = {
             "BOOTCLASSPATH", "SYSTEMSERVERCLASSPATH", "STANDALONE_SYSTEMSERVER_JARS"};
 
-    /** @hide */
+    @Hide
     @VisibleForTesting public static final long DOWNGRADE_THRESHOLD_ABOVE_LOW_BYTES = 500_000_000;
 
     @NonNull private final Injector mInjector;
@@ -175,7 +174,7 @@ public final class ArtManagerLocal {
         mInjector = new Injector(this, context);
     }
 
-    /** @hide */
+    @Hide
     @VisibleForTesting
     public ArtManagerLocal(@NonNull Injector injector) {
         mInjector = injector;
@@ -303,11 +302,11 @@ public final class ArtManagerLocal {
                     statuses.add(DexContainerFileDexoptStatus.create(dexInfo.dexPath(),
                             dexInfo instanceof DetailedPrimaryDexInfo, abi.isPrimaryAbi(),
                             abi.name(), result.compilerFilter, result.compilationReason,
-                            result.locationDebugString));
+                            result.locationDebugString, result.imageLocationDebugString));
                 } catch (ServiceSpecificException e) {
                     statuses.add(DexContainerFileDexoptStatus.create(dexInfo.dexPath(),
                             dexInfo instanceof DetailedPrimaryDexInfo, abi.isPrimaryAbi(),
-                            abi.name(), "error", "error", e.getMessage()));
+                            abi.name(), "error", "error", e.getMessage(), "none" /* imageLocationDebugString */));
                 }
             }
 
@@ -320,7 +319,7 @@ public final class ArtManagerLocal {
                 Abi abi = pair.second;
                 statuses.add(DexContainerFileDexoptStatus.create(dexInfo.dexPath(),
                         dexInfo instanceof DetailedPrimaryDexInfo, abi.isPrimaryAbi(), abi.name(),
-                        "error", "error", e.getMessage()));
+                        "error", "error", e.getMessage(), "none" /* imageLocationDebugString */));
             }
             return DexoptStatus.create(statuses);
         }
@@ -439,9 +438,8 @@ public final class ArtManagerLocal {
      *
      * One of the use cases of this method is for app developers to get a baseline for measuring
      * performance improvements from compilation.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     public DexoptResult resetDexoptStatus(@NonNull PackageManagerLocal.FilteredSnapshot snapshot,
@@ -509,9 +507,8 @@ public final class ArtManagerLocal {
      *         (e.g., an internal logic error), or the callback set by {@link
      *         #setBatchDexoptStartCallback(Executor, BatchDexoptStartCallback)} provides invalid
      *         params.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     public Map<Integer, DexoptResult> dexoptPackages(
@@ -524,7 +521,7 @@ public final class ArtManagerLocal {
                 progressCallbackExecutor, progressCallbacks, null /* params */);
     }
 
-    /** @hide */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     public BatchDexoptParams getBatchDexoptParams(
@@ -555,7 +552,7 @@ public final class ArtManagerLocal {
         return params;
     }
 
-    /** @hide */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     public Map<Integer, DexoptResult> dexoptPackagesWithParams(
@@ -727,9 +724,8 @@ public final class ArtManagerLocal {
 
     /**
      * Same as above, but also returns a {@link CompletableFuture}.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     public CompletableFuture<BackgroundDexoptJob.Result> startBackgroundDexoptJobAndReturnFuture() {
@@ -738,9 +734,8 @@ public final class ArtManagerLocal {
 
     /**
      * Returns the running background dexopt job, or null of no background dexopt job is running.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @Nullable
     public CompletableFuture<BackgroundDexoptJob.Result> getRunningBackgroundDexoptJob() {
@@ -815,9 +810,8 @@ public final class ArtManagerLocal {
 
     /**
      * Same as above, but outputs in text format.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     public ParcelFileDescriptor dumpAppProfile(
@@ -1056,9 +1050,8 @@ public final class ArtManagerLocal {
      * Notifies this class that {@link Context#registerReceiver} is ready for use.
      *
      * Should be used by {@link DexUseManagerLocal} ONLY.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     void systemReady() {
         synchronized (mShouldRunPostUnattendedRebootJobLock) {
@@ -1256,8 +1249,8 @@ public final class ArtManagerLocal {
      * This is done in a mark-and-sweep approach.
      *
      * @return The amount of the disk space freed by the cleanup, in bytes.
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public long cleanup(@NonNull PackageManagerLocal.FilteredSnapshot snapshot) {
         mCleanupLock.writeLock().lock();
@@ -1392,15 +1385,14 @@ public final class ArtManagerLocal {
      * Forces all running processes of the given package to flush profiles to the disk.
      *
      * @return true on success; false on timeout or artd crash.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    public boolean flushProfiles(
-            @NonNull PackageManagerLocal.FilteredSnapshot snapshot, @NonNull String packageName) {
+    public boolean flushProfiles(@NonNull PackageManagerLocal.FilteredSnapshot snapshot,
+            @NonNull String packageName, boolean includeCachedProcesses) {
         PackageState pkgState = Utils.getPackageStateOrThrow(snapshot, packageName);
-        List<RunningAppProcessInfo> infoList =
-                Utils.getRunningProcessInfoForPackage(mInjector.getActivityManager(), pkgState);
+        List<RunningAppProcessInfo> infoList = Utils.getRunningProcessInfoForPackage(
+                mInjector.getActivityManager(), pkgState, includeCachedProcesses);
 
         try (var pin = mInjector.createArtdPin()) {
             boolean success = true;
@@ -1412,7 +1404,8 @@ public final class ArtManagerLocal {
                         mInjector.getArtd().initProfileSaveNotification(profilePath, info.pid);
 
                 // Check if the process is still there.
-                if (!Utils.getRunningProcessInfoForPackage(mInjector.getActivityManager(), pkgState)
+                if (!Utils.getRunningProcessInfoForPackage(
+                                  mInjector.getActivityManager(), pkgState, includeCachedProcesses)
                                 .stream()
                                 .anyMatch(running_info -> running_info.pid == info.pid)) {
                     continue;
@@ -1441,9 +1434,8 @@ public final class ArtManagerLocal {
 
     /**
      * Should be used by {@link BackgroundDexoptJobService} ONLY.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @NonNull
     BackgroundDexoptJob getBackgroundDexoptJob() {
@@ -1452,9 +1444,8 @@ public final class ArtManagerLocal {
 
     /**
      * Should be used by {@link BackgroundDexoptJobService} ONLY.
-     *
-     * @hide
      */
+    @Hide
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     @NonNull
     PreRebootDexoptJob getPreRebootDexoptJob() {
@@ -1590,7 +1581,6 @@ public final class ArtManagerLocal {
         }
     }
 
-    /** @hide */
     @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public interface BatchDexoptStartCallback {
@@ -1622,7 +1612,6 @@ public final class ArtManagerLocal {
                 @NonNull CancellationSignal cancellationSignal);
     }
 
-    /** @hide */
     @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public interface ScheduleBackgroundDexoptJobCallback {
@@ -1650,14 +1639,12 @@ public final class ArtManagerLocal {
         void onOverrideJobInfo(@NonNull JobInfo.Builder builder);
     }
 
-    /** @hide */
     @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public interface DexoptDoneCallback {
         void onDexoptDone(@NonNull DexoptResult result);
     }
 
-    /** @hide */
     @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public interface AdjustCompilerFilterCallback {
@@ -1708,18 +1695,17 @@ public final class ArtManagerLocal {
 
     /**
      * Represents an error that happens when snapshotting profiles.
-     *
-     * @hide
      */
     @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public static class SnapshotProfileException extends Exception {
-        /** @hide */
+
+        @Hide
         public SnapshotProfileException(@NonNull Throwable cause) {
             super(cause);
         }
 
-        /** @hide */
+        @Hide
         public SnapshotProfileException(@NonNull String message) {
             super(message);
         }
@@ -1727,9 +1713,8 @@ public final class ArtManagerLocal {
 
     /**
      * Injector pattern for testing purpose.
-     *
-     * @hide
      */
+    @Hide
     @VisibleForTesting
     public static class Injector {
         @Nullable private final ArtManagerLocal mArtManagerLocal;

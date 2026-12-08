@@ -38,6 +38,7 @@ static constexpr const char* kOatExtension = ".oat";
 static constexpr const char* kOdexExtension = ".odex";
 static constexpr const char* kVdexExtension = ".vdex";
 static constexpr const char* kArtExtension = ".art";
+static constexpr const char* kComposManifestExtension = ".compos_manifest";
 static constexpr const char* kDmExtension = ".dm";
 static constexpr const char* kSdmExtension = ".sdm";
 static constexpr const char* kSdcExtension = ".sdc";
@@ -204,29 +205,16 @@ std::string GetSystemOdexFilenameForApex(std::string_view location, InstructionS
 //          ReplaceFileExtension("foo", ".abc") == "foo.abc"
 std::string ReplaceFileExtension(std::string_view filename, std::string_view new_extension);
 
+// Extracts the directory containing the file from `location` (finding the last '/'
+// strips both the filename and any multidex suffix like '!classes2.dex') and returns
+// its lexically normalized path (resolving '.' and '..' purely in-memory).
+std::string CanonicalizeOrNormalizeDirectory(std::string_view location);
+
 // Return whether the location is on /apex/com.android.art
-inline bool LocationIsOnArtModule(std::string_view dex_location) {
-#ifdef ART_TARGET_ANDROID
-  // We assume it's a dex location, so ignore ANDROID_ROOT in the prefix (see DexFile.location_).
-  return dex_location.starts_with(kAndroidArtApexDefaultPath);
-#else
-  // On host paths aren't necessarily absolute, which means we cannot check for a prefix starting
-  // with ANDROID_ROOT. Instead look for the apex directory anywhere in the path on host, to match
-  // e.g. out/host/linux-x86/apex/com.android.art/... (from -Xbootclasspath-locations) and
-  // /full/path/to/android/build/root/out/host/linux-x86/apex/com.android.art/...
-  return dex_location.find(kAndroidArtApexDefaultPath) != std::string::npos;
-#endif
-}
+bool LocationIsOnArtModule(std::string_view dex_location);
 
 // Return whether the location is on /apex/com.android.conscrypt
-inline bool LocationIsOnConscryptModule(std::string_view dex_location) {
-  // See comments in LocationIsOnArtModule.
-#ifdef ART_TARGET_ANDROID
-  return dex_location.starts_with(kAndroidConscryptApexDefaultPath);
-#else
-  return dex_location.find(kAndroidConscryptApexDefaultPath) != std::string::npos;
-#endif
-}
+bool LocationIsOnConscryptModule(std::string_view dex_location);
 
 // Return whether the location is on /data/misc/apexdata/com.android.art/.
 bool LocationIsOnArtApexData(std::string_view location);
@@ -265,8 +253,14 @@ bool ArtModuleRootDistinctFromAndroidRoot();
 // dup(2), except setting the O_CLOEXEC flag atomically, when possible.
 int DupCloexec(int fd);
 
+// Returns true if `path` starts with `prefix` (i.e., if `prefix` represents a directory that
+// contains a file/directory at `path`, or if `prefix` and `path` represents the same
+// file/directory).
+// If `prefix` or `path` is empty, or they are not both absolute or both relative, returns false.
+bool PathStartsWith(std::string_view path, std::string_view prefix);
+
 // Returns true if `path` begins with a slash.
-inline bool IsAbsoluteLocation(const std::string& path) { return !path.empty() && path[0] == '/'; }
+inline bool IsAbsoluteLocation(std::string_view path) { return !path.empty() && path[0] == '/'; }
 
 struct CompiledBootClasspathFds {
   std::vector<std::unique_ptr<File>> files;

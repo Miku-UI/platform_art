@@ -71,12 +71,21 @@ class CodeSimulatorArm64 : public CodeSimulator, public BasicCodeSimulatorArm64 
               const char* shorty,
               bool isStatic) override REQUIRES_SHARED(Locks::mutator_lock_);
 
+  void DoOsr(void** stack,
+             size_t stack_size_in_bytes,
+             const uint8_t* native_pc,
+             JValue* result,
+             const char* shorty,
+             Thread* self) override REQUIRES_SHARED(Locks::mutator_lock_);
+
   int64_t GetStackPointer() override;
   uint8_t* GetStackBaseInternal() override;
   uintptr_t GetPc() override;
 
   bool HandleNullPointer(int sig, siginfo_t* siginfo, void* context) override
       NO_THREAD_SAFETY_ANALYSIS;
+  bool HandleSuspendCheck(int sig, siginfo_t* siginfo, void* context) override;
+  bool HandleStackOverflow(int sig, siginfo_t* siginfo, void* context) override;
 
  private:
   CodeSimulatorArm64();

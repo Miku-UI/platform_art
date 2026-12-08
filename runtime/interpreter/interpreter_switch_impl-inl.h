@@ -88,14 +88,16 @@ ALWAYS_INLINE bool DoFieldGet(Thread* self,
   ObjPtr<mirror::Object> obj;
   if (is_static) {
     if (should_report) {
-      field = ResolveFieldWithAccessChecks(self,
+      auto pair = ResolveFieldWithAccessChecks(self,
                                            Runtime::Current()->GetClassLinker(),
                                            inst->VRegB_21c(),
                                            shadow_frame.GetMethod(),
                                            /* is_static= */ true,
                                            /* is_put= */ false,
                                            /* resolve_field_type= */ false);
-      obj = field->GetDeclaringClass();
+      obj = pair.first;
+      field = pair.second;
+      cls = pair.first.Ptr();
     } else {
       obj = cls;
     }
@@ -107,16 +109,18 @@ ALWAYS_INLINE bool DoFieldGet(Thread* self,
   } else {
     obj = shadow_frame.GetVRegReference(inst->VRegB_22c(inst_data));
     if (should_report || obj == nullptr) {
-      field = ResolveFieldWithAccessChecks(self,
+      auto pair = ResolveFieldWithAccessChecks(self,
                                            Runtime::Current()->GetClassLinker(),
                                            inst->VRegC_22c(),
                                            shadow_frame.GetMethod(),
                                            /* is_static= */ false,
                                            /* is_put= */ false,
                                            /* resolve_field_type= */ false);
+      field = pair.second;
+      cls = pair.first.Ptr();
       if (obj == nullptr) {
         ThrowNullPointerExceptionForFieldAccess(
-            field, shadow_frame.GetMethod(), /* is_read= */ true);
+            cls, field, shadow_frame.GetMethod(), /* is_read= */ true);
         return false;
       }
       // Reload in case suspension happened during field resolution.
@@ -128,7 +132,7 @@ ALWAYS_INLINE bool DoFieldGet(Thread* self,
   JValue result;
   if (should_report) {
     DCHECK(field != nullptr);
-    if (UNLIKELY(!DoFieldGetCommon<field_type>(self, shadow_frame, obj, field, &result))) {
+    if (UNLIKELY(!DoFieldGetCommon<field_type>(self, shadow_frame, obj, cls, field, &result))) {
       // Instrumentation threw an error!
       CHECK(self->IsExceptionPending());
       return false;
@@ -199,30 +203,34 @@ ALWAYS_INLINE bool DoFieldPut(Thread* self,
   ObjPtr<mirror::Object> obj;
   if (is_static) {
     if (should_report) {
-      field = ResolveFieldWithAccessChecks(self,
+      auto pair = ResolveFieldWithAccessChecks(self,
                                            Runtime::Current()->GetClassLinker(),
                                            inst->VRegB_21c(),
                                            shadow_frame.GetMethod(),
                                            /* is_static= */ true,
                                            /* is_put= */ true,
                                            resolve_field_type);
-      obj = field->GetDeclaringClass();
+      field = pair.second;
+      obj = pair.first;
+      cls = pair.first.Ptr();
     } else {
       obj = cls;
     }
   } else {
     obj = shadow_frame.GetVRegReference(inst->VRegB_22c(inst_data));
     if (should_report || obj == nullptr) {
-      field = ResolveFieldWithAccessChecks(self,
+      auto pair = ResolveFieldWithAccessChecks(self,
                                            Runtime::Current()->GetClassLinker(),
                                            inst->VRegC_22c(),
                                            shadow_frame.GetMethod(),
                                            /* is_static= */ false,
                                            /* is_put= */ true,
                                            resolve_field_type);
+      field = pair.second;
+      cls = pair.first.Ptr();
       if (UNLIKELY(obj == nullptr)) {
         ThrowNullPointerExceptionForFieldAccess(
-            field, shadow_frame.GetMethod(), /* is_read= */ false);
+            cls, field, shadow_frame.GetMethod(), /* is_read= */ false);
         return false;
       }
       // Reload in case suspension happened during field resolution.
@@ -245,6 +253,7 @@ ALWAYS_INLINE bool DoFieldPut(Thread* self,
     return DoFieldPutCommon<field_type, transaction_active>(self,
                                                             shadow_frame,
                                                             obj,
+                                                            cls,
                                                             field,
                                                             value);
   }
@@ -333,12 +342,10 @@ class InstructionHandler {
     if (!CheckForceReturn()) {
       return false;
     }
-    bool skip_event = shadow_frame_.GetSkipNextExceptionEvent();
-    shadow_frame_.SetSkipNextExceptionEvent(false);
     if (!MoveToExceptionHandler(Self(),
                                 shadow_frame_,
-                                /* skip_listeners= */ skip_event,
-                                /* skip_throw_listener= */ skip_event)) {
+                                /* skip_throw_listener= */
+                                shadow_frame_.GetSkipNextExceptionEvent())) {
       // Structured locking is to be enforced for abnormal termination, too.
       DoMonitorCheckOnExit(Self(), &shadow_frame_);
       ctx_->result = JValue(); /* Handled in caller. */
@@ -480,6 +487,24 @@ class InstructionHandler {
       Self()->AllowThreadSuspension();
     }
     return true;
+  }
+
+  HANDLER_ATTRIBUTES bool EvaluateEquality(int32_t A, int32_t B) {
+    int32_t lhs = GetVReg(A);
+    int32_t rhs = GetVReg(B);
+    bool result = lhs == rhs;
+    if (com::android::art::flags::value_classes() && !result) {
+      ObjPtr<mirror::Object> lhs_ref = GetVRegReference(A);
+      if (lhs_ref != nullptr && lhs_ref->IsValueObject()) {
+        // `rhs` must be a reference. No need to retrieve `GetVRegReference(B)`.
+        ObjPtr<mirror::Object> rhs_ref(
+            reinterpret_cast32<mirror::Object*>(static_cast<uint32_t>(rhs)));
+        result = rhs_ref != nullptr &&
+            lhs_ref->GetClass() == rhs_ref->GetClass() &&
+            art::mirror::Object::CompareStatewise(lhs_ref, rhs_ref);
+      }
+    }
+    return result;
   }
 
   HANDLER_ATTRIBUTES bool HandleIf(bool cond, int32_t offset) {
@@ -1014,11 +1039,11 @@ class InstructionHandler {
   }
 
   HANDLER_ATTRIBUTES bool IF_EQ() {
-    return HandleIf(GetVReg(A()) == GetVReg(B()), C());
+    return HandleIf(EvaluateEquality(A(), B()), C());
   }
 
   HANDLER_ATTRIBUTES bool IF_NE() {
-    return HandleIf(GetVReg(A()) != GetVReg(B()), C());
+    return HandleIf(!EvaluateEquality(A(), B()), C());
   }
 
   HANDLER_ATTRIBUTES bool IF_LT() {

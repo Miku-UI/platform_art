@@ -40,7 +40,6 @@
 #include "base/dumpable.h"
 #include "base/logging.h"  // For InitLogging.
 #include "base/mem_map.h"
-#include "base/scoped_flock.h"
 #include "base/stl_util.h"
 #include "base/time_utils.h"
 #include "base/unix_file/fd_file.h"
@@ -201,6 +200,8 @@ NO_RETURN static void Usage(const char *fmt, ...) {
   UsageError("      the min percent of new methods to trigger a compilation.");
   UsageError("  --min-new-classes-percent-change=percentage between 0 and 100 (default 2)");
   UsageError("      the min percent of new classes to trigger a compilation.");
+  UsageError("  --low-ram: analyze profiles assuming a low RAM device. Note that this flag");
+  UsageError("      only affects the return code, not how it merges profiles.");
   UsageError("");
 
   exit(ProfmanResult::kErrorUsage);
@@ -478,6 +479,8 @@ class ProfMan final {
         profile_assistant_options_.SetForceMerge(true);
       } else if (option == "--force-merge-and-analyze") {
         profile_assistant_options_.SetForceMergeAndAnalyze(true);
+      } else if (option == "--low-ram") {
+        profile_assistant_options_.SetLowRam(true);
       } else {
         Usage("Unknown argument '%s'", raw_option);
       }
@@ -534,36 +537,24 @@ class ProfMan final {
     // Build the profile filter function. If the set of keys is empty it means we
     // don't have any apks; as such we do not filter anything.
     const ProfileCompilationInfo::ProfileLoadFilterFn& filter_fn =
-        [profile_filter_keys](const std::string& profile_key, uint32_t checksum) {
-            if (profile_filter_keys.empty()) {
-              // No --apk was specified. Accept all dex files.
-              return true;
-            } else {
-              // Remove any annotations from the profile key before comparing with the keys we get from apks.
-              std::string base_key = ProfileCompilationInfo::GetBaseKeyFromAugmentedKey(profile_key);
-              std::string base_location = DexFileLoader::GetBaseLocation(base_key);
-              return profile_filter_keys.count(ProfileFilterKey(base_location, checksum)) != 0;
-            }
+        [profile_filter_keys](const DexLocation& dex_location, uint32_t checksum) {
+          if (profile_filter_keys.empty()) {
+            // No --apk was specified. Accept all dex files.
+            return true;
+          } else {
+            std::string base_key =
+                ProfileCompilationInfo::GetBaseKeyFromAugmentedKey(dex_location.ToString());
+            std::string base_location(DexLocation::Base(base_key));
+            return profile_filter_keys.count(ProfileFilterKey(base_location, checksum)) != 0;
+          }
         };
 
-    ProfmanResult::ProcessingResult result;
-
-    if (reference_profile_file_.empty()) {
-      // The file doesn't need to be flushed here (ProcessProfiles will do it)
-      // so don't check the usage.
-      File file(reference_profile_file_fd_, false);
-      result = ProfileAssistant::ProcessProfiles(profile_files_fd_,
-                                                 reference_profile_file_fd_,
-                                                 filter_fn,
-                                                 profile_assistant_options_);
-      CloseAllFds(profile_files_fd_, "profile_files_fd_");
-    } else {
-      result = ProfileAssistant::ProcessProfiles(profile_files_,
-                                                 reference_profile_file_,
-                                                 filter_fn,
-                                                 profile_assistant_options_);
-    }
-    return result;
+    return ProfileAssistant::ProcessProfiles(profile_files_,
+                                             profile_files_fd_,
+                                             reference_profile_file_,
+                                             reference_profile_file_fd_,
+                                             filter_fn,
+                                             profile_assistant_options_);
   }
 
   bool GetProfileFilterKeyFromApks(std::set<ProfileFilterKey>* profile_filter_keys) {
@@ -572,7 +563,7 @@ class ProfMan final {
       ArtDexFileLoader dex_file_loader(&file, location);
       std::vector<uint32_t> checksums;
       std::string error_msg;
-      if (!dex_file_loader.GetMultiDexChecksums(&checksums, &error_msg)) {
+      if (!dex_file_loader.GetMultiDexChecksums(location, &checksums, &error_msg)) {
         LOG(ERROR) << "Open failed for '" << location << "' " << error_msg;
         return false;
       }
@@ -597,7 +588,8 @@ class ProfMan final {
     std::vector<std::unique_ptr<const DexFile>> dex_files_for_location;
     bool result = ForEachApkFile([&](File file, const std::string& location) {
       ArtDexFileLoader dex_file_loader(&file, location);
-      if (!dex_file_loader.Open(/*verify=*/false,
+      if (!dex_file_loader.Open(location,
+                                /*verify=*/false,
                                 kVerifyChecksum,
                                 /*allow_no_dex_files=*/true,
                                 &error_msg,
@@ -695,22 +687,15 @@ class ProfMan final {
   std::unique_ptr<const ProfileCompilationInfo> LoadProfile(const std::string& filename,
                                                             int fd,
                                                             bool for_boot_image) {
+    std::unique_ptr<ProfileCompilationInfo> info(new ProfileCompilationInfo(for_boot_image));
     if (!filename.empty()) {
-#ifdef _WIN32
-      int flags = O_RDWR;
-#else
-      int flags = O_RDWR | O_CLOEXEC;
-#endif
-      fd = open(filename.c_str(), flags);
-      if (fd < 0) {
-        PLOG(ERROR) << "Cannot open " << filename;
+      if (!info->Load(filename, /*clear_if_invalid=*/false)) {
         return nullptr;
       }
-    }
-    std::unique_ptr<ProfileCompilationInfo> info(new ProfileCompilationInfo(for_boot_image));
-    if (!info->Load(fd)) {
-      LOG(ERROR) << "Cannot load profile info from fd=" << fd << "\n";
-      return nullptr;
+    } else {
+      if (!info->Load(fd)) {
+        return nullptr;
+      }
     }
     return info;
   }
@@ -727,7 +712,6 @@ class ProfMan final {
       info = LoadProfile(filename, fd, /*for_boot_image=*/ true);
     }
     if (info == nullptr) {
-      LOG(ERROR) << "Cannot load profile info from filename=" << filename << " fd=" << fd;
       return -1;
     }
     *dump += banner + "\n" + info->DumpInfo(MakeNonOwningPointerVector(*dex_files)) + "\n";
@@ -1949,15 +1933,6 @@ class ProfMan final {
     int fd;
     ParseUintOption(raw_option, option_prefix, &fd);
     fds->push_back(fd);
-  }
-
-  static void CloseAllFds(const std::vector<int>& fds, const char* descriptor) {
-    for (size_t i = 0; i < fds.size(); i++) {
-      if (close(fds[i]) < 0) {
-        PLOG(WARNING) << "Failed to close descriptor for "
-            << descriptor << " at index " << i << ": " << fds[i];
-      }
-    }
   }
 
   void LogCompletionTime() {

@@ -96,6 +96,7 @@ static constexpr size_t kRuntimeParameterFpuRegistersLength =
   V(StringBuilderLength)                    \
   V(StringBuilderToString)                  \
   V(UnsafeArrayBaseOffset)                  \
+  V(IdentityHashCode)                       \
   /* 1.8 */                                 \
   V(MethodHandleInvokeExact)                \
   V(MethodHandleInvoke)                     \
@@ -271,17 +272,169 @@ class InstructionCodeGeneratorX86 : public InstructionCodeGenerator {
   InstructionCodeGeneratorX86(HGraph* graph, CodeGeneratorX86* codegen);
 
 #define DECLARE_VISIT_INSTRUCTION(name, super)     \
-  void Visit##name(H##name* instr) override;
-
+  void Visit##name(H##name* instr);
   FOR_EACH_CONCRETE_INSTRUCTION_COMMON(DECLARE_VISIT_INSTRUCTION)
   FOR_EACH_CONCRETE_INSTRUCTION_X86(DECLARE_VISIT_INSTRUCTION)
   FOR_EACH_CONCRETE_INSTRUCTION_X86_COMMON(DECLARE_VISIT_INSTRUCTION)
-
 #undef DECLARE_VISIT_INSTRUCTION
 
-  void VisitInstruction(HInstruction* instruction) override {
-    LOG(FATAL) << "Unreachable instruction " << instruction->DebugName()
-               << " (id " << instruction->GetId() << ")";
+  // Keep `ForwardVisit()` functions from base class visible except for those we replace below.
+  using InstructionCodeGenerator::ForwardVisit;
+
+  // Forward unsupported SIMD instructions to `NoSIMDForInstruction()`.
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecPredSetAll*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecPredSetAll);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecPredWhile*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecPredWhile);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecPredToBoolean*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecPredToBoolean);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HVecEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecNotEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecNotEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecLessThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecLessThan);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecLessThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecLessThanOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecGreaterThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecGreaterThan);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecGreaterThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecGreaterThanOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecBelow*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecBelow);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecBelowOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecBelowOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecAbove*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecAbove);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecAboveOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecAboveOrEqual);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HVecPredNot*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitVecPredNot);
+    return &InstructionCodeGenerator::NoSIMDForInstruction;
+  }
+
+  // Forward bitwise operations to `HandleBitwiseOperation()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HAnd*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitAnd);
+    return &InstructionCodeGeneratorX86::HandleBitwiseOperation;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HOr*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitOr);
+    return &InstructionCodeGeneratorX86::HandleBitwiseOperation;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HXor*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitXor);
+    return &InstructionCodeGeneratorX86::HandleBitwiseOperation;
+  }
+
+  // Forward conditions to `HandleCondition()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitEqual);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HNotEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitNotEqual);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HLessThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitLessThan);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HLessThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitLessThanOrEqual);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HGreaterThan*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitGreaterThan);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HGreaterThanOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitGreaterThanOrEqual);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HBelow*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitBelow);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HBelowOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitBelowOrEqual);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HAbove*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitAbove);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+  static consteval auto ForwardVisit(
+      void (InstructionCodeGeneratorX86::*visit)(HAboveOrEqual*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitAboveOrEqual);
+    return &InstructionCodeGeneratorX86::HandleCondition;
+  }
+
+  // Forward `HRol` and `HRor` to `HandleRotate()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HRol*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitRol);
+    return &InstructionCodeGeneratorX86::HandleRotate;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HRor*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitRor);
+    return &InstructionCodeGeneratorX86::HandleRotate;
+  }
+
+  // Forward shifts to `HandleShift()`.
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HShl*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitShl);
+    return &InstructionCodeGeneratorX86::HandleShift;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HShr*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitShr);
+    return &InstructionCodeGeneratorX86::HandleShift;
+  }
+  static consteval auto ForwardVisit(void (InstructionCodeGeneratorX86::*visit)(HUShr*)) {
+    DCHECK(visit == &InstructionCodeGeneratorX86::VisitUShr);
+    return &InstructionCodeGeneratorX86::HandleShift;
   }
 
   X86Assembler* GetAssembler() const { return assembler_; }
@@ -290,26 +443,6 @@ class InstructionCodeGeneratorX86 : public InstructionCodeGenerator {
   // table version generates 7 instructions and num_entries literals. Compare/jump sequence will
   // generates less code/data with a small num_entries.
   static constexpr uint32_t kPackedSwitchJumpTableThreshold = 5;
-
-  // Generate a GC root reference load:
-  //
-  //   root <- *address
-  //
-  // while honoring read barriers based on read_barrier_option.
-  void GenerateGcRootFieldLoad(HInstruction* instruction,
-                               Location root,
-                               const Address& address,
-                               Label* fixup_label,
-                               ReadBarrierOption read_barrier_option);
-
-  void HandleFieldSet(HInstruction* instruction,
-                      uint32_t value_index,
-                      DataType::Type type,
-                      Address field_addr,
-                      Register base,
-                      bool is_volatile,
-                      bool value_can_be_null,
-                      WriteBarrierKind write_barrier_kind);
 
  private:
   // Generate code for the given suspend check. If not null, `successor`
@@ -470,10 +603,6 @@ class CodeGeneratorX86 : public CodeGenerator {
     return &location_builder_;
   }
 
-  HGraphVisitor* GetInstructionVisitor() override {
-    return &instruction_visitor_;
-  }
-
   X86Assembler* GetAssembler() override {
     return &assembler_;
   }
@@ -541,6 +670,7 @@ class CodeGeneratorX86 : public CodeGenerator {
   // Generate a call to a virtual method.
   void GenerateVirtualCall(
       HInvokeVirtual* invoke, Location temp, SlowPathCode* slow_path = nullptr) override;
+  void GenerateInvokeInterfaceCall(HInvokeInterface* invoke, bool branch_with_call);
 
   void RecordBootImageIntrinsicPatch(HX86ComputeBaseMethodAddress* method_address,
                                      uint32_t intrinsic_data);
@@ -642,8 +772,9 @@ class CodeGeneratorX86 : public CodeGenerator {
                               ScaleFactor scale,
                               uint32_t data_offset);
 
-  Address LiteralCaseTable(HX86PackedSwitch* switch_instr, Register reg, Register value);
+  Address LiteralCaseTable(HPackedSwitch* switch_instr, Register reg, Register value);
 
+  void EmitInstructions() override;
   void Finalize() override;
 
   // Fast path implementation of ReadBarrier::Barrier for a heap
@@ -728,6 +859,26 @@ class CodeGeneratorX86 : public CodeGenerator {
   // artReadBarrierForRootSlow.
   void GenerateReadBarrierForRootSlow(HInstruction* instruction, Location out, Location root);
 
+  // Generate a GC root reference load:
+  //
+  //   root <- *address
+  //
+  // while honoring read barriers based on read_barrier_option.
+  void GenerateGcRootFieldLoad(HInstruction* instruction,
+                               Location root,
+                               const Address& address,
+                               Label* fixup_label,
+                               ReadBarrierOption read_barrier_option);
+
+  void HandleFieldSet(HInstruction* instruction,
+                      uint32_t value_index,
+                      DataType::Type type,
+                      Address field_addr,
+                      Register base,
+                      bool is_volatile,
+                      bool value_can_be_null,
+                      WriteBarrierKind write_barrier_kind);
+
   // Ensure that prior stores complete to memory before subsequent loads.
   // The locked add implementation will avoid serializing device memory, but will
   // touch (but not change) the top of the stack.
@@ -780,7 +931,6 @@ class CodeGeneratorX86 : public CodeGenerator {
   Label* block_labels_;  // Indexed by block id.
   Label frame_entry_label_;
   LocationsBuilderX86 location_builder_;
-  InstructionCodeGeneratorX86 instruction_visitor_;
   ParallelMoveResolverX86 move_resolver_;
   X86Assembler assembler_;
 

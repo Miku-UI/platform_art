@@ -1325,8 +1325,16 @@ extern "C" const void* artQuickResolutionTrampoline(
         if (ref_class->IsInterface()) {
           called = ref_class->FindVirtualMethodForInterfaceSuper(called, kRuntimePointerSize);
         } else {
-          called = caller->GetDeclaringClass()->GetSuperClass()->GetVTableEntry(
-              called->GetMethodIndex(), kRuntimePointerSize);
+          // If the method is in the vtable, get the entry from the super class.
+          // Otherwise (sentinel index), the method is not in the vtable, call it directly.
+          if (!called->IsFinalMethodWithoutVTableEntry()) {
+            called = caller->GetDeclaringClass()->GetSuperClass()->GetVTableEntry(
+                called->GetVtableIndex(), kRuntimePointerSize);
+          } else {
+            // The same-class invoke-super case should have been handled
+            // when looking up the method.
+            DCHECK_NE(called->GetDeclaringClass(), caller->GetDeclaringClass());
+          }
         }
       }
 
@@ -1341,7 +1349,28 @@ extern "C" const void* artQuickResolutionTrampoline(
       // odd situation where the ArtMethod being executed is unrelated to the
       // receiver of the method.
       called = called->GetCanonicalMethod();
-      if (invoke_type == kSuper || invoke_type == kInterface || invoke_type == kVirtual) {
+
+      // Follow the compiler logic of which dex method index was used for the
+      // bss entry.
+      bool lookup_dex_method_index = false;
+      if (invoke_type == kSuper) {
+        lookup_dex_method_index = true;
+      } else if (invoke_type == kInterface) {
+        if (called->GetDeclaringClass()->IsObjectClass() && called->IsFinal()) {
+          DCHECK(called->IsFinalMethodWithoutVTableEntry());
+          // Call got changed into a direct call using the invoke-interface's
+          // dex method index.
+          lookup_dex_method_index = false;
+        } else {
+          lookup_dex_method_index = true;
+        }
+      } else if (invoke_type == kVirtual) {
+        // Call to a final method without vtable entry got changed into a direct call
+        // using the invoke-virtual's dex method index.
+        lookup_dex_method_index = !called->IsFinalMethodWithoutVTableEntry();
+      }
+
+      if (lookup_dex_method_index) {
         if (called->GetDexFile() == called_method.dex_file) {
           called_method.index = called->GetDexMethodIndex();
         } else {
@@ -2223,10 +2252,36 @@ extern "C" const void* GetQuickInvokeStaticStub() {
 }
 #endif
 
+// Return the address of quick stub code for doing on stack replacement (OSR).
+extern "C" void art_quick_osr_stub(void** stack,
+                                   size_t stack_size_in_bytes,
+                                   const uint8_t* native_pc,
+                                   JValue* result,
+                                   const char* shorty,
+                                   Thread* self);
+extern "C" const void* GetQuickOsrStub() {
+  return reinterpret_cast<const void*>(art_quick_osr_stub);
+}
+
 // Return the address of quick stub code for throwing a NPE from a signal.
 extern "C" void art_quick_throw_null_pointer_exception_from_signal();
 extern "C" const void* GetQuickThrowNullPointerExceptionFromSignal() {
   return reinterpret_cast<void*>(art_quick_throw_null_pointer_exception_from_signal);
+}
+
+// Implicit suspend checks are only defined for Arm platforms.
+#if defined(__arm__) || defined(__aarch64__) || defined(ART_USE_SIMULATOR)
+// Return the address of quick stub code for handling an implicit suspend check.
+extern "C" void art_quick_implicit_suspend();
+extern "C" const void* GetQuickImplicitSuspend() {
+  return reinterpret_cast<void*>(art_quick_implicit_suspend);
+}
+#endif
+
+// Return the address of quick stub code for throwing a stack overflow error.
+extern "C" void art_quick_throw_stack_overflow();
+extern "C" const void* GetQuickThrowStackOverflow() {
+  return reinterpret_cast<void*>(art_quick_throw_stack_overflow);
 }
 
 // We use TwoWordReturn to optimize scalar returns. We use the hi value for code, and the lo value
@@ -2235,11 +2290,32 @@ extern "C" const void* GetQuickThrowNullPointerExceptionFromSignal() {
 // It is valid to use this, as at the usage points here (returns from C functions) we are assuming
 // to hold the mutator lock (see REQUIRES_SHARED(Locks::mutator_lock_) annotations).
 
-template <InvokeType type>
-static TwoWordReturn artInvokeCommon(uint32_t method_idx,
-                                     ObjPtr<mirror::Object> this_object,
-                                     Thread* self,
-                                     ArtMethod** sp) {
+static inline InvokeType GetInvokeTypeFromOpcode(Instruction::Code opcode) {
+  switch (opcode) {
+    case Instruction::INVOKE_VIRTUAL:
+    case Instruction::INVOKE_VIRTUAL_RANGE:
+      return kVirtual;
+    case Instruction::INVOKE_SUPER:
+    case Instruction::INVOKE_SUPER_RANGE:
+      return kSuper;
+    case Instruction::INVOKE_DIRECT:
+    case Instruction::INVOKE_DIRECT_RANGE:
+      return kDirect;
+    case Instruction::INVOKE_STATIC:
+    case Instruction::INVOKE_STATIC_RANGE:
+      return kStatic;
+    case Instruction::INVOKE_INTERFACE:
+    case Instruction::INVOKE_INTERFACE_RANGE:
+      return kInterface;
+    default:
+      LOG(FATAL) << "Unexpected invoke opcode " << opcode;
+      UNREACHABLE();
+  }
+}
+
+extern "C" TwoWordReturn artInvokeWithAccessCheck(
+    uint32_t method_idx, mirror::Object* raw_this_object, Thread* self, ArtMethod** sp)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
   ScopedQuickEntrypointChecks sqec(self);
   DCHECK_EQ(*sp, Runtime::Current()->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs));
   uint32_t dex_pc;
@@ -2247,9 +2323,20 @@ static TwoWordReturn artInvokeCommon(uint32_t method_idx,
   CodeItemInstructionAccessor accessor(caller_method->DexInstructions());
   DCHECK_LT(dex_pc, accessor.InsnsSizeInCodeUnits());
   const Instruction& instr = accessor.InstructionAt(dex_pc);
+  InvokeType type = GetInvokeTypeFromOpcode(instr.Opcode());
+
+  // For static, raw_this_object is not required and may be random garbage.
+  // Don't pass it down so that it doesn't cause ObjPtr alignment failure check.
+  ObjPtr<mirror::Object> this_object = (type == kStatic) ? nullptr : raw_this_object;
+
   bool string_init = false;
-  ArtMethod* method = FindMethodToCall<type>(
-      self, caller_method, &this_object, instr, /* only_lookup_tls_cache= */ true, &string_init);
+  ArtMethod* method = FindMethodToCall(self,
+                                       caller_method,
+                                       &this_object,
+                                       instr,
+                                       type,
+                                       /* only_lookup_tls_cache= */ true,
+                                       &string_init);
 
   if (UNLIKELY(method == nullptr)) {
     if (self->IsExceptionPending()) {
@@ -2265,12 +2352,13 @@ static TwoWordReturn artInvokeCommon(uint32_t method_idx,
       RememberForGcArgumentVisitor visitor(sp, type == kStatic, shorty, &soa);
       visitor.VisitArguments();
 
-      method = FindMethodToCall<type>(self,
-                                      caller_method,
-                                      &this_object,
-                                      instr,
-                                      /* only_lookup_tls_cache= */ false,
-                                      &string_init);
+      method = FindMethodToCall(self,
+                                caller_method,
+                                &this_object,
+                                instr,
+                                type,
+                                /* only_lookup_tls_cache= */ false,
+                                &string_init);
 
       visitor.FixupReferences();
     }
@@ -2290,52 +2378,6 @@ static TwoWordReturn artInvokeCommon(uint32_t method_idx,
 
   return GetTwoWordSuccessValue(reinterpret_cast<uintptr_t>(code),
                                 reinterpret_cast<uintptr_t>(method));
-}
-
-// Explicit artInvokeCommon template function declarations to please analysis tool.
-#define EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL(type)                                            \
-  template REQUIRES_SHARED(Locks::mutator_lock_)                                              \
-  TwoWordReturn artInvokeCommon<type>(                                                        \
-      uint32_t method_idx, ObjPtr<mirror::Object> his_object, Thread* self, ArtMethod** sp)
-
-EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL(kVirtual);
-EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL(kInterface);
-EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL(kDirect);
-EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL(kStatic);
-EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL(kSuper);
-#undef EXPLICIT_INVOKE_COMMON_TEMPLATE_DECL
-
-// See comments in runtime_support_asm.S
-extern "C" TwoWordReturn artInvokeInterfaceTrampolineWithAccessCheck(
-    uint32_t method_idx, mirror::Object* this_object, Thread* self, ArtMethod** sp)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
-  return artInvokeCommon<kInterface>(method_idx, this_object, self, sp);
-}
-
-extern "C" TwoWordReturn artInvokeDirectTrampolineWithAccessCheck(
-    uint32_t method_idx, mirror::Object* this_object, Thread* self, ArtMethod** sp)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
-  return artInvokeCommon<kDirect>(method_idx, this_object, self, sp);
-}
-
-extern "C" TwoWordReturn artInvokeStaticTrampolineWithAccessCheck(
-    uint32_t method_idx, [[maybe_unused]] mirror::Object* this_object, Thread* self, ArtMethod** sp)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
-  // For static, this_object is not required and may be random garbage. Don't pass it down so that
-  // it doesn't cause ObjPtr alignment failure check.
-  return artInvokeCommon<kStatic>(method_idx, nullptr, self, sp);
-}
-
-extern "C" TwoWordReturn artInvokeSuperTrampolineWithAccessCheck(
-    uint32_t method_idx, mirror::Object* this_object, Thread* self, ArtMethod** sp)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
-  return artInvokeCommon<kSuper>(method_idx, this_object, self, sp);
-}
-
-extern "C" TwoWordReturn artInvokeVirtualTrampolineWithAccessCheck(
-    uint32_t method_idx, mirror::Object* this_object, Thread* self, ArtMethod** sp)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
-  return artInvokeCommon<kVirtual>(method_idx, this_object, self, sp);
 }
 
 // Determine target of interface dispatch. The interface method and this object are known non-null.
@@ -2745,8 +2787,20 @@ extern "C" Context* artMethodEntryHook(ArtMethod* method, Thread* self, ArtMetho
 
   if (instr->HasMethodEntryListeners()) {
     instr->MethodEnterEvent(self, method);
-    // MethodEnter callback could have requested a deopt for ex: by setting a breakpoint, so
-    // check if we need a deopt here.
+    // Deliver any pending exception. QuickDeliverException checks if a deopt is required
+    // (see IsForcedInterpreterNeededForException check).
+    if (self->IsExceptionPending()) {
+      // The exception was thrown from the method entry callback. We should not call method unwind
+      // callbacks for this case.
+      std::unique_ptr<Context> context =
+          self->QuickDeliverException(/* is_method_exit_exception= */ false);
+      DCHECK(context != nullptr);
+      return context.release();
+    }
+
+    // MethodEnterEvent callback could change the deopt requirements (for example,
+    // these callbacks can add or delete breakpoints). Check if we need to deoptimize
+    // the caller here.
     if (instr->ShouldDeoptimizeCaller(self, sp) || instr->IsDeoptimized(method)) {
       // Instrumentation can request deoptimizing only a particular method (for ex: when
       // there are break points on the method). In such cases deoptimize only this method.

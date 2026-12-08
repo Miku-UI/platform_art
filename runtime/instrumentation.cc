@@ -79,12 +79,13 @@ void InstrumentationListener::FieldWritten(Thread* thread,
                                            Handle<mirror::Object> this_object,
                                            ArtMethod* method,
                                            uint32_t dex_pc,
+                                           Handle<mirror::Class> declaring_class,
                                            ArtField* field,
                                            Handle<mirror::Object> field_value) {
-  DCHECK(!field->IsPrimitiveType());
+  DCHECK(!field->IsPrimitiveType(declaring_class.Get()));
   JValue v;
   v.SetL(field_value.Get());
-  FieldWritten(thread, this_object, method, dex_pc, field, v);
+  FieldWritten(thread, this_object, method, dex_pc, declaring_class, field, v);
 }
 
 // Instrumentation works on non-inlined frames by updating returned PCs
@@ -123,48 +124,27 @@ Instrumentation::Instrumentation()
       quick_alloc_entry_points_instrumentation_counter_(0),
       alloc_entrypoints_instrumented_(false) {}
 
-bool Instrumentation::ProcessMethodUnwindCallbacks(Thread* self,
-                                                   std::queue<ArtMethod*>& methods,
-                                                   MutableHandle<mirror::Throwable>& exception) {
+bool Instrumentation::ProcessMethodUnwindCallback(Thread* self,
+                                                  ArtMethod* method,
+                                                  Handle<mirror::Throwable> exception) {
   DCHECK(!self->IsExceptionPending());
   if (!HasMethodUnwindListeners()) {
     return true;
   }
-  if (kVerboseInstrumentation) {
-    LOG(INFO) << "Popping frames for exception " << exception->Dump();
-  }
   // The instrumentation events expect the exception to be set.
   self->SetException(exception.Get());
-  bool new_exception_thrown = false;
 
-  // Process callbacks for all methods that would be unwound until a new exception is thrown.
-  while (!methods.empty()) {
-    ArtMethod* method = methods.front();
-    methods.pop();
-    if (kVerboseInstrumentation) {
-      LOG(INFO) << "Popping for unwind " << method->PrettyMethod();
-    }
-
-    if (method->IsRuntimeMethod()) {
-      continue;
-    }
-
-    // Notify listeners of method unwind.
-    // TODO: improve the dex_pc information here.
-    uint32_t dex_pc = dex::kDexNoIndex;
-    MethodUnwindEvent(self, method, dex_pc);
-    new_exception_thrown = self->GetException() != exception.Get();
-    if (new_exception_thrown) {
-      break;
-    }
+  // Notify listeners of method unwind. The Jvmti method unwind event doesn't use the dex pc, so
+  // just use kDexNoIndex. It is possible to compute the correct dex_pc here but is not required.
+  // TODO: consider removing dex_pc from the callback if it is not used.
+  uint32_t dex_pc = dex::kDexNoIndex;
+  MethodUnwindEvent(self, method, dex_pc);
+  if (self->GetException() != exception.Get()) {
+    return false;
   }
 
-  exception.Assign(self->GetException());
   self->ClearException();
-  if (kVerboseInstrumentation && new_exception_thrown) {
-    LOG(INFO) << "Did partial pop of frames due to new exception";
-  }
-  return !new_exception_thrown;
+  return true;
 }
 
 void Instrumentation::InstallStubsForClass(ObjPtr<mirror::Class> klass) {
@@ -1591,13 +1571,15 @@ void Instrumentation::FieldReadEventImpl(Thread* thread,
                                          ObjPtr<mirror::Object> this_object,
                                          ArtMethod* method,
                                          uint32_t dex_pc,
+                                         ObjPtr<mirror::Class> declaring_class,
                                          ArtField* field) const {
   Thread* self = Thread::Current();
-  StackHandleScope<1> hs(self);
+  StackHandleScope<2> hs(self);
   Handle<mirror::Object> thiz(hs.NewHandle(this_object));
+  Handle<mirror::Class> cls(hs.NewHandle(declaring_class));
   for (InstrumentationListener* listener : field_read_listeners_) {
     if (listener != nullptr) {
-      listener->FieldRead(thread, thiz, method, dex_pc, field);
+      listener->FieldRead(thread, thiz, method, dex_pc, cls, field);
     }
   }
 }
@@ -1606,22 +1588,24 @@ void Instrumentation::FieldWriteEventImpl(Thread* thread,
                                           ObjPtr<mirror::Object> this_object,
                                           ArtMethod* method,
                                           uint32_t dex_pc,
+                                          ObjPtr<mirror::Class> declaring_class,
                                           ArtField* field,
                                           const JValue& field_value) const {
   Thread* self = Thread::Current();
-  StackHandleScope<2> hs(self);
+  StackHandleScope<3> hs(self);
   Handle<mirror::Object> thiz(hs.NewHandle(this_object));
-  if (field->IsPrimitiveType()) {
+  Handle<mirror::Class> cls(hs.NewHandle(declaring_class));
+  if (field->IsPrimitiveType(declaring_class)) {
     for (InstrumentationListener* listener : field_write_listeners_) {
       if (listener != nullptr) {
-        listener->FieldWritten(thread, thiz, method, dex_pc, field, field_value);
+        listener->FieldWritten(thread, thiz, method, dex_pc, cls, field, field_value);
       }
     }
   } else {
     Handle<mirror::Object> val(hs.NewHandle(field_value.GetL()));
     for (InstrumentationListener* listener : field_write_listeners_) {
       if (listener != nullptr) {
-        listener->FieldWritten(thread, thiz, method, dex_pc, field, val);
+        listener->FieldWritten(thread, thiz, method, dex_pc, cls, field, val);
       }
     }
   }

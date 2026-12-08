@@ -119,14 +119,6 @@ ObjPtr<mirror::String> InternTable::LookupStrong(Thread* self, ObjPtr<mirror::St
   return strong_interns_.Find(s, hash);
 }
 
-ObjPtr<mirror::String> InternTable::LookupStrong(Thread* self,
-                                                 uint32_t utf16_length,
-                                                 const char* utf8_data) {
-  uint32_t hash = Utf8String::Hash(utf16_length, utf8_data);
-  MutexLock mu(self, *Locks::intern_table_lock_);
-  return strong_interns_.Find(Utf8String(utf16_length, utf8_data), hash);
-}
-
 ObjPtr<mirror::String> InternTable::LookupWeakLocked(ObjPtr<mirror::String> s) {
   DCHECK(s != nullptr);
   // `String::GetHashCode()` ensures that the stored hash is calculated.
@@ -141,10 +133,55 @@ ObjPtr<mirror::String> InternTable::LookupStrongLocked(ObjPtr<mirror::String> s)
   return strong_interns_.Find(s, hash);
 }
 
-void InternTable::AddNewTable() {
+ObjPtr<mirror::String> InternTable::Lookup(Thread* self,
+                                           uint32_t utf16_length,
+                                           const char* utf8_data,
+                                           bool search_weak_interns_if_accessible) {
+  uint32_t hash = Utf8String::Hash(utf16_length, utf8_data);
+  MutexLock mu(self, *Locks::intern_table_lock_);
+  ObjPtr<mirror::String> string = strong_interns_.Find(Utf8String(utf16_length, utf8_data), hash);
+  DCHECK_IMPLIES(!com::android::art::flags::weak_const_string(),
+                 !search_weak_interns_if_accessible);
+  if (com::android::art::flags::weak_const_string() &&
+      search_weak_interns_if_accessible &&
+      string == nullptr &&
+      WeakAccessEnabled(self)) {
+    string = weak_interns_.Find(Utf8String(utf16_length, utf8_data), hash);
+  }
+  return string;
+}
+
+void InternTable::FreezeSnapshot() {
   MutexLock mu(Thread::Current(), *Locks::intern_table_lock_);
-  weak_interns_.AddNewTable();
-  strong_interns_.AddNewTable();
+
+  // Promote weak interns to strong interns to avoid their removal even if strong roots that
+  // held them alive are later removed. Merge the tables to make lookup a little bit faster.
+  DCHECK(!strong_interns_.tables_.empty());
+  UnorderedSet* last_strong_set = &strong_interns_.tables_.back().set_;
+  DCHECK_EQ(weak_interns_.tables_.size(), 1u);
+  UnorderedSet* weak_set = &weak_interns_.tables_.back().set_;
+  // We actually want to compare `double` values of min and max load factors for equality.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfloat-equal"
+  DCHECK_EQ(last_strong_set->GetMinLoadFactor(), weak_set->GetMinLoadFactor());
+  DCHECK_EQ(last_strong_set->GetMaxLoadFactor(), weak_set->GetMaxLoadFactor());
+#pragma GCC diagnostic pop
+  if (weak_set->size() > last_strong_set->size()) {
+    weak_set->swap(*last_strong_set);
+  }
+  for (GcRoot<mirror::String>& str : *weak_set) {
+    auto [it, inserted] = last_strong_set->insert(str);
+    DCHECK(inserted);
+  }
+  weak_set->clear();  // This also deallocates the storage.
+
+  if (!strong_interns_.tables_.back().set_.empty()) {
+    // Propagate the min/max load factor from the old active set.
+    Table::InternalTable new_table;
+    new_table.set_.SetLoadFactor(
+        last_strong_set->GetMinLoadFactor(), last_strong_set->GetMaxLoadFactor());
+    strong_interns_.tables_.push_back(std::move(new_table));
+  }
 }
 
 ObjPtr<mirror::String> InternTable::InsertStrong(ObjPtr<mirror::String> s, uint32_t hash) {
@@ -366,15 +403,6 @@ ObjPtr<mirror::String> InternTable::Table::Find(const Utf8String& string, uint32
   return nullptr;
 }
 
-void InternTable::Table::AddNewTable() {
-  // Propagate the min/max load factor from the old active set.
-  DCHECK(!tables_.empty());
-  const UnorderedSet& last_set = tables_.back().set_;
-  InternalTable new_table;
-  new_table.set_.SetLoadFactor(last_set.GetMinLoadFactor(), last_set.GetMaxLoadFactor());
-  tables_.push_back(std::move(new_table));
-}
-
 void InternTable::Table::Insert(ObjPtr<mirror::String> s, uint32_t hash) {
   DCHECK(Locks::mutator_lock_->IsSharedHeld(Thread::Current()));
   // Always insert the last table, the image tables are before and we avoid inserting into these
@@ -435,6 +463,16 @@ void InternTable::ChangeWeakRootStateLocked(gc::WeakRootState new_state) {
   weak_root_state_ = new_state;
   if (new_state != gc::kWeakRootStateNoReadsOrWrites) {
     weak_intern_condition_.Broadcast(Thread::Current());
+  }
+}
+
+void InternTable::ClearAppStrings() {
+  MutexLock mu(Thread::Current(), *Locks::intern_table_lock_);
+  if (!strong_interns_.tables_.empty() && !strong_interns_.tables_.back().IsBootImage()) {
+    strong_interns_.tables_.back().set_.clear();
+  }
+  if (!weak_interns_.tables_.empty() && !weak_interns_.tables_.back().IsBootImage()) {
+    weak_interns_.tables_.back().set_.clear();
   }
 }
 

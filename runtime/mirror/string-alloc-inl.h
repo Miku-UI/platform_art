@@ -46,7 +46,6 @@ class SetStringCountVisitor {
     // Avoid AsString as object is not yet in live bitmap or allocation stack.
     ObjPtr<String> string = ObjPtr<String>::DownCast(obj);
     string->SetCount(count_);
-    DCHECK_IMPLIES(string->IsCompressed(), kUseStringCompression);
   }
 
  private:
@@ -56,24 +55,24 @@ class SetStringCountVisitor {
 // Sets string count and value in the allocation code path to ensure it is guarded by a CAS.
 class SetStringCountAndBytesVisitor {
  public:
-  SetStringCountAndBytesVisitor(int32_t count, Handle<ByteArray> src_array, int32_t offset,
+  SetStringCountAndBytesVisitor(int32_t count,
+                                Handle<ByteArray> src_array,
+                                int32_t offset,
                                 int32_t high_byte)
-      : count_(count), src_array_(src_array), offset_(offset), high_byte_(high_byte) {
-  }
-
+      : count_(count), src_array_(src_array), offset_(offset), high_byte_(high_byte) {}
   void operator()(ObjPtr<Object> obj, [[maybe_unused]] size_t usable_size) const
       REQUIRES_SHARED(Locks::mutator_lock_) {
     // Avoid AsString as object is not yet in live bitmap or allocation stack.
     ObjPtr<String> string = ObjPtr<String>::DownCast(obj);
     string->SetCount(count_);
-    DCHECK_IMPLIES(string->IsCompressed(), kUseStringCompression);
     int32_t length = String::GetLengthFromCount(count_);
     const uint8_t* const src = reinterpret_cast<uint8_t*>(src_array_->GetData()) + offset_;
     if (string->IsCompressed()) {
       uint8_t* valueCompressed = string->GetValueCompressed();
-      for (int i = 0; i < length; i++) {
-        valueCompressed[i] = (src[i] & 0xFF);
-      }
+      // Does not re-check bytes for compressibility under concurrent array
+      // modification races. This is used by StringBuilder.toString(), and
+      // StringBuilder is not thread safe.
+      memcpy(valueCompressed, src, length * sizeof(uint8_t));
     } else {
       uint16_t* value = string->GetValue();
       for (int i = 0; i < length; i++) {
@@ -89,6 +88,43 @@ class SetStringCountAndBytesVisitor {
   const int32_t high_byte_;
 };
 
+// Like SetStringCountAndBytesVisitor, but re-checks the bytes while copying
+// them. For Strings whose compressibility was decided from an earlier
+// observation of a caller-owned array.
+class SetStringCountAndCheckedAsciiBytesVisitor {
+ public:
+  SetStringCountAndCheckedAsciiBytesVisitor(int32_t count,
+                                            Handle<ByteArray> src_array,
+                                            int32_t offset)
+      : count_(count), src_array_(src_array), offset_(offset) {}
+
+  void operator()(ObjPtr<Object> obj, [[maybe_unused]] size_t usable_size) const
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    // Avoid AsString as object is not yet in live bitmap or allocation stack.
+    ObjPtr<String> string = ObjPtr<String>::DownCast(obj);
+    string->SetCount(count_);
+    DCHECK(string->IsCompressed());
+    int32_t length = String::GetLengthFromCount(count_);
+    const uint8_t* const src = reinterpret_cast<uint8_t*>(src_array_->GetData()) + offset_;
+    uint8_t* valueCompressed = string->GetValueCompressed();
+    memcpy(valueCompressed, src, length * sizeof(uint8_t));
+    const size_t ascii_len = String::CountLeadingAscii(valueCompressed, length);
+    if (UNLIKELY(ascii_len != static_cast<size_t>(length))) {
+      static_assert(String::IsASCII(kBadUtf8ReplacementChar));  // Compressible.
+      for (size_t i = ascii_len; i < static_cast<size_t>(length); i++) {
+        if (!String::IsASCII(valueCompressed[i])) {
+          valueCompressed[i] = kBadUtf8ReplacementChar;
+        }
+      }
+    }
+  }
+
+ private:
+  const int32_t count_;
+  Handle<ByteArray> src_array_;
+  const int32_t offset_;
+};
+
 // Sets string count and value in the allocation code path to ensure it is guarded by a CAS.
 class SetStringCountAndUtf16BytesVisitor {
  public:
@@ -101,7 +137,6 @@ class SetStringCountAndUtf16BytesVisitor {
     // Avoid AsString as object is not yet in live bitmap or allocation stack.
     ObjPtr<String> string = ObjPtr<String>::DownCast(obj);
     string->SetCount(count_);
-    DCHECK_IMPLIES(string->IsCompressed(), kUseStringCompression);
     uint32_t length = String::GetLengthFromCount(count_);
     const uint8_t* const src = reinterpret_cast<uint8_t*>(src_array_->GetData()) + offset_;
     if (UNLIKELY(string->IsCompressed())) {
@@ -139,7 +174,7 @@ class SetStringCountAndValueVisitorFromCharArray {
     string->SetCount(count_);
     const uint16_t* const src = src_array_->GetData() + offset_;
     const int32_t length = String::GetLengthFromCount(count_);
-    if (kUseStringCompression && String::IsCompressed(count_)) {
+    if (String::IsCompressed(count_)) {
       for (int i = 0; i < length; ++i) {
         string->GetValueCompressed()[i] = static_cast<uint8_t>(src[i]);
       }
@@ -169,7 +204,7 @@ class SetStringCountAndValueVisitorFromString {
     ObjPtr<String> string = ObjPtr<String>::DownCast(obj);
     string->SetCount(count_);
     const int32_t length = String::GetLengthFromCount(count_);
-    bool compressible = kUseStringCompression && String::IsCompressed(count_);
+    bool compressible = String::IsCompressed(count_);
     if (src_string_->IsCompressed()) {
       const uint8_t* const src = src_string_->GetValueCompressed() + offset_;
       memcpy(string->GetValueCompressed(), src, length * sizeof(uint8_t));
@@ -197,7 +232,7 @@ inline ObjPtr<String> String::Alloc(Thread* self,
                                     gc::AllocatorType allocator_type,
                                     const PreFenceVisitor& pre_fence_visitor) {
   constexpr size_t header_size = sizeof(String);
-  const bool compressible = kUseStringCompression && String::IsCompressed(utf16_length_with_flag);
+  const bool compressible = String::IsCompressed(utf16_length_with_flag);
   const size_t block_size = (compressible) ? sizeof(uint8_t) : sizeof(uint16_t);
   size_t length = String::GetLengthFromCount(utf16_length_with_flag);
   static_assert(sizeof(length) <= sizeof(size_t),
@@ -252,11 +287,22 @@ inline ObjPtr<String> String::AllocFromByteArray(Thread* self,
   const uint8_t* const src = reinterpret_cast<uint8_t*>(array->GetData()) + offset;
   high_byte &= 0xff;  // Extract the relevant bits before determining `compressible`.
   const bool compressible =
-      kUseStringCompression &&
-      String::AllASCII<uint8_t>(src, byte_length) &&
-      (high_byte == 0 || byte_length == 0);
+      String::AllASCII<uint8_t>(src, byte_length) && (high_byte == 0 || byte_length == 0);
   const int32_t length_with_flag = String::GetFlaggedCount(byte_length, compressible);
   SetStringCountAndBytesVisitor visitor(length_with_flag, array, offset, high_byte << 8);
+  return Alloc<kIsInstrumented>(self, length_with_flag, allocator_type, visitor);
+}
+
+template <bool kIsInstrumented>
+inline ObjPtr<String> String::AllocAsciiFromByteArray(Thread* self,
+                                                      int32_t byte_length,
+                                                      Handle<ByteArray> array,
+                                                      int32_t offset,
+                                                      gc::AllocatorType allocator_type) {
+  DCHECK(String::AllASCII<uint8_t>(reinterpret_cast<uint8_t*>(array->GetData()) + offset,
+                                   byte_length));
+  const int32_t length_with_flag = String::GetFlaggedCount(byte_length, /*compressible=*/true);
+  SetStringCountAndCheckedAsciiBytesVisitor visitor(length_with_flag, array, offset);
   return Alloc<kIsInstrumented>(self, length_with_flag, allocator_type, visitor);
 }
 
@@ -269,14 +315,12 @@ inline ObjPtr<String> String::AllocFromUtf16ByteArray(Thread* self,
   static_assert(__BYTE_ORDER == __LITTLE_ENDIAN,
       "Please update this function and java-side callers to support big endian.");
   const uint8_t* const src = reinterpret_cast<uint8_t*>(array->GetData()) + offset;
-  bool compressible = kUseStringCompression;
-  if (compressible) {
-    uint32_t byte_count = (static_cast<uint32_t>(char_count) << 1);
-    for (uint32_t i = 0; i < byte_count; i += 2) {
-      if (!IsASCII((src[i] & 0xff) + ((src[i + 1] & 0xff) << 8))) {
-        compressible = false;
-        break;
-      }
+  bool compressible = true;
+  uint32_t byte_count = (static_cast<uint32_t>(char_count) << 1);
+  for (uint32_t i = 0; i < byte_count; i += 2) {
+    if (!IsASCII((src[i] & 0xff) + ((src[i + 1] & 0xff) << 8))) {
+      compressible = false;
+      break;
     }
   }
   const int32_t length_with_flag = String::GetFlaggedCount(char_count, compressible);
@@ -292,8 +336,7 @@ inline ObjPtr<String> String::AllocFromCharArray(Thread* self,
                                                  gc::AllocatorType allocator_type) {
   // It is a caller error to have a count less than the actual array's size.
   DCHECK_GE(array->GetLength(), count);
-  const bool compressible = kUseStringCompression &&
-                            String::AllASCII<uint16_t>(array->GetData() + offset, count);
+  const bool compressible = String::AllASCII<uint16_t>(array->GetData() + offset, count);
   const int32_t length_with_flag = String::GetFlaggedCount(count, compressible);
   SetStringCountAndValueVisitorFromCharArray visitor(length_with_flag, array, offset);
   return Alloc<kIsInstrumented>(self, length_with_flag, allocator_type, visitor);
@@ -305,9 +348,8 @@ inline ObjPtr<String> String::AllocFromString(Thread* self,
                                               Handle<String> string,
                                               int32_t offset,
                                               gc::AllocatorType allocator_type) {
-  const bool compressible = kUseStringCompression &&
-      ((string->IsCompressed()) ? true : String::AllASCII<uint16_t>(string->GetValue() + offset,
-                                                                    string_length));
+  const bool compressible = string->IsCompressed() ||
+                            String::AllASCII<uint16_t>(string->GetValue() + offset, string_length);
   const int32_t length_with_flag = String::GetFlaggedCount(string_length, compressible);
   SetStringCountAndValueVisitorFromString visitor(length_with_flag, string, offset);
   return Alloc<kIsInstrumented>(self, length_with_flag, allocator_type, visitor);

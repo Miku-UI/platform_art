@@ -18,6 +18,7 @@
 #include <memory>
 #include <regex>
 
+#include "arch/arm64/faulting_slow_path_arm64.h"
 #include "base/macros.h"
 #include "base/utils.h"
 #include "builder.h"
@@ -84,7 +85,8 @@ class CodegenTest : public CommonCompilerTest, public OptimizingUnitTestHelper {
   template <typename GraphBuilder>
   void TestDeoptimizeSlowPathDeduplication(const std::string& test_case,
                                            const CodegenTargetConfig& target_config,
-                                           GraphBuilder builder);
+                                           GraphBuilder builder,
+                                           bool faulting_slow_paths = false);
 };
 
 void CodegenTest::TestCode(const std::vector<uint16_t>& data, bool has_result, int32_t expected) {
@@ -683,6 +685,15 @@ void CodegenTest::TestPackedSwitch(const CodegenTargetConfig target_config) {
 
   HPackedSwitch* hswitch = new (GetAllocator()) HPackedSwitch(0, kNumSwitchEntries, input);
   switch_block->AddInstruction(hswitch);
+#if defined(ART_ENABLE_CODEGEN_x86)
+  if (target_config.GetInstructionSet() == InstructionSet::kX86 &&
+      kNumSwitchEntries > x86::InstructionCodeGeneratorX86::kPackedSwitchJumpTableThreshold) {
+    // Add the method address instruction that's otherwise added by `x86::PcRelativeFixups`.
+    HInstruction* optional_input = new (GetAllocator()) HX86ComputeBaseMethodAddress();
+    AddOrInsertInstruction(switch_block, optional_input);
+    hswitch->AddOptionalInput(optional_input);
+  }
+#endif
 
   std::vector<HInstruction*> phi_inputs {};
 
@@ -730,13 +741,15 @@ TEST_F(CodegenTest, PackedSwitchInHugeMethod) {
 template <typename GraphBuilder>
 void CodegenTest::TestDeoptimizeSlowPathDeduplication(const std::string& test_case,
                                                       const CodegenTargetConfig& target_config,
-                                                      GraphBuilder builder) {
+                                                      GraphBuilder builder,
+                                                      bool faulting_slow_paths) {
   SCOPED_TRACE(test_case);
 
   ResetPoolAndAllocator();
 
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(target_config.GetInstructionSet(), "default");
+  compiler_options->faulting_slow_paths_ = faulting_slow_paths;
 
   HBasicBlock* block = InitEntryMainExitGraph();
   // Required to emit vreg info for HEnvironment.
@@ -922,7 +935,7 @@ TEST_F(CodegenTest, DeoptimizeSlowPathDeduplication) {
           HDeoptimize* deopt_live_method =
               MakeDeoptimize(block, cond, DeoptimizationKind::kLoopNullBCE);
           // Make the current method live. It is located in the same register as the first parameter
-          // of the deoptimize entrypoint.
+          // of the deoptimize entrypoint, except for arm64 where the argument is passed in IP1.
           HCurrentMethod* method = block->GetGraph()->GetCurrentMethod();
           MakeUnOp<HNeg>(block, method->GetType(), method);
           HDeoptimize* deopt = MakeDeoptimize(block, cond, DeoptimizationKind::kLoopNullBCE);
@@ -932,6 +945,12 @@ TEST_F(CodegenTest, DeoptimizeSlowPathDeduplication) {
           return [=](std::unordered_map<HInstruction*, std::string>& instructions_with_slow_paths,
                      CodeGenerator* codegen,
                      const std::string& dump) {
+            if (codegen->GetCompilerOptions().GetInstructionSet() == InstructionSet::kArm64) {
+              EXPECT_TRUE(HaveSameSlowPathSavedRegisters(deopt, deopt_live_method, codegen))
+                  << dump;
+              EXPECT_EQ(instructions_with_slow_paths.size(), 1u);
+              return;
+            }
             EXPECT_FALSE(HaveSameSlowPathSavedRegisters(deopt, deopt_live_method, codegen)) << dump;
 
             EXPECT_EQ(instructions_with_slow_paths.size(), 2u);
@@ -979,7 +998,7 @@ TEST_F(CodegenTest, ARM64ParallelMoveResolverB34760542) {
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(InstructionSet::kArm64, "default");
   HGraph* graph = CreateGraph();
-  arm64::CodeGeneratorARM64 codegen(graph, *compiler_options);
+  TestCodeGeneratorARM64Neon codegen(graph, *compiler_options);
 
   codegen.Initialize();
 
@@ -1028,7 +1047,7 @@ TEST_F(CodegenTest, ARM64ParallelMoveResolverSIMD) {
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(InstructionSet::kArm64, "default");
   HGraph* graph = CreateGraph();
-  arm64::CodeGeneratorARM64 codegen(graph, *compiler_options);
+  TestCodeGeneratorARM64Neon codegen(graph, *compiler_options);
 
   codegen.Initialize();
 
@@ -1063,8 +1082,10 @@ TEST_F(CodegenTest, ARM64IsaVIXLFeaturesA75) {
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(InstructionSet::kArm64, "cortex-a75");
   HGraph* graph = CreateGraph();
-  arm64::CodeGeneratorARM64 codegen(graph, *compiler_options);
-  vixl::CPUFeatures* features = codegen.GetVIXLAssembler()->GetCPUFeatures();
+  std::unique_ptr<CodeGenerator> codegen =
+      arm64::CodeGeneratorARM64::Create(graph, *compiler_options);
+  vixl::CPUFeatures* features =
+      down_cast<arm64::CodeGeneratorARM64*>(codegen.get())->GetVIXLAssembler()->GetCPUFeatures();
 
   EXPECT_TRUE(features->Has(vixl::CPUFeatures::kCRC32));
   EXPECT_TRUE(features->Has(vixl::CPUFeatures::kDotProduct));
@@ -1078,8 +1099,10 @@ TEST_F(CodegenTest, ARM64IsaVIXLFeaturesA53) {
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(InstructionSet::kArm64, "cortex-a53");
   HGraph* graph = CreateGraph();
-  arm64::CodeGeneratorARM64 codegen(graph, *compiler_options);
-  vixl::CPUFeatures* features = codegen.GetVIXLAssembler()->GetCPUFeatures();
+  std::unique_ptr<CodeGenerator> codegen =
+      arm64::CodeGeneratorARM64::Create(graph, *compiler_options);
+  vixl::CPUFeatures* features =
+      down_cast<arm64::CodeGeneratorARM64*>(codegen.get())->GetVIXLAssembler()->GetCPUFeatures();
 
   EXPECT_TRUE(features->Has(vixl::CPUFeatures::kCRC32));
   EXPECT_FALSE(features->Has(vixl::CPUFeatures::kDotProduct));
@@ -1097,7 +1120,7 @@ TEST_F(CodegenTest, ARM64FrameSizeSIMD) {
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(InstructionSet::kArm64, "default");
   HGraph* graph = CreateGraph();
-  arm64::CodeGeneratorARM64 codegen(graph, *compiler_options);
+  TestCodeGeneratorARM64Neon codegen(graph, *compiler_options);
 
   codegen.Initialize();
   graph->SetHasTraditionalSIMD(true);
@@ -1114,7 +1137,7 @@ TEST_F(CodegenTest, ARM64FrameSizeNoSIMD) {
   std::unique_ptr<CompilerOptions> compiler_options =
       CommonCompilerTest::CreateCompilerOptions(InstructionSet::kArm64, "default");
   HGraph* graph = CreateGraph();
-  arm64::CodeGeneratorARM64 codegen(graph, *compiler_options);
+  TestCodeGeneratorARM64Neon codegen(graph, *compiler_options);
 
   codegen.Initialize();
   graph->SetHasTraditionalSIMD(false);
@@ -1142,7 +1165,7 @@ TEST_F(CodegenTest, ARM64SvePredicateToBoolean) {
   for (int i = 0; i < 2; i++) {
     for (int j = 0; j < 2; j++) {
       HBasicBlock* block = InitEntryMainExitGraph();
-      TestCodeGeneratorARM64 codegen(graph_, *compiler_options);
+      TestCodeGeneratorARM64Sve codegen(graph_, *compiler_options);
       if (!codegen.SupportsPredicatedSIMD()) {
         GTEST_SKIP() << "Predicated SIMD is not supported.";
       }
@@ -1170,6 +1193,53 @@ TEST_F(CodegenTest, ARM64SvePredicateToBoolean) {
       }
     }
   }
+}
+
+TEST_F(CodegenTest, ARM64FaultingSlowPathDeduplication) {
+  CodegenTargetConfig target_config(InstructionSet::kArm64, create_codegen_arm64);
+
+  TestDeoptimizeSlowPathDeduplication(
+      "Different sets of spilled registers",
+      target_config,
+      [this](HBasicBlock* block, HInstruction* param1, HInstruction* param2) {
+        HCondition* cond = MakeCondition(block, kCondA, param1, param2);
+        HDeoptimize* deopt_live_method =
+            MakeDeoptimize(block, cond, DeoptimizationKind::kLoopNullBCE);
+        // Make the current method live. It uses the same register as the first parameter
+        // of the deoptimize entrypoint, but since we don't call the runtime entrypoint
+        // from faulting slow paths, the register is not saved in the slow path and deduplication
+        // is unaffected.
+        HCurrentMethod* method = block->GetGraph()->GetCurrentMethod();
+        MakeUnOp<HNeg>(block, method->GetType(), method);
+        HDeoptimize* deopt = MakeDeoptimize(block, cond, DeoptimizationKind::kLoopNullBCE);
+
+        MakeReturnVoid(block);
+
+        return [=](std::unordered_map<HInstruction*, std::string>& instructions_with_slow_paths,
+                   CodeGenerator* codegen,
+                   const std::string& dump) {
+          EXPECT_TRUE(HaveSameSlowPathSavedRegisters(deopt, deopt_live_method, codegen)) << dump;
+
+          EXPECT_EQ(instructions_with_slow_paths.size(), 1u);
+          ASSERT_TRUE(instructions_with_slow_paths.contains(deopt_live_method)) << dump;
+
+          // FIXME: `art_standalone_compiler_tests` run without the disassembler.
+          if (!instructions_with_slow_paths[deopt_live_method].empty()) {
+            // UDF immediate operand is encoded in the 16 least significant bits.
+            size_t udf_imm =
+                std::strtol(instructions_with_slow_paths[deopt_live_method].c_str(), nullptr, 16) &
+                0xFFFF;
+
+            Arm64FaultingSlowPathArguments args;
+            args.SetArg(0,
+                        Arm64FaultingSlowPathArguments::Arg::Constant(
+                            static_cast<int64_t>(DeoptimizationKind::kLoopNullBCE)));
+            args.SetSlowPath(FaultingSlowPath::kDeoptimize);
+            EXPECT_EQ(udf_imm, args.Data()) << dump;
+          }
+        };
+      },
+      /*faulting_slow_paths=*/true);
 }
 
 void CodegenTest::TestVectorComparison(IfCondition condition,
@@ -1228,7 +1298,7 @@ TEST_F(CodegenTest, ComparisonsVector##CondType) {                              
     for (int64_t j = From; j <= To; j++) {                                                       \
       for (int cond = kCondFirst; cond <= kCondLast; cond++) {                                   \
         InitEntryMainExitGraph();                                                                \
-        TestCodeGeneratorARM64 codegen(graph_, *compiler_options);                               \
+        TestCodeGeneratorARM64Sve codegen(graph_, *compiler_options);                            \
         if (!codegen.SupportsPredicatedSIMD()) {                                                 \
           GTEST_SKIP() << "Predicated SIMD is not supported.";                                   \
         }                                                                                        \

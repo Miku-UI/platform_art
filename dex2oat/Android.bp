@@ -32,6 +32,7 @@ art_cc_defaults {
         "aot_class_linker.cc",
         "dex/quick_compiler_callbacks.cc",
         "dex/verification_results.cc",
+        "dex2oat_sigbus_handler.cc",
         "driver/compiled_method.cc",
         "driver/compiled_method_storage.cc",
         "driver/compiler_driver.cc",
@@ -297,14 +298,6 @@ art_cc_binary {
                 "libdex2oat_static",
             ],
             stl: "c++_static",
-            // Override the prefer32 added by art_cc_binary when
-            // HOST_PREFER_32_BIT is in use. Necessary because the logic in
-            // Soong for setting ctx.Config().BuildOSTarget (used in
-            // dexpreopt.RegisterToolDeps) doesn't take host prefer32 into
-            // account. Note that this override cannot be in cc_defaults because
-            // it'd get overridden by the load hook even when it uses
-            // PrependProperties.
-            compile_multilib: "64",
         },
     },
 
@@ -356,7 +349,6 @@ art_cc_binary {
                 "libdex2oatd_static",
             ],
             stl: "c++_static",
-            compile_multilib: "64",
         },
     },
 
@@ -426,6 +418,7 @@ art_cc_defaults {
         ":art-gtest-jars-ImageLayoutA",
         ":art-gtest-jars-ImageLayoutB",
         ":art-gtest-jars-InlinedString",
+        ":art-gtest-jars-InlinedString2",
         ":art-gtest-jars-Interfaces",
         ":art-gtest-jars-LinkageTest",
         ":art-gtest-jars-Main",
@@ -459,6 +452,7 @@ art_cc_defaults {
     srcs: [
         "common_compiler_driver_test.cc",
         "common_transaction_test.cc",
+        "dex2oat_sigbus_handler_test.cc",
         "dex2oat_test.cc",
         "dex2oat_vdex_test.cc",
         "dex2oat_image_test.cc",

@@ -18,6 +18,7 @@ package com.android.server.art;
 
 import static com.android.server.art.IDexoptChrootSetup.CHROOT_DIR;
 
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.annotation.SuppressLint;
@@ -32,6 +33,7 @@ import android.os.CancellationSignal;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
 import android.os.ServiceSpecificException;
+import android.os.SystemClock;
 import android.os.SystemProperties;
 import android.os.UpdateEngine;
 import android.provider.DeviceConfig;
@@ -39,7 +41,6 @@ import android.provider.DeviceConfig;
 import androidx.annotation.ChecksSdkIntAtLeast;
 import androidx.annotation.RequiresApi;
 
-import com.android.art.rw.flags.Flags;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.modules.utils.build.SdkLevel;
@@ -75,9 +76,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * The Pre-reboot Dexopt job.
  *
  * During Pre-reboot Dexopt, the old version of this code is run.
- *
- * @hide
  */
+@Hide
 @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
 public class PreRebootDexoptJob implements ArtServiceJobInterface {
     /**
@@ -147,8 +147,8 @@ public class PreRebootDexoptJob implements ArtServiceJobInterface {
     public PreRebootDexoptJob(@NonNull Injector injector) {
         mInjector = injector;
         // Recycle the thread if it's not used for `keepAliveTime`.
-        mSerializedExecutor.allowsCoreThreadTimeOut();
-        mExecutor.allowsCoreThreadTimeOut();
+        mSerializedExecutor.allowCoreThreadTimeOut(true);
+        mExecutor.allowCoreThreadTimeOut(true);
         maybeCleanUpChrootAsyncForStartup();
     }
 
@@ -240,10 +240,8 @@ public class PreRebootDexoptJob implements ArtServiceJobInterface {
         if (synchronicity == JobSynchronicity.AUTO) {
             if (isOtaUpdate()) {
                 if (isAsyncForOta()) {
-                    synchronicity =
-                            Flags.hybridPreRebootDexopt() && hybridModeSyncTimeLimitMillis > 0
-                            ? JobSynchronicity.HYBRID
-                            : JobSynchronicity.ASYNC;
+                    synchronicity = hybridModeSyncTimeLimitMillis > 0 ? JobSynchronicity.HYBRID
+                                                                      : JobSynchronicity.ASYNC;
                 } else {
                     synchronicity = JobSynchronicity.SYNC;
                 }
@@ -552,14 +550,14 @@ public class PreRebootDexoptJob implements ArtServiceJobInterface {
             }
             throw new UpdateEngineException("Failed to trigger postinstall: " + e.getMessage());
         }
-        long startTime = System.currentTimeMillis();
+        long startTime = SystemClock.elapsedRealtime();
         synchronized (this) {
             while (true) {
                 if (mIsUpdateEngineReady || mCancellationSignal.isCanceled()) {
                     return;
                 }
                 long remainingTime =
-                        UPDATE_ENGINE_TIMEOUT_MS - (System.currentTimeMillis() - startTime);
+                        UPDATE_ENGINE_TIMEOUT_MS - (SystemClock.elapsedRealtime() - startTime);
                 if (remainingTime <= 0) {
                     throw new UpdateEngineException("Timed out while waiting for update_engine");
                 }
@@ -819,9 +817,8 @@ public class PreRebootDexoptJob implements ArtServiceJobInterface {
 
     /**
      * Injector pattern for testing purpose.
-     *
-     * @hide
      */
+    @Hide
     @VisibleForTesting
     public static class Injector {
         @NonNull private final Context mContext;

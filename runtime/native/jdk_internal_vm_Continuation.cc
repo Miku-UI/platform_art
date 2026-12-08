@@ -24,6 +24,7 @@
 #include "mirror/throwable.h"
 #include "mirror/virtual_thread_context-inl.h"
 #include "mirror/virtual_thread_context.h"
+#include "mirror/virtual_thread_parked_states.h"
 #include "native/native_util.h"
 #include "nativehelper/jni_macros.h"
 #include "obj_ptr-inl.h"
@@ -32,7 +33,9 @@
 #include "scoped_thread_state_change-inl.h"
 #include "scoped_thread_state_change.h"
 #include "thread.h"
+#include "art_field-inl.h"
 #include "virtual_thread_common.h"
+#include "well_known_classes-inl.h"
 #include "well_known_classes.h"
 
 namespace art HIDDEN {
@@ -47,7 +50,7 @@ static jint Continuation_doYieldNative([[maybe_unused]] JNIEnv* env,
 
   PinningReason reason = kNoReason;
   bool success = VirtualThreadPark(soa.Decode<mirror::VirtualThreadContext>(v_context),
-                                   soa.Decode<mirror::Object>(parked_states),
+                                   soa.Decode<mirror::VirtualThreadParkedStates>(parked_states),
                                    soa.Decode<mirror::Throwable>(vm_error),
                                    /* is_continuation_api= */ true,
                                    reason);
@@ -71,11 +74,12 @@ static void Continuation_enterSpecial(
   ScopedObjectAccess soa(env);
   StackHandleScope<2> hs(self);
   Handle<mirror::Object> continuation = hs.NewHandle(soa.Decode<mirror::Object>(cont));
-  Handle<mirror::VirtualThreadContext> v_context = hs.NewHandle(
-    ObjPtr<mirror::VirtualThreadContext>::DownCast(
-      WellKnownClasses::jdk_internal_vm_Continuation_virtualThreadContext->GetObject(
-        continuation.Get())));
-  ObjPtr<mirror::Object> parked_states = v_context->GetParkedStates();
+  ArtField* const vtc_field = WellKnownClasses::jdk_internal_vm_Continuation_virtualThreadContext;
+  Handle<mirror::VirtualThreadContext> v_context =
+      hs.NewHandle(ObjPtr<mirror::VirtualThreadContext>::DownCast(
+          vtc_field->GetObject(WellKnownClasses::jdk_internal_vm_Continuation.Get(),
+                               continuation.Get())));
+  ObjPtr<mirror::VirtualThreadParkedStates> parked_states = v_context->GetParkedStates();
 
   bool is_continue = j_is_continue;
   DCHECK_NE(parked_states.IsNull(), is_continue) << "Likely a bug in the Continuation.java";
@@ -86,7 +90,7 @@ static void Continuation_enterSpecial(
     return;
   }
 
-  uint8_t flags = kContinuation | (is_continue ? kUnparking : 0);
+  uint8_t flags = kContinuation | kForceSwitchInterpreter | (is_continue ? kUnparking : 0);
   uint32_t thin_lock_id = v_context->GetMonitorThreadId();
   DCHECK_GT(thin_lock_id, 0u);
   MountedVirtualThreadData mounted_data((uint32_t)thin_lock_id, self->GetThreadId(), flags);

@@ -17,6 +17,7 @@
 #include "oat_file_assistant.h"
 
 #include <fcntl.h>
+#include <flag_macros.h>
 #include <gtest/gtest.h>
 #include <sys/param.h>
 
@@ -38,8 +39,10 @@
 #include "base/utils.h"
 #include "class_linker.h"
 #include "class_loader_context.h"
+#include "com_android_art_rw_flags.h"
 #include "common_runtime_test.h"
 #include "dexopt_test.h"
+#include "gc/space/space-inl.h"
 #include "oat.h"
 #include "oat_file.h"
 #include "oat_file_assistant_context.h"
@@ -50,7 +53,10 @@
 
 namespace art HIDDEN {
 
-class OatFileAssistantBaseTest : public DexoptTest {};
+class OatFileAssistantBaseTest : public DexoptTest {
+ protected:
+  void SetRuntimeSdkVersion(uint32_t sdk_version) { runtime_->SetSdkVersion(sdk_version); }
+};
 
 class OatFileAssistantTest : public OatFileAssistantBaseTest,
                              public ::testing::WithParamInterface<bool> {
@@ -137,14 +143,15 @@ class OatFileAssistantTest : public OatFileAssistantBaseTest,
   bool InsertNewBootClasspathEntry(const std::string& src, std::string* error_msg) {
     std::vector<std::unique_ptr<const DexFile>> dex_files;
     ArtDexFileLoader dex_file_loader(src);
-    if (!dex_file_loader.Open(/*verify=*/true,
+    if (!dex_file_loader.Open(src,
+                              /*verify=*/true,
                               /*verify_checksum=*/false,
                               error_msg,
                               &dex_files)) {
       return false;
     }
 
-    runtime_->AppendToBootClassPath(src, src, dex_files);
+    runtime_->AppendToBootClassPath(src, DexLocation(src), dex_files);
     std::move(dex_files.begin(), dex_files.end(), std::back_inserter(opened_dex_files_));
 
     return true;
@@ -244,8 +251,6 @@ class OatFileAssistantTest : public OatFileAssistantBaseTest,
     ASSERT_TRUE(has_dex_files.has_value()) << error_msg;
     EXPECT_EQ(*has_dex_files, expected_value);
   }
-
-  void SetRuntimeSdkVersion(uint32_t sdk_version) { runtime_->SetSdkVersion(sdk_version); }
 
   std::unique_ptr<ClassLoaderContext> default_context_ = InitializeDefaultContext();
   bool with_runtime_;
@@ -1663,10 +1668,10 @@ TEST_F(OatFileAssistantBaseTest, DexOptStatusValues) {
   linker->EnsureInitialized(soa.Self(), dexfile, true, true);
 
   for (std::pair<OatFileAssistant::DexOptNeeded, const char*> field : mapping) {
-    ArtField* art_field = dexfile->FindStaticField(field.second, "I");
+    ArtField* art_field = dexfile->FindStaticField(field.second, "I").second;
     ASSERT_FALSE(art_field == nullptr);
-    EXPECT_EQ(art_field->GetTypeAsPrimitiveType(), Primitive::kPrimInt);
-    EXPECT_EQ(field.first, art_field->GetInt(dexfile.Get()));
+    EXPECT_EQ(art_field->GetTypeAsPrimitiveType(dexfile.Get()), Primitive::kPrimInt);
+    EXPECT_EQ(field.first, art_field->GetInt(dexfile.Get(), dexfile.Get()));
   }
 }
 
@@ -2580,8 +2585,7 @@ TEST_P(OatFileAssistantTest, SdmApexVersionMismatch) {
 
 class CollectDexCacheVisitor : public DexCacheVisitor {
  public:
-  explicit CollectDexCacheVisitor(
-      std::unordered_map<std::string, ObjPtr<mirror::DexCache>>& dex_caches)
+  explicit CollectDexCacheVisitor(std::map<DexLocation, ObjPtr<mirror::DexCache>>& dex_caches)
       : dex_caches_(dex_caches) {}
 
   void Visit(ObjPtr<mirror::DexCache> dex_cache)
@@ -2590,14 +2594,14 @@ class CollectDexCacheVisitor : public DexCacheVisitor {
   }
 
  private:
-  std::unordered_map<std::string, ObjPtr<mirror::DexCache>>& dex_caches_;
+  std::map<DexLocation, ObjPtr<mirror::DexCache>>& dex_caches_;
 };
 
 // Test that, no matter the dex file is backed by an oat file or not, the location fields in
 // DexFile, OatDexFile, and DexCache are the same as the actual dex location.
 TEST_F(OatFileAssistantBaseTest, GetDexLocation) {
-  std::string dex_location = GetScratchDir() + "/TestDex.jar";
-  std::string dex_location_multidex = dex_location + "!classes2.dex";
+  DexLocation dex_location(GetScratchDir() + "/TestDex.jar");
+  DexLocation dex_location_multidex(dex_location.ToString() + "!1");
   std::string oat_location = GetOdexDir() + "/TestDex.odex";
   std::string art_location = GetOdexDir() + "/TestDex.art";
 
@@ -2605,7 +2609,7 @@ TEST_F(OatFileAssistantBaseTest, GetDexLocation) {
   Thread::Current()->TransitionFromSuspendedToRunnable();
   runtime_->Start();
 
-  Copy(GetMultiDexSrc1(), dex_location);
+  Copy(GetMultiDexSrc1(), dex_location.ToString());
 
   std::vector<std::unique_ptr<const DexFile>> dex_files;
   std::vector<std::string> error_msgs;
@@ -2625,7 +2629,7 @@ TEST_F(OatFileAssistantBaseTest, GetDexLocation) {
   {
     // Create the oat file.
     std::vector<std::string> args;
-    args.push_back("--dex-file=" + dex_location);
+    args.push_back("--dex-file=" + dex_location.ToString());
     args.push_back("--dex-location=TestDex.jar");
     args.push_back("--oat-file=" + oat_location);
     args.push_back("--app-image-file=" + art_location);
@@ -2645,16 +2649,16 @@ TEST_F(OatFileAssistantBaseTest, GetDexLocation) {
   EXPECT_EQ(oat_file->GetOatDexFiles()[0]->GetLocation(), dex_location);
   EXPECT_EQ(oat_file->GetOatDexFiles()[1]->GetLocation(), dex_location_multidex);
 
-  std::unordered_map<std::string, ObjPtr<mirror::DexCache>> dex_caches;
+  std::map<DexLocation, ObjPtr<mirror::DexCache>> dex_caches;
   CollectDexCacheVisitor visitor(dex_caches);
   ClassLinker* class_linker = Runtime::Current()->GetClassLinker();
   {
     ScopedObjectAccess soa(Thread::Current());
     ReaderMutexLock mu(Thread::Current(), *Locks::dex_lock_);
     class_linker->VisitDexCaches(&visitor);
-    EXPECT_EQ(dex_caches[dex_location]->GetLocation()->ToModifiedUtf8(), dex_location);
+    EXPECT_EQ(dex_caches[dex_location]->GetLocation()->ToModifiedUtf8(), dex_location.ToString());
     EXPECT_EQ(dex_caches[dex_location_multidex]->GetLocation()->ToModifiedUtf8(),
-              dex_location_multidex);
+              dex_location_multidex.ToString());
   }
 }
 
@@ -2707,7 +2711,7 @@ TEST_F(OatFileAssistantBaseTest, SystemFrameworkDir) {
         *dex_files_first[0],
         soa.Decode<mirror::ClassLoader>(Runtime::Current()->GetSystemClassLoader()));
   }
-  std::string stored_dex_location = dex_files_first[0]->GetLocation();
+  DexLocation stored_dex_location = dex_files_first[0]->GetLocation();
   EXPECT_EQ(dex_files_first[0]->GetHiddenapiDomain(), hiddenapi::Domain::kPlatform);
   {
     // Create the oat file.
@@ -2737,7 +2741,7 @@ TEST_F(OatFileAssistantBaseTest, SystemFrameworkDir) {
         *dex_files_second[0],
         soa.Decode<mirror::ClassLoader>(Runtime::Current()->GetSystemClassLoader()));
   }
-  std::string oat_stored_dex_location = dex_files_second[0]->GetLocation();
+  DexLocation oat_stored_dex_location = dex_files_second[0]->GetLocation();
   EXPECT_EQ(oat_stored_dex_location, stored_dex_location);
   EXPECT_EQ(dex_files_second[0]->GetHiddenapiDomain(), hiddenapi::Domain::kPlatform);
   EXPECT_EQ(0, remove(oat_location.c_str()));
@@ -2985,6 +2989,265 @@ TEST_P(OatFileAssistantTest, ValidateBootClassPathChecksums) {
     ASSERT_TRUE(InsertNewBootClasspathEntry(src, &error_msg)) << error_msg;
     ASSERT_TRUE(create_and_verify()) << error_msg;
   }
+}
+
+class OptionalAppImageTest : public OatFileAssistantBaseTest {
+ protected:
+  void SetRuntimeJankPerceptible(bool jank_perceptible) {
+    SetRuntimeSdkVersion(static_cast<uint32_t>(SdkVersion::kT));
+    runtime_->UpdateProcessState(jank_perceptible ? kProcessStateJankPerceptible
+                                                  : kProcessStateJankImperceptible);
+  }
+
+  bool IsAppImageLoaded(const std::string& oat_location) {
+    ScopedObjectAccess soa(Thread::Current());
+    for (auto* space : runtime_->GetHeap()->GetContinuousSpaces()) {
+      if (space->IsImageSpace()) {
+        gc::space::ImageSpace* image_space = space->AsImageSpace();
+        if (image_space->GetGlobalImageHeader().IsAppImage() &&
+            image_space->GetOatFile()->GetLocation() == oat_location) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void VerifyShouldLoadOptionalAppImage(
+      bool expect_loaded,
+      std::optional<std::string> process_data_dir = std::nullopt,
+      std::optional<std::vector<std::string>> registered_dex_locations = std::nullopt) {
+    std::string dex_location = GetScratchDir() + "/TestImage.jar";
+    std::string oat_location = GetOdexDir() + "/TestImage.odex";
+    std::string art_location = GetOdexDir() + "/TestImage.art";
+
+    Copy(GetDexSrc1(), dex_location);
+    GenerateOatForTest(dex_location,
+                       oat_location,
+                       CompilerFilter::kSpeedProfile,
+                       false,
+                       nullptr,
+                       {"--app-image-optional", "--app-image-file=" + art_location});
+    ASSERT_TRUE(OS::FileExists(art_location.c_str()));
+
+    Thread::Current()->TransitionFromSuspendedToRunnable();
+    runtime_->Start();
+
+    if (process_data_dir.has_value()) {
+      runtime_->SetProcessDataDirectory(process_data_dir->c_str());
+    }
+
+    if (registered_dex_locations.has_value()) {
+      runtime_->GetAppInfo()->RegisterAppInfo("package_name",
+                                              registered_dex_locations.value(),
+                                              /*profile_output_filename=*/"",
+                                              /*ref_profile_filename=*/"",
+                                              AppInfo::CodeType::kPrimaryApk);
+    }
+
+    std::vector<std::string> error_msgs;
+    const OatFile* oat_file = nullptr;
+    std::vector<std::unique_ptr<const DexFile>> dex_files =
+        runtime_->GetOatFileManager().OpenDexFilesFromOat(
+            dex_location.c_str(),
+            Runtime::Current()->GetSystemClassLoader(),
+            /*dex_elements=*/nullptr,
+            &oat_file,
+            &error_msgs);
+
+    ASSERT_FALSE(dex_files.empty()) << android::base::Join(error_msgs, '\n');
+    EXPECT_EQ(IsAppImageLoaded(oat_location), expect_loaded);
+  }
+};
+
+TEST_F(OptionalAppImageTest, Foreground) {
+  SetRuntimeJankPerceptible(true);
+  VerifyShouldLoadOptionalAppImage(true);
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Background_SkipEnabled,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      skip_background_optional_app_image))) {
+  SetRuntimeJankPerceptible(false);
+  VerifyShouldLoadOptionalAppImage(false);
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Background_SkipDisabled,
+                  REQUIRES_FLAGS_DISABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                       skip_background_optional_app_image))) {
+  SetRuntimeJankPerceptible(false);
+  VerifyShouldLoadOptionalAppImage(true);
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Ownership_SkipDisabled,
+                  REQUIRES_FLAGS_DISABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                       skip_nonowned_optional_app_image))) {
+  // Flag disabled: should load even if not owned.
+  std::string scratch_dir = GetScratchDir();
+  VerifyShouldLoadOptionalAppImage(
+      /*expect_loaded=*/true,
+      /*process_data_dir=*/scratch_dir + "/dummy_data_dir",
+      /*registered_dex_locations=*/std::vector<std::string>());
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Ownership_SkipEnabled_NotOwned,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      skip_nonowned_optional_app_image))) {
+  // Flag enabled, not owned: should NOT load.
+  std::string scratch_dir = GetScratchDir();
+  VerifyShouldLoadOptionalAppImage(
+      /*expect_loaded=*/false,
+      /*process_data_dir=*/scratch_dir + "/non_owning_data_dir",
+      /*registered_dex_locations=*/std::vector<std::string>());
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Ownership_SkipEnabled_OwnedViaAppInfo,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      skip_nonowned_optional_app_image))) {
+  // Flag enabled, owned via AppInfo: should load (even if data dir might differ).
+  std::string scratch_dir = GetScratchDir();
+  std::string dex_location = scratch_dir + "/TestImage.jar";
+  VerifyShouldLoadOptionalAppImage(
+      /*expect_loaded=*/true,
+      /*process_data_dir=*/scratch_dir + "/non_owning_data_dir",
+      /*registered_dex_locations=*/std::vector<std::string>({dex_location}));
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Ownership_SkipEnabled_OwnedViaDataDir,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      skip_nonowned_optional_app_image))) {
+  // Flag enabled, owned via DataDir: should load.
+  std::string scratch_dir = GetScratchDir();
+  VerifyShouldLoadOptionalAppImage(
+      /*expect_loaded=*/true,
+      /*process_data_dir=*/scratch_dir,
+      /*registered_dex_locations=*/std::vector<std::string>());
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Ownership_SkipEnabled_AppInfoNotYetRegistered,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      skip_nonowned_optional_app_image))) {
+  // Flag enabled, AppInfo not registered: should load (even if data dir might differ).
+  std::string scratch_dir = GetScratchDir();
+  VerifyShouldLoadOptionalAppImage(
+      /*expect_loaded=*/true,
+      /*process_data_dir=*/scratch_dir + "/dummy_data_dir",
+      /*registered_dex_locations=*/std::nullopt);
+}
+
+TEST_F_WITH_FLAGS(OptionalAppImageTest,
+                  Ownership_SkipEnabled_OwnedViaPrimaryApkDir,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::art::rw::flags,
+                                                      skip_nonowned_optional_app_image))) {
+  // Flag enabled.
+  // Primary APK is registered at /scratch/base.apk.
+  // We load /scratch/TestImage.jar.
+  // They are in the same directory, so it should be considered owned and loaded.
+  std::string scratch_dir = GetScratchDir();
+  std::string primary_apk = scratch_dir + "/base.apk";
+  VerifyShouldLoadOptionalAppImage(
+      /*expect_loaded=*/true,
+      /*process_data_dir=*/scratch_dir + "/non_owning_data_dir",
+      /*registered_dex_locations=*/std::vector<std::string>({primary_apk}));
+}
+
+TEST_P(OatFileAssistantTest, ShouldRecompileRequiredImage) {
+  OatFileAssistant::DexoptTrigger prefers_optional = {
+      .dexopt_comparators = {OatFileAssistant::DexoptComparator::kComparingCompilerFilter,
+                             OatFileAssistant::DexoptComparator::kComparingAppImageOptionality},
+      .custom_comparator_reason = std::nullopt};
+
+  OatFileAssistant::DexoptTrigger prefers_required = {
+      .dexopt_comparators =
+          {OatFileAssistant::DexoptComparator::kComparingCompilerFilter,
+           OatFileAssistant::DexoptComparator::kComparingAppImageOptionalityReversed},
+      .custom_comparator_reason = std::nullopt};
+
+  std::string dex_location = GetScratchDir() + "/AppImageRequired.jar";
+  std::string oat_location = GetOdexDir() + "/AppImageRequired.odex";
+  std::string art_location = GetOdexDir() + "/AppImageRequired.art";
+  Copy(GetDexSrc1(), dex_location);
+  GenerateOatForTest(dex_location,
+                     oat_location,
+                     CompilerFilter::kSpeedProfile,
+                     /*with_alternate_image=*/false,
+                     /*compilation_reason=*/nullptr,
+                     {"--app-image-file=" + art_location});
+  ASSERT_TRUE(OS::FileExists(art_location.c_str()));
+
+  std::unique_ptr<ClassLoaderContext> context = ClassLoaderContext::Create("");
+  ASSERT_TRUE(context->OpenDexFiles());
+  OatFileAssistant oat_file_assistant(
+      dex_location.c_str(), kRuntimeISA, context.get(), /*load_executable=*/false);
+
+  // If we prefer optional, we should recompile (since current is required).
+  VerifyGetDexOptNeeded(&oat_file_assistant,
+                        CompilerFilter::kSpeedProfile,
+                        prefers_optional,
+                        /*expected_dexopt_needed=*/true,
+                        /*expected_is_vdex_usable=*/true,
+                        /*expected_location=*/OatFileAssistant::kLocationOdex);
+
+  // If we prefer required, we should NOT recompile (since current is required).
+  VerifyGetDexOptNeeded(&oat_file_assistant,
+                        CompilerFilter::kSpeedProfile,
+                        prefers_required,
+                        /*expected_dexopt_needed=*/false,
+                        /*expected_is_vdex_usable=*/true,
+                        /*expected_location=*/OatFileAssistant::kLocationOdex);
+}
+
+TEST_P(OatFileAssistantTest, ShouldRecompileOptionalImage) {
+  OatFileAssistant::DexoptTrigger prefers_optional = {
+      .dexopt_comparators = {OatFileAssistant::DexoptComparator::kComparingCompilerFilter,
+                             OatFileAssistant::DexoptComparator::kComparingAppImageOptionality},
+      .custom_comparator_reason = std::nullopt};
+
+  OatFileAssistant::DexoptTrigger prefers_required = {
+      .dexopt_comparators =
+          {OatFileAssistant::DexoptComparator::kComparingCompilerFilter,
+           OatFileAssistant::DexoptComparator::kComparingAppImageOptionalityReversed},
+      .custom_comparator_reason = std::nullopt};
+
+  std::string dex_location = GetScratchDir() + "/AppImageOptional.jar";
+  std::string oat_location = GetOdexDir() + "/AppImageOptional.odex";
+  std::string art_location = GetOdexDir() + "/AppImageOptional.art";
+  Copy(GetDexSrc1(), dex_location);
+  GenerateOatForTest(dex_location,
+                     oat_location,
+                     CompilerFilter::kSpeedProfile,
+                     /*with_alternate_image=*/false,
+                     /*compilation_reason=*/nullptr,
+                     {"--app-image-optional", "--app-image-file=" + art_location});
+  ASSERT_TRUE(OS::FileExists(art_location.c_str()));
+
+  std::unique_ptr<ClassLoaderContext> context = ClassLoaderContext::Create("");
+  ASSERT_TRUE(context->OpenDexFiles());
+  OatFileAssistant oat_file_assistant(
+      dex_location.c_str(), kRuntimeISA, context.get(), /*load_executable=*/false);
+
+  // If we prefer optional, we should NOT recompile (since current is optional).
+  VerifyGetDexOptNeeded(&oat_file_assistant,
+                        CompilerFilter::kSpeedProfile,
+                        prefers_optional,
+                        /*expected_dexopt_needed=*/false,
+                        /*expected_is_vdex_usable=*/true,
+                        /*expected_location=*/OatFileAssistant::kLocationOdex);
+
+  // If we prefer required, we should recompile (since current is optional).
+  VerifyGetDexOptNeeded(&oat_file_assistant,
+                        CompilerFilter::kSpeedProfile,
+                        prefers_required,
+                        /*expected_dexopt_needed=*/true,
+                        /*expected_is_vdex_usable=*/true,
+                        /*expected_location=*/OatFileAssistant::kLocationOdex);
 }
 
 // TODO: More Tests:

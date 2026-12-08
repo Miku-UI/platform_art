@@ -17,6 +17,7 @@
 package com.android.server.art;
 
 import android.annotation.FlaggedApi;
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.apphibernation.AppHibernationManager;
@@ -66,9 +67,8 @@ import java.util.function.Function;
  * A helper class to handle dexopt.
  *
  * It talks to other components (e.g., PowerManager) and dispatches tasks to dexopters.
- *
- * @hide
  */
+@Hide
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public class DexoptHelper {
     @NonNull private final Injector mInjector;
@@ -214,6 +214,7 @@ public class DexoptHelper {
                         .filter(this::canDexoptPackage)
                         .filter(PackageState::shouldVerifyCompilationArtifacts)
                         .toList();
+
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         AtomicInteger failedCount = new AtomicInteger(0);
 
@@ -221,24 +222,29 @@ public class DexoptHelper {
             futures.add(CompletableFuture.runAsync(() -> {
                 AndroidPackage pkg = Utils.getPackageOrThrow(pkgState);
                 try {
-                    if (!verifyDexoptArtifactsPackage(snapshot, pkgState, pkg)) {
+                    // The compiler filter is ignored by CompOS during verification, but we still
+                    // need to pass a valid one to satisfy DexoptParams validation.
+                    var primaryDexopter = mInjector.getPrimaryDexopter(snapshot, pkgState, pkg,
+                            new DexoptParams.Builder("secure-verification")
+                                    .setCompilerFilter("verify")
+                                    .setPriorityClass(ArtFlags.PRIORITY_BACKGROUND)
+                                    .build(),
+                            new CancellationSignal());
+                    if (!primaryDexopter.verify()) {
                         failedCount.incrementAndGet();
                     }
+                } catch (RemoteException e) {
+                    Utils.logArtdException(e);
+                    failedCount.incrementAndGet();
                 } catch (RuntimeException e) {
                     AsLog.wtf("Unexpected package-level exception during verification", e);
+                    failedCount.incrementAndGet();
                 }
             }, executor));
         }
 
         futures.forEach(Utils::getFuture);
         return new VerifyDexoptArtifactsResult(failedCount.get() == 0);
-    }
-
-    /** @return true if the dexopt artifacts are verified successfully. */
-    private boolean verifyDexoptArtifactsPackage(@NonNull FilteredSnapshot snapshot,
-            @NonNull PackageState pkgState, @NonNull AndroidPackage pkg) {
-        // TODO(b/419024976): handle verify similar to dexopt above.
-        return true;
     }
 
     /**
@@ -348,9 +354,8 @@ public class DexoptHelper {
 
     /**
      * Injector pattern for testing purpose.
-     *
-     * @hide
      */
+    @Hide
     @VisibleForTesting
     public static class Injector {
         @NonNull private final Context mContext;
